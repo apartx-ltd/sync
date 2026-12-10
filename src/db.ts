@@ -1,5 +1,6 @@
 import Dexie, { type Transaction } from 'dexie'
 import type { CollectionDef, IndexSpec } from './define'
+import { withLock } from './lock'
 
 const SERVICE_STORES: Record<string, string> = {
   _meta: 'key',
@@ -37,14 +38,32 @@ async function readCurrent(name: string): Promise<{ verno: number; stores: Recor
   return { verno, stores }
 }
 
+/**
+ * Drops a collection's docs and memberships. Its stream rows stay, reset with a new `gen`, so a round
+ * another tab started before the clear is recognised as stale and skipped.
+ */
 async function clearCollection(tx: Transaction, collection: string, dropped = false): Promise<void> {
-  if (!dropped) await tx.table(collection).clear()
-  await tx.table('_streams').where('key').startsWith(`${collection}|`).delete()
   await tx
     .table('_members')
     .where('[collection+id]')
     .between([collection, Dexie.minKey], [collection, Dexie.maxKey])
     .delete()
+  const streams = tx.table('_streams').where('key').startsWith(`${collection}|`)
+  if (dropped) {
+    await streams.delete()
+    return
+  }
+  await tx.table(collection).clear()
+  await streams.modify((row) => {
+    row.checkpoint = null
+    row.gen = (row.gen ?? 0) + 1
+    row.sweepPending = false
+    row.lastPulledAt = null
+    row.lastDigestAt = null
+    delete row.suspects
+    delete row.suspectsAt
+    delete row.dormant
+  })
 }
 
 export interface OpenOptions {
@@ -64,7 +83,8 @@ export async function openDatabase(name: string, defs: CollectionDef[], options:
   db.on('blocked', () => options.onBlocked?.())
   try {
     await openWithSchema(db, name, defs)
-    await checkVersions(db, defs)
+    // Under the round lock: a clear must not land in the middle of another tab's round.
+    await withLock(`apartx-sync:${name}:round`, () => checkVersions(db, defs))
     return db
   } catch (error) {
     db.close()

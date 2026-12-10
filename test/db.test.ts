@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import Dexie from 'dexie'
 import { defineCollection, type CollectionDef } from '../src/define'
 import { clientId, dexieIndex, openDatabase, storesFor } from '../src/db'
+import { withLock } from '../src/lock'
+import { applyResponse, readStreams } from '../src/replication/store'
 import { SyncError } from '../src/protocol'
 
 let counter = 0
@@ -98,7 +100,7 @@ describe('openDatabase', () => {
 
     const again = await openDatabase(name, [defineCollection({ name: 'notes', indexes: [{ b: 1 }] }), tasks])
     expect(again.verno).toBe(verno + 1)
-    expect(await counts(again, 'notes')).toEqual({ docs: 0, streams: 0, members: 0 })
+    expect(await counts(again, 'notes')).toEqual({ docs: 0, streams: 2, members: 0 })
     expect(await counts(again, 'tasks')).toEqual({ docs: 1, streams: 2, members: 2 })
     await again.table('notes').put({ _id: 'n', b: 5 })
     expect(await again.table('notes').where('b').equals(5).count()).toBe(1)
@@ -135,7 +137,15 @@ describe('openDatabase', () => {
 
     const v2 = [defineCollection({ name: 'notes', version: 2 }), defineCollection({ name: 'tasks' })]
     const again = await openDatabase(name, v2)
-    expect(await counts(again, 'notes')).toEqual({ docs: 0, streams: 0, members: 0 })
+    expect(await counts(again, 'notes')).toEqual({ docs: 0, streams: 2, members: 0 })
+    expect(await again.table('_streams').get('notes|s1')).toEqual({
+      key: 'notes|s1',
+      checkpoint: null,
+      gen: 1,
+      sweepPending: false,
+      lastPulledAt: null,
+      lastDigestAt: null,
+    })
     expect(await counts(again, 'tasks')).toEqual({ docs: 1, streams: 2, members: 2 })
     expect(await again.table('_meta').get('v:notes')).toEqual({ key: 'v:notes', value: 2 })
     await seed(again, 'notes')
@@ -144,6 +154,39 @@ describe('openDatabase', () => {
     const third = await openDatabase(name, v2)
     expect(await counts(third, 'notes')).toEqual({ docs: 1, streams: 2, members: 2 })
     third.close()
+  })
+
+  it('a version clear keeps stream rows with a new gen, so a round that read the old gen is skipped', async () => {
+    const name = dbName()
+    const key = { collection: 'notes', scope: 's1' }
+    const db = await openDatabase(name, [defineCollection({ name: 'notes', scope: true })])
+    const doc = (id: string) => ({ id, doc: { _id: id } })
+    await applyResponse(db, [{ key, gen: 0, response: { changes: [doc('a')], checkpoint: 3, hasMore: false } }], [defineCollection({ name: 'notes', scope: true })])
+    const [{ gen }] = await readStreams(db, [key])
+
+    const v2 = [defineCollection({ name: 'notes', scope: true, version: 2 })]
+    const again = await openDatabase(name, v2)
+    await applyResponse(db, [{ key, gen, response: { changes: [doc('stale')], checkpoint: 9, hasMore: false } }], v2)
+    expect(await again.table('notes').count()).toBe(0)
+    expect(await readStreams(again, [key])).toMatchObject([{ checkpoint: null, gen: gen + 1 }])
+    db.close()
+    again.close()
+  })
+
+  it('checks versions under the round lock', async () => {
+    const name = dbName()
+    let release!: () => void
+    const held = withLock(`apartx-sync:${name}:round`, () => new Promise<void>((r) => (release = r)))
+    let opened = false
+    const opening = openDatabase(name, [defineCollection({ name: 'notes' })]).then((db) => {
+      opened = true
+      return db
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    expect(opened).toBe(false)
+    release()
+    await held
+    ;(await opening).close()
   })
 
   it('closes a stale connection when another one upgrades the schema', async () => {
@@ -162,7 +205,7 @@ describe('openDatabase', () => {
     )
     expect(first.isOpen()).toBe(false)
     expect(second.table('notes').schema.indexes.map((i) => i.src)).toEqual(['b'])
-    expect(await counts(second, 'notes')).toEqual({ docs: 0, streams: 0, members: 0 })
+    expect(await counts(second, 'notes')).toEqual({ docs: 0, streams: 2, members: 0 })
     second.close()
   })
 
