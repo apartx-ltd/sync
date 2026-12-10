@@ -27,7 +27,7 @@ are optional peers. `mongodb` `^6 || ^7` is accepted; the test suite runs agains
 | Entry | Contents |
 | --- | --- |
 | `@apartx/sync` | `defineCollection`, `createSync`, `httpTransport`, collections and cursors, protocol types, `SyncError` |
-| `@apartx/sync/engine-mingo` | `mingoEngine()` — the default query engine, on [mingo](https://github.com/kofrasa/mingo) |
+| `@apartx/sync/engine-mingo` | `mingoEngine()` — the portable query engine, on [mingo](https://github.com/kofrasa/mingo) |
 | `@apartx/sync/engine-minimongo` | `minimongoEngine({ Minimongo, LocalCollection })` — Meteor's Minimongo, passed in |
 | `@apartx/sync/tracker` | `trackerReactivity(Tracker)` — reactive sync reads for Meteor's Tracker, passed in |
 | `@apartx/sync/svelte` | `live()` — a Svelte 5 rune |
@@ -100,7 +100,8 @@ cannot cancel a request still in flight.
 
 ### Query engines
 
-The engine matches selectors, sorts and projects. `mingoEngine()` works anywhere. In a Meteor app pass
+The engine matches selectors, sorts and projects; `createSync` has no default, pass one. `mingoEngine()` works
+anywhere. In a Meteor app pass
 Minimongo instead, so local queries behave exactly like Meteor's:
 
 ```ts
@@ -170,7 +171,7 @@ const notes = mongoSource<Ctx, Note>({
     return { projectId: scope }
   },
   membershipFields: ['projectId'],   // a change here moves the doc between scopes
-  fields: { title: 1, projectId: 1, pinned: 1 },
+  fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 }, // the client's Note shape
   removals,
 })
 for (const key of notes.requiredIndexes()) await db.collection('notes').createIndex(key)
@@ -248,6 +249,7 @@ days is reset. An unreadable checkpoint is answered with `reset` too.
   to an in-memory sort.
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
+- Types are tested with `moduleResolution: bundler`.
 
 ## License
 

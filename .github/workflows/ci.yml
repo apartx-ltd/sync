@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -18,8 +25,15 @@ jobs:
         with:
           path: ~/.cache/mongodb-binaries
           key: mongodb-binaries-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: mongodb-binaries-${{ runner.os }}-
       - run: npm ci
       - run: npm run check
       - run: npm test
       - run: npm run build
+      # Every entry loads from dist with plain Node (svelte is skipped: it needs the consumer's compiler).
+      - name: Smoke-import the built entries
+        run: |
+          for entry in index engine-mingo engine-minimongo tracker server/index server-mongo/index; do
+            node --input-type=module -e "await import('./dist/$entry.js')"
+          done
       - run: npm pack --dry-run
