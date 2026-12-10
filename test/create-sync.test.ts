@@ -237,6 +237,43 @@ describe('createSync', () => {
     await sync.close()
   })
 
+  it('a doc moved from an inactive scope into an active one and then deleted leaves no ghost', async () => {
+    const { notes, make } = setup()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    notes.put({ _id: 'y', owner: 'u1', scope: 'march', n: 2 })
+    const sync = make()
+    sync.scopes('notes').set(['march'])
+    await sync.pull()
+    sync.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await sync.pull()
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['x', 'y'])
+    notes.remove('x')
+    await sync.pull()
+    // y, held only by the inactive scope, stays.
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['y'])
+    await sync.close()
+  })
+
+  it('reactivating an inactive scope pulls it again from scratch', async () => {
+    const { notes, transport, make } = setup()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    const sync = make()
+    sync.scopes('notes').set(['march'])
+    await sync.pull()
+    sync.scopes('notes').set(['december'])
+    await sync.pull()
+    sync.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await sync.pull()
+    const march = transport.calls.slice(before).flatMap((c) => c.streams).find((s) => s.scope === 'march')
+    expect(march?.checkpoint).toBeNull()
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['x'])
+    await sync.pull()
+    expect(transport.calls.at(-1)!.streams.find((s) => s.scope === 'march')?.checkpoint).not.toBeNull()
+    await sync.close()
+  })
+
   it('resync rejects once closed', async () => {
     const sync = setup().make()
     await sync.close()

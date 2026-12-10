@@ -7,7 +7,7 @@ import type { QueryEngine } from './query/engine'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { createScheduler } from './replication/scheduler'
-import { readStreams } from './replication/store'
+import { markDormant, readStreams } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
 
@@ -89,11 +89,31 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     })
   }
 
+  // Scopes dropped from the active list are marked dormant under the round lock, before the next round.
+  let dormancy: Promise<void> = Promise.resolve()
+
+  function retire(collection: string, scopes: string[]): void {
+    const keys = scopes.map((scope) => ({ collection, scope }))
+    dormancy = dormancy.then(async () => {
+      try {
+        const db = await database
+        await withLock(`apartx-sync:${db.name}:round`, async () => {
+          if (!closed) await markDormant(db, keys)
+        })
+      } catch (error) {
+        if (closed) return
+        const message = error instanceof Error ? error.message : String(error)
+        console.warn(`@apartx/sync: could not mark scopes of "${collection}" inactive: ${message}`)
+      }
+    })
+  }
+
   async function round(): Promise<void> {
     if (closed) return
     try {
       const db = await database
       const clientId = await id
+      await dormancy
       if (closed) return
       status.set({ syncing: true })
       const { errors } = await runRound(
@@ -216,6 +236,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
         const previous = activeScopes.get(collection) ?? []
         const next = [...new Set(list)]
         activeScopes.set(collection, next)
+        const removed = previous.filter((s) => !next.includes(s))
+        if (!closed && removed.length > 0) retire(collection, removed)
         if (closed || next.every((s) => previous.includes(s))) return
         scheduler.kick()
       },

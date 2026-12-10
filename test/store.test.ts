@@ -3,7 +3,7 @@ import type Dexie from 'dexie'
 import { defineCollection } from '../src/define'
 import { openDatabase } from '../src/db'
 import type { StreamKey, StreamResponse } from '../src/protocol'
-import { applyResponse, dropMembers, markReset, memberIds, readStreams, streamId, touchDigest } from '../src/replication/store'
+import { applyResponse, dropMembers, markDormant, markReset, memberIds, readStreams, streamId, touchDigest, wakeStreams } from '../src/replication/store'
 
 let counter = 0
 const defs = [
@@ -130,6 +130,32 @@ describe('store', () => {
     expect(await ids(db)).toEqual(['b'])
     expect(await memberIds(db, s1)).toEqual([])
     expect(await memberIds(db, s2)).toEqual(['b'])
+  })
+
+  it('a doc whose last active membership goes is deleted with its dormant memberships', async () => {
+    const db = await open()
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a'), doc('b')]) }, { key: s2, gen: 0, response: resp([doc('a')]) }], defs)
+    await markDormant(db, [s1, { collection: 'notes', scope: 'never' }])
+    expect((await readStreams(db, [s1]))[0].dormant).toBe(true)
+    expect(await db.table('_streams').count()).toBe(2)
+    await dropMembers(db, s2, ['a'])
+    expect(await ids(db)).toEqual(['b']) // b is held only by the dormant stream: it stays
+    expect(await memberIds(db, s1)).toEqual(['b'])
+  })
+
+  it('wakeStreams resets dormant streams only; a pull clears the flag', async () => {
+    const db = await open()
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a')], { checkpoint: 5 }) }, { key: s2, gen: 0, response: resp([], { checkpoint: 6 }) }], defs)
+    await markDormant(db, [s1])
+    await wakeStreams(db, [s1, s2])
+    const [one, two] = await readStreams(db, [s1, s2])
+    expect(one).toMatchObject({ checkpoint: null, gen: 1, sweepPending: true })
+    expect(one.dormant).toBeUndefined()
+    expect(two).toMatchObject({ checkpoint: 6, gen: 0 })
+    await markDormant(db, [s2])
+    await applyResponse(db, [{ key: s2, gen: 0, response: resp([], { checkpoint: 7 }) }], defs)
+    expect((await readStreams(db, [s2]))[0]).toMatchObject({ checkpoint: 7, gen: 0 })
+    expect((await readStreams(db, [s2]))[0].dormant).toBeUndefined()
   })
 
   it('markReset and touchDigest update the stream row', async () => {

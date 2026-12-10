@@ -75,6 +75,10 @@ handle.stop()
 sync.status.subscribe(({ syncing, error }) => showSpinner(syncing, error))
 ```
 
+A scope dropped from the list becomes inactive: its docs stay queryable as they were (they are not
+evicted yet; eviction comes in a later version) but are no longer updated. A doc it shares with an active
+scope follows the active one, deletion included. Setting the scope again pulls it afresh from the server.
+
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
 60 s; failures back off), when the browser comes back online or the tab becomes visible, when scopes are
