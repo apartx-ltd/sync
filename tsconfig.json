@@ -8,7 +8,7 @@
     "skipLibCheck": true,
     "noEmit": true,
     "isolatedModules": true,
-    "types": ["svelte"]
+    "types": []
   },
   "include": ["src"],
   "exclude": ["src/server", "src/server-mongo"]

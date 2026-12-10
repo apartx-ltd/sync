@@ -1,3 +1,5 @@
+/// <reference types="svelte" />
+import { untrack } from 'svelte'
 import type { Doc } from '../protocol'
 import type { Cursor } from '../query/collection'
 
@@ -22,7 +24,7 @@ export function live<T extends Doc>(query: () => Cursor<T>): Live<T> {
     const cursor = query()
     const id = ++generation
     ready = false
-    const handle = cursor.observe(
+    const handle = untrack(() => cursor.observe(
       (docs) => {
         if (id !== generation) return
         current = docs
@@ -33,7 +35,7 @@ export function live<T extends Doc>(query: () => Cursor<T>): Live<T> {
         if (id !== generation) return
         error = failure
       },
-    )
+    ))
     return () => {
       generation++
       handle.stop()

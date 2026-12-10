@@ -1,7 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "types": ["node", "svelte"]
+    "types": ["node"]
   },
   "include": ["src/server", "src/server-mongo", "test", "*.config.ts"],
   "exclude": []

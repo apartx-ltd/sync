@@ -1,3 +1,4 @@
+/// <reference types="svelte" />
 import { afterEach, describe, expect, it } from 'vitest'
 import { flushSync } from 'svelte'
 import { defineCollection } from '../src/define'
@@ -130,6 +131,19 @@ describe('live()', () => {
     staleNext([{ _id: 'old' }])
     staleFail(new Error('old failure'))
     expect(q.current).toEqual([{ _id: 'new' }])
+    expect(q.error).toBeUndefined()
+  })
+
+  it('ignores deliveries and errors after the root is destroyed', () => {
+    const { cursor, state } = fakeCursor()
+    let q!: ReturnType<typeof live<Row>>
+    const stop = $effect.root(() => { q = live(() => cursor) })
+    flushSync()
+    state.next([{ _id: 'a' }])
+    stop()
+    state.next([{ _id: 'late' }])
+    state.fail(new Error('late'))
+    expect(q.current).toEqual([{ _id: 'a' }])
     expect(q.error).toBeUndefined()
   })
 })
