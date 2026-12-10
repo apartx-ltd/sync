@@ -54,11 +54,25 @@ function errorValue(error: unknown): { code: string; message: string } {
   return { code: 'internal', message: String(error) }
 }
 
+function positive(name: string, value: number | undefined, fallback: number, integer = true): number {
+  if (value === undefined) return fallback
+  if (value > 0 && (integer ? Number.isInteger(value) : Number.isFinite(value))) return value
+  throw new SyncError('bad_request', `${name} must be a positive ${integer ? 'integer' : 'number'}`)
+}
+
+/** `navigator.onLine` where the platform has it; otherwise assume online. */
+function initiallyOnline(): boolean {
+  const online = (globalThis as { navigator?: { onLine?: unknown } }).navigator?.onLine
+  return typeof online === 'boolean' ? online : true
+}
+
 /** Ties the local database, the collections and the transport together. Returns synchronously. */
 export function createSync<C extends Record<string, CollectionDef<any>>>(options: SyncOptions<C>): Sync<C> {
   const defs = Object.values(options.collections) as CollectionDef[]
-  const requestTimeout = options.requestTimeout ?? 60_000
-  const status = createStatus()
+  const pullLimit = positive('pullLimit', options.pullLimit, 200)
+  const maxStreamsPerRequest = positive('maxStreamsPerRequest', options.maxStreamsPerRequest, 100)
+  const requestTimeout = positive('requestTimeout', options.requestTimeout, 60_000, false)
+  const status = createStatus(initiallyOnline())
   const activeScopes = new Map<string, string[]>()
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
@@ -67,11 +81,13 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     onStale() {
       closed = true
       closedError = new SyncError('closed', STALE_MESSAGE)
+      stop()
+      unsubscribeSignal?.()
       status.set({ syncing: false, error: { code: 'closed', message: STALE_MESSAGE } })
     },
   })
   const ready = database.then(() => {})
-  ready.catch(() => {})
+  ready.catch((error) => status.set({ error: errorValue(error) }))
   const id = database.then(readClientId)
   id.catch(() => {})
 
@@ -119,14 +135,14 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       await dormancy
       if (closed) return
       status.set({ syncing: true })
-      const { errors } = await runRound(
+      const { errors, reset } = await runRound(
         {
           db,
           defs,
           transport: options.transport,
           clientId,
-          limit: options.pullLimit ?? 200,
-          maxStreamsPerRequest: options.maxStreamsPerRequest ?? 100,
+          limit: pullLimit,
+          maxStreamsPerRequest,
           isClosed: () => closed,
           reconcileAfter: options.reconcileAfter ?? 86_400_000,
           requestTimeout,
@@ -134,6 +150,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
         activeKeys(),
       )
       if (closed) return
+      // A stream reset by reconciliation is pulled again at once rather than at the next poll.
+      if (reset) scheduler.kick()
       const first = errors[0]
       status.set(
         first
@@ -237,6 +255,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       },
       set(list: string[]): void {
         if (!def.scope) throw new SyncError('bad_request', `collection "${collection}" has no scopes`)
+        if (list.some((s) => typeof s !== 'string' || s === '')) throw new SyncError('bad_request', 'a scope must be a non-empty string')
         const previous = activeScopes.get(collection) ?? []
         const next = [...new Set(list)]
         activeScopes.set(collection, next)

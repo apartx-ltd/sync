@@ -11,8 +11,8 @@ export interface Status {
   subscribe(run: (v: StatusValue) => void): () => void
 }
 
-export function createStatus(): Status & { set(patch: Partial<StatusValue>): void } {
-  let current: StatusValue = { online: true, syncing: false, lastSyncedAt: null, error: null }
+export function createStatus(online = true): Status & { set(patch: Partial<StatusValue>): void } {
+  let current: StatusValue = { online, syncing: false, lastSyncedAt: null, error: null }
   const listeners = new Set<(v: StatusValue) => void>()
   return {
     get current() {

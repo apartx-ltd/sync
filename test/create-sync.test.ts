@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import Dexie from 'dexie'
 import { withLock } from '../src/lock'
 import { defineCollection } from '../src/define'
 import { createSync } from '../src/create-sync'
@@ -300,6 +301,71 @@ describe('createSync', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('request timed out'))
     warn.mockRestore()
     await sync.close()
+  })
+
+  it('stops its scheduler and signal listener when another tab changes the schema', async () => {
+    const { transport, make } = setup()
+    const window = { addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    vi.stubGlobal('window', window)
+    try {
+      const unsubscribe = vi.fn()
+      const watched: Transport = { pull: (req) => transport.pull(req), onSignal: () => unsubscribe }
+      const name = uniqueName()
+      const old = make(name, watched)
+      await old.ready
+      old.start()
+      expect(window.addEventListener).toHaveBeenCalled()
+      const upgraded = createSync({
+        name,
+        collections: { ...collections, tasks: defineCollection<Note>({ name: 'tasks', indexes: [{ n: 1 }] }) },
+        transport,
+        engine: mingoEngine(),
+        autoStart: false,
+      })
+      await upgraded.ready
+      expect(old.status.current.error).toMatchObject({ code: 'closed' })
+      expect(unsubscribe).toHaveBeenCalled()
+      expect(window.removeEventListener).toHaveBeenCalledTimes(window.addEventListener.mock.calls.length)
+      await old.close()
+      await upgraded.close()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a database that fails to open sets status.error', async () => {
+    const spy = vi.spyOn(Dexie.prototype, 'transaction').mockImplementationOnce(() => Promise.reject(new Error('open failed')) as never)
+    try {
+      const sync = setup().make()
+      await expect(sync.ready).rejects.toThrow('open failed')
+      expect(sync.status.current.error).toEqual({ code: 'internal', message: 'open failed' })
+      await sync.close()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('takes the initial online status from navigator.onLine', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    try {
+      const sync = setup().make()
+      expect(sync.status.current.online).toBe(false)
+      await sync.close()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rejects an empty scope and non-positive limits with bad_request', async () => {
+    const { transport } = setup()
+    const sync = setup().make()
+    expect(() => sync.scopes('notes').set(['a', ''])).toThrowError(expect.objectContaining({ code: 'bad_request' }))
+    expect(sync.scopes('notes').get()).toEqual([])
+    await sync.close()
+    const base = { name: uniqueName(), collections, transport, engine: mingoEngine(), autoStart: false }
+    for (const bad of [{ pullLimit: 0 }, { pullLimit: 1.5 }, { maxStreamsPerRequest: -1 }, { requestTimeout: 0 }]) {
+      expect(() => createSync({ ...base, ...bad })).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request' }))
+    }
   })
 
   it('resync rejects once closed', async () => {

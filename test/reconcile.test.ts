@@ -256,6 +256,33 @@ describe('reconciliation in createSync', () => {
     await sync.close()
   })
 
+  it('a reset found by auto-reconciliation runs a follow-up round at once', async () => {
+    const { transport, hidden, seed } = setup()
+    seed('s1', 3)
+    hidden.add('s1:s1-2') // the client never receives it
+    const sync = createSync({
+      name: uniqueName(),
+      collections,
+      transport,
+      engine: mingoEngine(),
+      autoStart: false,
+      reconcileAfter: 60_000,
+      pollInterval: 1e9,
+    })
+    sync.scopes('notes').set(['s1'])
+    at(0)
+    await sync.pull()
+    hidden.delete('s1:s1-2') // visible on the server now, but no change event will ever carry it
+    at(61_000)
+    await sync.pull() // stale: becomes a suspect
+    at(91_000)
+    sync.start() // ripe: confirmed, reset, and pulled again right away
+    await expect
+      .poll(async () => (await sync.collections.notes.find().fetchAsync()).map((d) => d._id).sort())
+      .toEqual(['s1-0', 's1-1', 's1-2'])
+    await sync.close()
+  })
+
   it('does not reconcile a stream that is not stale', async () => {
     const { transport, seed } = setup()
     seed('s1', 3)

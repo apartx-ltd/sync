@@ -2,7 +2,7 @@ import type Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
-import { reconcileQuietly, SUSPECT_AGE, timed } from './reconcile'
+import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
 import { applyResponse, readStreams, wakeStreams, type StreamState } from './store'
 
 export interface RoundContext {
@@ -31,7 +31,7 @@ const MAX_REQUESTS = 1000
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
  * the server as of its checkpoint.
  */
-export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors: RoundError[] }> {
+export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors: RoundError[]; reset?: boolean }> {
   return withLock(`apartx-sync:${ctx.db.name}:round`, async () => {
     const errors: RoundError[] = []
     const drained: StreamKey[] = []
@@ -81,8 +81,9 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
       // Streams that got nothing (the server ran out of budget before them) go first next time.
       pending = [...empty, ...fed]
     }
-    if (ctx.reconcileAfter !== undefined && !ctx.isClosed()) await reconcileStalest(ctx, drained, ctx.reconcileAfter)
-    return { errors }
+    if (ctx.reconcileAfter === undefined || ctx.isClosed()) return { errors }
+    const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)
+    return { errors, reset: result === 'reset' }
   })
 }
 
@@ -90,12 +91,12 @@ const oldest = (states: StreamState[], at: (s: StreamState) => number): StreamSt
   states.reduce<StreamState | undefined>((a, b) => (a && at(a) <= at(b) ? a : b), undefined)
 
 /** Reconciles one stream: ripe suspects to confirm first, otherwise the stalest digest. */
-async function reconcileStalest(ctx: RoundContext, keys: StreamKey[], after: number): Promise<void> {
+async function reconcileStalest(ctx: RoundContext, keys: StreamKey[], after: number): Promise<ReconcileResult | 'failed' | undefined> {
   const now = Date.now()
   const pulled = (await readStreams(ctx.db, keys)).filter((s) => s.lastPulledAt !== null)
   const ripe = pulled.filter((s) => s.suspects?.length && now - (s.suspectsAt ?? 0) >= SUSPECT_AGE)
   const stale = pulled.filter((s) => now - (s.lastDigestAt ?? 0) > after)
   const pick = oldest(ripe, (s) => s.suspectsAt ?? 0) ?? oldest(stale, (s) => s.lastDigestAt ?? 0)
-  if (!pick) return
-  await reconcileQuietly(ctx, { collection: pick.collection, scope: pick.scope })
+  if (!pick) return undefined
+  return reconcileQuietly(ctx, { collection: pick.collection, scope: pick.scope })
 }

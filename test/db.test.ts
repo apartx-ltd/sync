@@ -247,6 +247,18 @@ describe('openDatabase', () => {
     expect(captured!.isOpen()).toBe(false)
   })
 
+  it('makes a v4 clientId without crypto.randomUUID', async () => {
+    const db = await openDatabase(dbName(), [defineCollection({ name: 'notes' })])
+    const real = globalThis.crypto
+    vi.stubGlobal('crypto', { getRandomValues: (a: Uint8Array<ArrayBuffer>) => real.getRandomValues(a) })
+    try {
+      expect(await clientId(db)).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    } finally {
+      vi.unstubAllGlobals()
+      db.close()
+    }
+  })
+
   it('returns the same clientId across reopen and a different one for another database', async () => {
     const defs = [defineCollection({ name: 'notes' })]
     const name = dbName()
