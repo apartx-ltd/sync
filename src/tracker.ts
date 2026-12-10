@@ -3,7 +3,13 @@ import type { Cursor, ReactivityHooks } from './query/collection'
 
 export interface TrackerLike {
   active: boolean
-  currentComputation: { onInvalidate(fn: () => void): void; onStop(fn: () => void): void; stopped: boolean } | null
+  currentComputation: {
+    onInvalidate(fn: () => void): void
+    onStop(fn: () => void): void
+    stopped: boolean
+    /** True only during the synchronous part of the computation's first run. */
+    firstRun: boolean
+  } | null
   Dependency: new () => { depend(): boolean; changed(): void }
   afterFlush(fn: () => void): void
 }
@@ -18,14 +24,18 @@ interface Entry {
   /** Generation the entry was created in. */
   createdGen: number
   docs: Doc[]
-  /** Observe deliveries so far. */
+  /** Observe deliveries so far (a replacement of a failed entry starts at 1 when it inherits docs). */
   deliveries: number
+  /** Deliveries of this subscription itself. */
+  own: number
   /** A snapshot was handed out before the first delivery, so the computation saw `[]`. */
   snapshotEmpty: boolean
-  /** Docs an async read of the creating run resolved with, before the first delivery. */
-  readDocs?: Doc[]
+  /** What an async read of the creating run got before the first delivery: docs, or `null` if it failed. */
+  readDocs?: Doc[] | null
   /** Was asked for after its run's flush (a read after `await`): the flush sweep must not drop it. */
   late: boolean
+  /** Replaces a failed entry: failing again before any data does not rerun the computation. */
+  retry: boolean
   errored: boolean
   dead: boolean
 }
@@ -70,11 +80,12 @@ function isPlain(value: unknown): value is Record<string, unknown> {
  *   query drops it after the flush, and stopping the computation drops all of them. A query asked for
  *   after the flush (after an `await`, through `withComputation`) cannot be judged then: it is dropped at
  *   the next invalidation if the whole run before it did not ask for it.
+ * - Reads made for a stopped computation (an async run still in flight after `stop()`) subscribe to
+ *   nothing; sync reads then return `[]`, not ready.
  * - The first result of a new subscription is read separately from the async read that created it. When
- *   the two differ (a write landed in between), the computation reruns.
- * - A failed subscription reruns the computation once and stays failed: async reads then reject with
- *   their own error, sync reads keep the last result. It is subscribed again when a run stops asking for
- *   it and a later run asks again.
+ *   the two differ (a write landed in between, or the read failed), the computation reruns.
+ * - A failed subscription reruns the computation. The next read of the query subscribes again (sync reads
+ *   meanwhile keep the last result); if that fails too before any data, it does not rerun again.
  */
 export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
   const states = new WeakMap<Computation, State>()
@@ -85,38 +96,42 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
     state.entries.delete(key)
   }
 
+  function watch(computation: Computation, state: State): void {
+    if (state.watching || computation.stopped) return
+    state.watching = true
+    computation.onInvalidate(() => {
+      state.watching = false
+      const ended = state.gen++
+      const gen = state.gen
+      // Late queries are dropped once a whole run went by without asking for them.
+      for (const [key, entry] of state.entries) if (entry.late && entry.gen < ended) drop(state, key, entry)
+      // After the rerun's synchronous part, drop the other queries it no longer asked for.
+      Tracker.afterFlush(() => {
+        if (state.gen !== gen || computation.stopped) return
+        state.flushed = gen
+        for (const [key, entry] of state.entries) if (!entry.late && entry.gen < gen) drop(state, key, entry)
+        // A run that read nothing still has to end the late queries' lives at its invalidation.
+        if (state.entries.size > 0) watch(computation, state)
+      })
+    })
+  }
+
   function stateOf(computation: Computation): State {
     let state = states.get(computation)
     if (!state) {
-      const created: State = { entries: new Map(), gen: 0, flushed: -1, watching: false }
+      // Created after the first run's synchronous part: every read now is late.
+      const created: State = { entries: new Map(), gen: 0, flushed: computation.firstRun ? -1 : 0, watching: false }
       state = created
       states.set(computation, created)
       computation.onStop(() => {
         for (const [key, entry] of created.entries) drop(created, key, entry)
       })
-      // The run that creates the state may not be inside a flush; its synchronous part ends before the
-      // next microtask either way.
+      // The first run may not be inside a flush; its synchronous part ends before the next microtask.
       queueMicrotask(() => {
         if (created.gen === 0) created.flushed = 0
       })
     }
-    if (!state.watching) {
-      const watched = state
-      watched.watching = true
-      computation.onInvalidate(() => {
-        watched.watching = false
-        const ended = watched.gen++
-        const gen = watched.gen
-        // Late queries are dropped once a whole run went by without asking for them.
-        for (const [key, entry] of watched.entries) if (entry.late && entry.gen < ended) drop(watched, key, entry)
-        // After the rerun's synchronous part, drop the other queries it no longer asked for.
-        Tracker.afterFlush(() => {
-          if (watched.gen !== gen) return
-          watched.flushed = gen
-          for (const [key, entry] of watched.entries) if (!entry.late && entry.gen < gen) drop(watched, key, entry)
-        })
-      })
-    }
+    watch(computation, state)
     return state
   }
 
@@ -125,40 +140,54 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
     entry.dependency.changed()
   }
 
+  function subscribe(computation: Computation, state: State, cursor: Cursor<any>, failed?: Entry): Entry {
+    const entry: Entry = {
+      dependency: failed?.dependency ?? new Tracker.Dependency(),
+      handle: { stop() {} },
+      gen: state.gen,
+      createdGen: state.gen,
+      docs: failed?.docs ?? [],
+      deliveries: failed && failed.deliveries > 0 ? 1 : 0,
+      own: 0,
+      snapshotEmpty: false,
+      late: failed?.late ?? false,
+      retry: failed !== undefined,
+      errored: false,
+      dead: false,
+    }
+    state.entries.set(cursor.key, entry)
+    entry.handle = cursor.observe(
+      (docs) => {
+        if (entry.dead || entry.errored) return
+        const previous = entry.docs
+        entry.docs = docs
+        entry.deliveries++
+        entry.own++
+        if (entry.own > 1 || entry.snapshotEmpty || entry.readDocs === null) return changed(computation, entry)
+        // What the computation saw: its own async read, or (for a replacement) the failed entry's docs.
+        const seen = entry.readDocs ?? (entry.retry && entry.deliveries > 1 ? previous : undefined)
+        entry.readDocs = undefined
+        if (seen && !same(seen, docs)) changed(computation, entry)
+      },
+      () => {
+        if (entry.dead || entry.errored) return
+        entry.errored = true
+        if (entry.retry && entry.own === 0) return
+        changed(computation, entry)
+      },
+    )
+    return entry
+  }
+
   function entryFor(computation: Computation, cursor: Cursor<any>): { entry: Entry; state: State } {
     const state = stateOf(computation)
     let entry = state.entries.get(cursor.key)
-    if (!entry) {
-      const created: Entry = {
-        dependency: new Tracker.Dependency(),
-        handle: { stop() {} },
-        gen: state.gen,
-        createdGen: state.gen,
-        docs: [],
-        deliveries: 0,
-        snapshotEmpty: false,
-        late: false,
-        errored: false,
-        dead: false,
-      }
-      entry = created
-      state.entries.set(cursor.key, created)
-      created.handle = cursor.observe(
-        (docs) => {
-          if (created.dead || created.errored) return
-          created.docs = docs
-          created.deliveries++
-          if (created.deliveries > 1 || created.snapshotEmpty) return changed(computation, created)
-          if (created.readDocs && !same(created.readDocs, docs)) changed(computation, created)
-          created.readDocs = undefined
-        },
-        () => {
-          if (created.dead || created.errored) return
-          created.errored = true
-          changed(computation, created)
-        },
-      )
+    if (entry?.errored) {
+      entry.dead = true
+      entry.handle.stop()
+      entry = subscribe(computation, state, cursor, entry)
     }
+    if (!entry) entry = subscribe(computation, state, cursor)
     entry.gen = state.gen
     if (state.flushed === state.gen) entry.late = true
     entry.dependency.depend()
@@ -168,27 +197,28 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
   return {
     depend(cursor) {
       const computation = Tracker.currentComputation
-      if (!computation) return
+      if (!computation || computation.stopped) return
       const { entry, state } = entryFor(computation, cursor)
-      if (entry.deliveries > 0 || entry.createdGen !== state.gen) return
+      if (entry.own > 0 || entry.createdGen !== state.gen) return
       const gen = state.gen
       return (docs) => {
         if (entry.dead || state.gen !== gen) return
-        if (entry.deliveries === 0) {
+        if (entry.own === 0) {
           entry.readDocs = docs
           return
         }
-        if (entry.deliveries === 1 && !same(docs, entry.docs)) changed(computation, entry)
+        if (entry.own === 1 && (docs === null || !same(docs, entry.docs))) changed(computation, entry)
       }
     },
 
     snapshot<T>(cursor: Cursor<T & Doc>) {
       const computation = Tracker.currentComputation
       if (!computation) throw new SyncError('reactive_context_required')
+      if (computation.stopped) return { docs: [], ready: false }
       const { entry } = entryFor(computation, cursor)
       const ready = entry.deliveries > 0
       if (!ready) entry.snapshotEmpty = true
-      return { docs: entry.docs as T[], ready }
+      return { docs: entry.docs.slice() as T[], ready }
     },
   }
 }

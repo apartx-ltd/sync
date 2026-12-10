@@ -7,6 +7,10 @@ import { Collection, Cursor } from '../src/query/collection'
 import type { QueryEngine } from '../src/query/engine'
 import { SyncError } from '../src/protocol'
 import { trackerReactivity } from '../src/tracker'
+import { createSync } from '../src/create-sync'
+import { createSyncServer } from '../src/server/index'
+import { memorySource } from '../src/server/memory-source'
+import { inProcessTransport } from './support/in-process-transport'
 import { FakeTracker, type Computation } from './support/fake-tracker'
 
 let counter = 0
@@ -92,6 +96,7 @@ describe('trackerReactivity', () => {
   })
 
   it('a read after await is reactive only through withComputation', async () => {
+    const stats = trackObserves()
     const { Tracker, notes, addNote } = await setup()
     const plain: number[] = []
     const wrapped: number[] = []
@@ -108,6 +113,8 @@ describe('trackerReactivity', () => {
     await vi.waitFor(() => expect(wrapped).toEqual([2, 3]))
     await tick()
     expect(plain).toEqual([2])
+    // The first read was already late, so the rerun's flush kept its subscription.
+    expect(stats).toEqual({ created: 1, live: 1 })
   })
 
   it('sync fetch() returns [] with ready() false, then reruns with data and ready() true', async () => {
@@ -224,7 +231,7 @@ describe('trackerReactivity', () => {
     await vi.waitFor(() => expect(gates).toHaveLength(2))
     gates[0]()
     gates[1]()
-    await vi.waitFor(() => expect(runs.sort()).toEqual([2, 3]))
+    await vi.waitFor(() => expect([...runs].sort()).toEqual([2, 3]))
     await c.firstRunPromise
     await tick()
     expect(stats).toEqual({ created: 1, live: 1 })
@@ -233,6 +240,149 @@ describe('trackerReactivity', () => {
     gates[2]()
     await vi.waitFor(() => expect(runs).toEqual([2, 3, 4]))
     expect(stats).toEqual({ created: 1, live: 1 })
+  })
+
+  it('reads of a run still in flight after stop() subscribe to nothing', async () => {
+    const stats = trackObserves()
+    const { Tracker, notes } = await setup()
+    let gate!: () => void
+    const seen: unknown[] = []
+    const c = autorun(Tracker, async (comp) => {
+      await notes.find({}).fetchAsync()
+      await new Promise<void>((resolve) => (gate = resolve))
+      seen.push((await Tracker.withComputation(comp, () => notes.find({ projectId: 'p1' }).fetchAsync())).length)
+      seen.push(Tracker.withComputation(comp, () => notes.find({ projectId: 'p1' }).ready()))
+    })
+    await vi.waitFor(() => expect(gate).toBeDefined())
+    c.stop()
+    expect(stats.live).toBe(0)
+    gate()
+    await vi.waitFor(() => expect(seen).toEqual([2, false]))
+    await tick()
+    expect(stats.live).toBe(0)
+  })
+
+  it('a late query is dropped even when the following runs read nothing', async () => {
+    const stats = trackObserves()
+    const { Tracker, notes } = await setup()
+    const toggle = new Tracker.Dependency()
+    let on = true
+    autorun(Tracker, async (comp) => {
+      toggle.depend()
+      if (!on) return
+      await notes.find({}).fetchAsync()
+      await Tracker.withComputation(comp, () => notes.find({ projectId: 'p1' }).fetchAsync())
+    })
+    await vi.waitFor(() => expect(stats.live).toBe(2))
+    on = false
+    toggle.changed()
+    await tick()
+    toggle.changed()
+    await tick()
+    expect(stats.live).toBe(0)
+  })
+
+  it('a failed subscription is replaced on the next read and stays reactive', async () => {
+    let failNext = false
+    const base = mingoEngine()
+    const engine: QueryEngine = {
+      ...base,
+      matcher(selector) {
+        const matches = base.matcher(selector)
+        return (doc) => {
+          if (failNext) {
+            failNext = false
+            throw new Error('boom')
+          }
+          return matches(doc)
+        }
+      },
+    }
+    const stats = trackObserves()
+    const { Tracker, notes, addNote } = await setup({ engine })
+    const runs: number[] = []
+    const c = autorun(Tracker, async () => {
+      runs.push((await notes.find({}).fetchAsync()).length)
+    })
+    await c.firstRunPromise
+    await tick()
+    failNext = true
+    await addNote()
+    await vi.waitFor(() => expect(runs).toEqual([2, 3]))
+    await tick()
+    expect(stats).toEqual({ created: 2, live: 1 })
+    await addNote()
+    await vi.waitFor(() => expect(runs).toEqual([2, 3, 4]))
+    await tick()
+    expect(runs).toEqual([2, 3, 4])
+  })
+
+  it('works end to end through createSync: pulled data reruns the computation', async () => {
+    type Task = { _id: string; owner: string; title: string }
+    const tasks = memorySource<{ user: string }, Task>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
+    const server = createSyncServer<{ user: string }>({ identify: (ctx) => ctx.user, sources: { tasks } })
+    const Tracker = new FakeTracker()
+    const sync = createSync({
+      name: `tracker-sync-${++counter}-${Math.random().toString(36).slice(2)}`,
+      collections: { tasks: defineCollection<Task>({ name: 'tasks' }) },
+      transport: inProcessTransport(server, { user: 'u1' }),
+      engine: mingoEngine(),
+      reactivity: trackerReactivity(Tracker),
+      autoStart: false,
+    })
+    const titles: string[][] = []
+    const c = autorun(Tracker, async () => {
+      titles.push((await sync.collections.tasks.find({}, { sort: { title: 1 } }).fetchAsync()).map((t) => t.title))
+    })
+    await c.firstRunPromise
+    tasks.put({ _id: 't1', owner: 'u1', title: 'write docs' })
+    tasks.put({ _id: 't2', owner: 'u2', title: 'hidden' })
+    await sync.pull()
+    await vi.waitFor(() => expect(titles).toEqual([[], ['write docs']]))
+    c.stop()
+    await sync.close()
+  })
+
+  it('a failed async read reruns once the subscription has data', async () => {
+    let release!: () => void
+    let holdNext: Promise<void> | null = null
+    let failNext = false
+    const base = mingoEngine()
+    const engine: QueryEngine = {
+      ...base,
+      matcher(selector) {
+        const matches = base.matcher(selector)
+        return (doc) => {
+          if (failNext) {
+            failNext = false
+            throw new Error('boom')
+          }
+          return matches(doc)
+        }
+      },
+    }
+    const { Tracker, notes } = await setup({
+      engine,
+      db: (db) => () => {
+        const hold = holdNext
+        holdNext = null
+        return hold ? hold.then(() => db) : Promise.resolve(db)
+      },
+    })
+    holdNext = new Promise<void>((resolve) => (release = resolve))
+    failNext = true
+    const runs: (number | string)[] = []
+    const c = autorun(Tracker, async () => {
+      try {
+        runs.push((await notes.find({}).fetchAsync()).length)
+      } catch (error) {
+        runs.push((error as Error).message)
+      }
+    })
+    await c.firstRunPromise
+    expect(runs).toEqual(['boom'])
+    release()
+    await vi.waitFor(() => expect(runs).toEqual(['boom', 2]))
   })
 
   it('outside a computation async reads subscribe to nothing and sync reads throw', async () => {

@@ -63,7 +63,12 @@ export class Computation {
       try {
         return this.fn(this)
       } catch (error) {
-        if (this.firstRun) return Promise.reject(error)
+        // Like Meteor: a synchronous first-run error stops the computation and is thrown from autorun.
+        if (this.firstRun) {
+          this.firstRun = false
+          this.stop()
+          throw error
+        }
         this.errors.push(error)
         return undefined
       }
@@ -147,7 +152,12 @@ export class FakeTracker {
       while (this.pending.length || this.afterFlushCallbacks.length) {
         while (this.pending.length) this.pending.shift()!.recompute()
         const fn = this.afterFlushCallbacks.shift()
-        if (fn) fn()
+        try {
+          fn?.()
+        } catch (error) {
+          // Like Meteor: a failing callback is reported and the flush goes on.
+          console.error('Exception from Tracker afterFlush function:', error)
+        }
       }
     } finally {
       this.flushing = false

@@ -14,10 +14,10 @@ export interface FindOptions {
 export interface ReactivityHooks {
   /**
    * Called synchronously by every async read before it touches the database. May return a callback
-   * that receives the docs the read resolved with, so the adapter can tell whether its own subscription
-   * saw the same data.
+   * that receives the docs the read resolved with (`null` when the read failed), so the adapter can tell
+   * whether its own subscription saw the same data.
    */
-  depend(cursor: Cursor<any>): void | ((docs: Doc[]) => void)
+  depend(cursor: Cursor<any>): void | ((docs: Doc[] | null) => void)
   snapshot?<T>(cursor: Cursor<T & Doc>): { docs: T[]; ready: boolean }
 }
 
@@ -115,9 +115,14 @@ export class Cursor<T extends Doc> {
   /** `depend` runs before the first await, so a Tracker computation sees it. */
   private async read(): Promise<T[]> {
     const seen = this.deps.hooks?.depend(this)
-    const docs = await this.execute()
-    if (seen) seen(docs)
-    return docs
+    try {
+      const docs = await this.execute()
+      if (seen) seen(docs)
+      return docs
+    } catch (error) {
+      if (seen) seen(null)
+      throw error
+    }
   }
 
   fetchAsync(): Promise<T[]> {
