@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { defineCollection } from '../src/define'
 import { openDatabase } from '../src/db'
 import { mingoEngine } from '../src/engine-mingo'
@@ -79,11 +79,9 @@ describe('Collection', () => {
     const { db, notes } = await setup()
     const seen: number[] = []
     const handle = notes.find({ projectId: 'p1' }).observe((d: any[]) => seen.push(d.length))
-    await new Promise((r) => setTimeout(r, 50))
-    expect(seen.at(-1)).toBe(4)
+    await vi.waitFor(() => expect(seen.at(-1)).toBe(4))
     await db.table('notes').put({ _id: 'h', projectId: 'p1', n: 9 })
-    await new Promise((r) => setTimeout(r, 50))
-    expect(seen.at(-1)).toBe(5)
+    await vi.waitFor(() => expect(seen.at(-1)).toBe(5))
     handle.stop()
     const count = seen.length
     await db.table('notes').put({ _id: 'i', projectId: 'p1', n: 10 })
@@ -91,13 +89,51 @@ describe('Collection', () => {
     expect(seen.length).toBe(count)
   })
 
+  it('observe reports query errors to onError, or console.error without one', async () => {
+    const { deps } = await setup()
+    const ghost = new Collection<any>({ ...deps, def: defineCollection({ name: 'ghost' }) })
+    const onError = vi.fn()
+    ghost.find({}).observe(() => {}, onError)
+    await vi.waitFor(() => expect(onError).toHaveBeenCalled())
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const handle = ghost.find({}).observe(() => {})
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled())
+    handle.stop()
+    spy.mockRestore()
+  })
+
+  it('observe routes a rejecting db() to the error path', async () => {
+    const { deps } = await setup()
+    const broken = new Collection<any>({ ...deps, db: () => Promise.reject(new Error('no db')) })
+    const onError = vi.fn()
+    broken.find({}).observe(() => {}, onError)
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'no db' })))
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    broken.find({}).subscribe(() => {})
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled())
+    spy.mockRestore()
+  })
+
+  it('stop() before the db resolves never delivers and leaves no subscription', async () => {
+    const { db, deps } = await setup()
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const late = new Collection<any>({ ...deps, db: async () => (await gate, db) })
+    const cb = vi.fn()
+    late.find({}).observe(cb).stop()
+    release()
+    await new Promise((r) => setTimeout(r, 20))
+    await db.table('notes').put({ _id: 'z', projectId: 'p9' })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(cb).not.toHaveBeenCalled()
+  })
+
   it('subscribe calls run([]) synchronously, then with data', async () => {
     const { notes } = await setup()
     const calls: number[] = []
     const off = notes.find({ projectId: 'p1' }).subscribe((d: any[]) => calls.push(d.length))
     expect(calls).toEqual([0])
-    await new Promise((r) => setTimeout(r, 50))
-    expect(calls.at(-1)).toBe(4)
+    await vi.waitFor(() => expect(calls.at(-1)).toBe(4))
     off()
   })
 
@@ -125,12 +161,32 @@ describe('Collection', () => {
     expect(notes.find({}).ready()).toBe(true)
   })
 
-  it('async methods call hooks.depend synchronously before the first await', async () => {
-    let called = false
+  it('every async method calls hooks.depend synchronously', async () => {
     const { deps } = await setup()
-    const c = new Collection<any>({ ...deps, hooks: { depend: () => { called = true } } })
-    void c.find({}).fetchAsync()
-    expect(called).toBe(true)
+    const depend = vi.fn()
+    const c = new Collection<any>({ ...deps, hooks: { depend } })
+    const calls: (() => Promise<unknown>)[] = [
+      () => c.find({}).fetchAsync(),
+      () => c.find({}).countAsync(),
+      () => c.find({}).forEachAsync(() => {}),
+      () => c.find({}).mapAsync((d) => d),
+      () => c.findOneAsync('a'),
+    ]
+    for (const call of calls) {
+      depend.mockClear()
+      const p = call()
+      expect(depend).toHaveBeenCalledTimes(1)
+      await p
+    }
+  })
+
+  it('cursor.key distinguishes regexes and object-valued options, rejects class instances', async () => {
+    const { notes } = await setup()
+    expect(notes.find({ title: /a/ }).key).not.toBe(notes.find({ title: /b/ }).key)
+    expect(notes.find({ title: /a/i }).key).not.toBe(notes.find({ title: /a/ }).key)
+    expect(notes.find({ title: /a/ }).key).toBe(notes.find({ title: /a/ }).key)
+    expect(notes.find({}, { fields: { a: 1 } }).key).not.toBe(notes.find({}, { fields: { b: 1 } }).key)
+    expect(() => notes.find({ x: new (class Foo {})() })).toThrow(SyncError)
   })
 
   it('cursor.key ignores key order and distinguishes dates and options', async () => {

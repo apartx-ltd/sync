@@ -26,8 +26,13 @@ export interface CollectionDeps<T extends Doc> {
 /** Deterministic JSON: object keys sorted, dates by time value, undefined dropped. */
 function stable(value: unknown): string {
   if (value instanceof Date) return `{"$date":${value.getTime()}}`
+  if (value instanceof RegExp) return `{"$regex":${JSON.stringify(value.source)},"$options":${JSON.stringify(value.flags)}}`
   if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? 'null' : stable(v))).join(',')}]`
   if (typeof value === 'object' && value !== null) {
+    const proto = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new SyncError('bad_request', 'Selector values must be plain objects, arrays, dates or regular expressions')
+    }
     const entries = Object.keys(value)
       .sort()
       .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
@@ -39,7 +44,7 @@ function stable(value: unknown): string {
 
 function orderedKey(spec: object | undefined): string {
   if (!spec) return 'null'
-  return `[${Object.entries(spec).map(([k, v]) => `[${JSON.stringify(k)},${v}]`).join(',')}]`
+  return `[${Object.entries(spec).map(([k, v]) => `[${JSON.stringify(k)},${stable(v)}]`).join(',')}]`
 }
 
 function select(table: Table, index: string, range: KeyRange): DexieCollection {
@@ -126,16 +131,25 @@ export class Cursor<T extends Doc> {
     return out
   }
 
-  /** `cb` runs after every change of the result, starting with the current result. */
-  observe(cb: (docs: T[]) => void): { stop(): void } {
+  /**
+   * `cb` runs after every change of the result, starting with the current result. Query errors go to
+   * `onError`, or to `console.error` when none is given.
+   */
+  observe(cb: (docs: T[]) => void, onError?: (error: unknown) => void): { stop(): void } {
+    const fail = onError ?? ((error: unknown) => console.error('@apartx/sync: observed query failed', error))
     let stopped = false
     let unsubscribe: (() => void) | undefined
     // The database is resolved before liveQuery starts so Dexie can track every read of the query.
-    void this.deps.db().then((dexie) => {
-      if (stopped) return
-      const subscription = liveQuery(() => this.execute(dexie)).subscribe({ next: cb, error: () => {} })
-      unsubscribe = () => subscription.unsubscribe()
-    })
+    this.deps.db().then(
+      (dexie) => {
+        if (stopped) return
+        const subscription = liveQuery(() => this.execute(dexie)).subscribe({ next: cb, error: fail })
+        unsubscribe = () => subscription.unsubscribe()
+      },
+      (error: unknown) => {
+        if (!stopped) fail(error)
+      },
+    )
     return {
       stop() {
         stopped = true
