@@ -86,6 +86,68 @@ describe('http', () => {
     expect(boom.onError).toHaveBeenCalled()
   })
 
+  it('a malformed req is 400 and not reported', async () => {
+    const { handler, onError } = setup()
+    const res = await handler(new Request('http://x', { method: 'POST', body: '{"op":"pull","req":{}}' }))
+    expect(res.status).toBe(400)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('500 internal, no leak, reported to the handler spy when server.pull itself rejects', async () => {
+    const { server } = setup()
+    const spy = vi.fn()
+    vi.spyOn(server, 'pull').mockRejectedValue(new Error('secret'))
+    const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }), onError: spy })
+    const body = JSON.stringify({ op: 'pull', req: pullReq() })
+    const res = await handler(new Request('http://x', { method: 'POST', body }))
+    expect(res.status).toBe(500)
+    const text = await res.text()
+    expect(JSON.parse(text).error.code).toBe('internal')
+    expect(text).not.toContain('secret')
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('405 carries Allow: POST', async () => {
+    const { handler } = setup()
+    expect((await handler(new Request('http://x'))).headers.get('allow')).toBe('POST')
+  })
+
+  it('never forwards the message of an internal error body', async () => {
+    const res = new Response(JSON.stringify({ error: { code: 'internal', message: 'secret' } }), { status: 500 })
+    const t = httpTransport({ url: 'http://x', fetch: async () => res })
+    await expect(t.pull(pullReq())).rejects.toMatchObject({ code: 'internal', message: 'internal error' })
+  })
+
+  it('validates timeout at construction', () => {
+    for (const timeout of [0, -1, NaN, Infinity, 2_147_483_648]) {
+      expect(() => httpTransport({ url: 'http://x', timeout })).toThrow(SyncError)
+    }
+    expect(() => httpTransport({ url: 'http://x', timeout: 2_147_483_647 })).not.toThrow()
+  })
+
+  it('leaves no timer behind, passes the abort signal, propagates a headers() rejection', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal: AbortSignal | null | undefined
+      const ok = httpTransport({
+        url: 'http://x',
+        fetch: async (_i, init) => {
+          signal = init?.signal
+          return new Response(JSON.stringify({ ackedThrough: 0, streams: [] }))
+        },
+      })
+      await ok.pull(pullReq())
+      expect(vi.getTimerCount()).toBe(0)
+      expect(signal).toBeInstanceOf(AbortSignal)
+      const err = new Error('no token')
+      const bad = httpTransport({ url: 'http://x', headers: () => Promise.reject(err), fetch: async () => new Response('{}') })
+      await expect(bad.pull(pullReq())).rejects.toBe(err)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('transport maps non-JSON and unknown-code error bodies', async () => {
     const t = (res: Response) => httpTransport({ url: 'http://x', fetch: async () => res })
     await expect(t(new Response('oops', { status: 502 })).pull(pullReq())).rejects.toMatchObject({

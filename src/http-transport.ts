@@ -40,13 +40,19 @@ function errorFrom(status: number, text: string): SyncError {
   const error = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error
   if (error === null || typeof error !== 'object') return fallback
   const code = typeof error.code === 'string' && CODES.has(error.code) ? (error.code as SyncErrorCode) : 'internal'
-  return new SyncError(code, typeof error.message === 'string' ? error.message : undefined)
+  return new SyncError(
+    code,
+    code === 'internal' || typeof error.message !== 'string' ? 'internal error' : error.message,
+  )
 }
 
 /** A transport that talks to `fetchHandler` over HTTP. Pull-only: there is no `onSignal`. */
 export function httpTransport(options: HttpTransportOptions): Transport {
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init))
   const timeout = options.timeout ?? 30_000
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+    throw new SyncError('bad_request', 'timeout must be a positive number of at most 2147483647 ms')
+  }
 
   async function call<T>(op: 'pull' | 'digest', req: PullRequest | DigestRequest): Promise<T> {
     const controller = new AbortController()

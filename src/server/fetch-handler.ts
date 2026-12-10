@@ -9,14 +9,17 @@ export interface FetchHandlerOptions<Ctx> {
   onError?(error: unknown): void
 }
 
-const STATUS: Record<string, number> = { unauthorized: 401, internal: 500 }
+const STATUS = new Map<string, number>([
+  ['unauthorized', 401],
+  ['internal', 500],
+])
 
 function json(status: number, body: unknown): Response {
   return new Response(encode(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
 function failure(code: string, message: string): Response {
-  return json(STATUS[code] ?? 400, { error: { code, message } })
+  return json(STATUS.get(code) ?? 400, { error: { code, message: code === 'internal' ? 'internal error' : message } })
 }
 
 /** Adapts a sync server to the Fetch API: `POST { op: 'pull' | 'digest', req }` → JSON. */
@@ -28,7 +31,10 @@ export function fetchHandler<Ctx>(
   const hidden = () => failure('internal', 'internal error')
 
   return async (request) => {
-    if (request.method !== 'POST') return json(405, { error: { code: 'bad_request', message: 'method not allowed' } })
+    if (request.method !== 'POST') {
+      const res = failure('bad_request', 'method not allowed')
+      return new Response(res.body, { status: 405, headers: { 'content-type': 'application/json', allow: 'POST' } })
+    }
 
     let ctx: Ctx | null
     try {

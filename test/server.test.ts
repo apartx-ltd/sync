@@ -34,6 +34,26 @@ describe('createSyncServer', () => {
     await expect(server.digest({ user: null }, total)).rejects.toMatchObject({ code: 'unauthorized' })
   })
 
+  it('rejects malformed requests as bad_request before any source call', async () => {
+    const source = notes(1)
+    const spy = vi.spyOn(source, 'pull')
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: source } })
+    const bad = (v: unknown) => v as never
+    for (const req of [{}, { streams: 'x' }, { streams: [null] }, { streams: [{ collection: 1, scope: null }] }, { streams: [{ collection: 'notes', scope: 3 }] }]) {
+      await expect(server.pull(u1, bad({ clientId: 'c', limit: 10, ...req }))).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    for (const req of [
+      {},
+      { collection: 'notes', scope: null },
+      { collection: 'notes', scope: null, want: 'x' },
+      { collection: 'notes', scope: null, want: { ids: [1] } },
+      { collection: 'notes', scope: undefined, want: 'total' },
+    ]) {
+      await expect(server.digest(u1, bad(req))).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(spy).not.toHaveBeenCalled()
+  })
+
   it('treats an undefined identity as unauthorized', async () => {
     const server = createSyncServer<Ctx>({
       identify: () => undefined as unknown as string | null,

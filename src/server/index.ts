@@ -39,6 +39,27 @@ export interface SyncServer<Ctx> {
 
 const BATCH = 8
 
+const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+function validateStream(s: unknown): void {
+  if (!isObject(s) || typeof s.collection !== 'string' || !(s.scope === null || typeof s.scope === 'string')) {
+    throw new SyncError('bad_request', 'malformed stream')
+  }
+}
+
+function validatePull(req: unknown): void {
+  if (!isObject(req) || !Array.isArray(req.streams)) throw new SyncError('bad_request', 'streams must be an array')
+  for (const s of req.streams) validateStream(s)
+}
+
+function validateDigest(req: unknown): void {
+  validateStream(req)
+  const want = (req as Record<string, unknown>).want
+  if (want === 'total' || want === 'buckets') return
+  if (isObject(want) && Array.isArray(want.ids) && want.ids.every((id) => typeof id === 'string')) return
+  throw new SyncError('bad_request', 'malformed want')
+}
+
 /** A stateless sync server: routes each stream of a request to its collection's source. */
 export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServer<Ctx> {
   const maxStreams = options.limits?.streams ?? 500
@@ -76,6 +97,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   return {
     async pull(ctx, req) {
       await authorize(ctx)
+      validatePull(req)
       if (req.streams.length > maxStreams) {
         throw new SyncError('limit_exceeded', `at most ${maxStreams} streams per request`)
       }
@@ -101,6 +123,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
 
     async digest(ctx, req) {
       await authorize(ctx)
+      validateDigest(req)
       const source = sourceOf(req.collection)
       if (!source.ids) throw new SyncError('not_available', `${req.collection} cannot list ids`)
       const ids: string[] = []
