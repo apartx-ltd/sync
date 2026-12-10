@@ -111,6 +111,27 @@ describe('mongoSource', () => {
     expect(await pull(source, two.checkpoint, 's1', { user: 'u1', groups: ['u1'] })).toEqual(reset)
   })
 
+  it('the reset age follows the removal log TTL', async () => {
+    const db = freshDb()
+    const clock = { now: START }
+    const collection = db.collection('notes')
+    const source = mongoSource<Ctx, Note>({
+      collection,
+      accessField: 'owner',
+      access: (c) => [c.user],
+      scope: scopeFilter,
+      removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
+      now: () => clock.now,
+    })
+    await tracked(source).insertOne(note('d1'))
+    clock.now += LAG + 1
+    const first = await pull(source, null)
+    clock.now += 9 * DAY - LAG - 1
+    expect((await pull(source, first.checkpoint)).reset).toBeUndefined()
+    clock.now += LAG + 2
+    expect((await pull(source, first.checkpoint)).reset).toBe(true)
+  })
+
   it('resets when the removal position is older than 29 days', async () => {
     const { source, put, settle, clock } = setup()
     await put(note('d1'))
@@ -193,7 +214,7 @@ describe('mongoSource', () => {
     expect((await pull(exclusion.source, ex.checkpoint)).changes).toEqual([])
   })
 
-  it('calls access() once per ctx object across several streams', async () => {
+  it('calls access() once per request across several streams, again on the next request with the same ctx', async () => {
     const access = vi.fn((c: Ctx) => [c.user])
     const { source, put, settle } = setup({ access })
     await put(note('a', 0, 's1'))
@@ -211,8 +232,13 @@ describe('mongoSource', () => {
     })
     expect(res.streams.map((s) => ids(s.changes))).toEqual([['a'], ['b']])
     expect(access).toHaveBeenCalledTimes(1)
-    await server.pull({ user: 'u1' }, { clientId: 'c', limit: 10, streams: [{ collection: 'notes', scope: 's1', checkpoint: null }] })
+    await server.pull(c, { clientId: 'c', limit: 10, streams: [{ collection: 'notes', scope: 's1', checkpoint: null }] })
     expect(access).toHaveBeenCalledTimes(2)
+    await server.digest(c, { collection: 'notes', scope: 's1', want: 'total' })
+    expect(access).toHaveBeenCalledTimes(3)
+    await source.pull(c, { scope: 's1', checkpoint: null, limit: 10 })
+    await source.pull(c, { scope: 's1', checkpoint: null, limit: 10 })
+    expect(access).toHaveBeenCalledTimes(5) // no memo: no caching
   })
 
   it('rejects a scoped pull when no scope function is configured', async () => {
@@ -223,7 +249,7 @@ describe('mongoSource', () => {
     expect(ids((await pull(source, null, null)).changes)).toEqual(['a'])
   })
 
-  it('rejects a malformed checkpoint with bad_request', async () => {
+  it('answers a malformed checkpoint with a reset', async () => {
     const { source, put, settle } = setup()
     await put(note('a'))
     settle()
@@ -242,7 +268,8 @@ describe('mongoSource', () => {
       { ...good, r: { at: good.r.at, id: 'zz' } },
       { ...good, r: { at: good.r.at, id: 'FFFFFFFFFFFFFFFFFFFFFFFF' } },
     ]
-    for (const cp of bad) await expect(pull(source, cp)).rejects.toMatchObject({ name: 'SyncError', code: 'bad_request' })
+    const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
+    for (const cp of bad) expect(await pull(source, cp)).toEqual(reset)
     expect((await pull(source, good)).changes).toEqual([])
   })
 
@@ -409,13 +436,13 @@ describe('mongoSource', () => {
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { n: 1 } })).not.toThrow()
   })
 
-  it('rejects checkpoint times outside the Date range', async () => {
+  it('resets on checkpoint times outside the Date range', async () => {
     const { source, put, settle } = setup()
     await put(note('a'))
     settle()
     const good = (await pull(source, null)).checkpoint as { t: number; r: { at: number; id: string } }
-    await expect(pull(source, { ...good, t: 8.64e15 + 1 })).rejects.toMatchObject({ code: 'bad_request' })
-    await expect(pull(source, { ...good, r: { ...good.r, at: -8.64e15 - 1 } })).rejects.toMatchObject({ code: 'bad_request' })
+    expect((await pull(source, { ...good, t: 8.64e15 + 1 })).reset).toBe(true)
+    expect((await pull(source, { ...good, r: { ...good.r, at: -8.64e15 - 1 } })).reset).toBe(true)
   })
 
   it('filter mode advances the removal position, so an active client is never reset by age', async () => {

@@ -1,4 +1,4 @@
-import { SyncError, type Change, type Doc } from '../protocol'
+import type { Change, Doc } from '../protocol'
 import type { Source } from './index'
 
 /** One state of a doc: `doc` is null once removed. */
@@ -17,7 +17,7 @@ export function memorySource<Ctx, T extends Doc>(o: {
   remove(id: string): void
   /** Drops a doc without a version bump or a deleted event (simulates a lost removal). */
   removeSilently(id: string): void
-  ids(ctx: Ctx, req: { scope: string | null }): AsyncIterable<string>
+  ids(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
 } {
   let version = 0
   const history = new Map<string, State<T>[]>()
@@ -36,15 +36,18 @@ export function memorySource<Ctx, T extends Doc>(o: {
     return null
   }
 
-  function toVersion(checkpoint: unknown): number {
+  /** The version a checkpoint stands for, or null when it is not one of ours. */
+  function toVersion(checkpoint: unknown): number | null {
     if (checkpoint === null || checkpoint === undefined) return 0
     if (typeof checkpoint === 'number' && Number.isInteger(checkpoint) && checkpoint >= 0) return checkpoint
-    throw new SyncError('bad_request', 'invalid checkpoint')
+    return null
   }
 
   return {
     async pull(ctx, { scope, checkpoint, limit }) {
       const since = toVersion(checkpoint)
+      // A checkpoint we cannot read restarts the stream instead of failing it forever.
+      if (since === null) return { changes: [], checkpoint: null, hasMore: true, reset: true }
       const pending = [...history]
         .map(([id, states]) => ({ id, states, version: states.at(-1)!.version }))
         .filter((e) => e.version > since)

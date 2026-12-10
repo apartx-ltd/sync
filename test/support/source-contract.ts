@@ -166,6 +166,13 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       await expect(pull('nope', null)).rejects.toMatchObject({ name: 'SyncError', code: 'invalid_scope' })
     })
 
+    it('answers an unparseable checkpoint with a reset', async () => {
+      await h.put(doc('d1'))
+      await h.settle()
+      const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
+      for (const cp of [-1, 'x', [], { t: 'x' }]) expect(await pull('s1', cp)).toEqual(reset)
+    })
+
     it('ids() lists exactly the docs visible now', async () => {
       await h.put(doc('a'))
       await h.put(doc('b'))

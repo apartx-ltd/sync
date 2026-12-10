@@ -31,7 +31,7 @@ are optional peers. `mongodb` `^6 || ^7` is accepted; the test suite runs agains
 | `@apartx/sync/engine-minimongo` | `minimongoEngine({ Minimongo, LocalCollection })` — Meteor's Minimongo, passed in |
 | `@apartx/sync/tracker` | `trackerReactivity(Tracker)` — reactive sync reads for Meteor's Tracker, passed in |
 | `@apartx/sync/svelte` | `live()` — a Svelte 5 rune |
-| `@apartx/sync/server` | `createSyncServer`, `fetchHandler`, `memorySource`, the `Source` interface |
+| `@apartx/sync/server` | `createSyncServer`, `fetchHandler`, `memorySource`, the `Source` interface, `SyncError` |
 | `@apartx/sync/server-mongo` | `mongoSource`, `mongoRemovals`, `tracked` |
 
 ## Client
@@ -144,9 +144,8 @@ Outside a computation, sync reads throw `SyncError('reactive_context_required')`
 
 ```ts
 import { MongoClient } from 'mongodb'
-import { createSyncServer, fetchHandler } from '@apartx/sync/server'
+import { createSyncServer, fetchHandler, SyncError } from '@apartx/sync/server'
 import { mongoRemovals, mongoSource, tracked } from '@apartx/sync/server-mongo'
-import { SyncError } from '@apartx/sync'
 
 type Ctx = { userId: string; projectIds: string[] }
 
@@ -191,8 +190,10 @@ export const handle = fetchHandler(server, {
 data to a page of docs before it is sent. `removedAt` turns a soft-removal field into deletes.
 
 `memorySource({ visible })` is an in-memory source for tests and prototypes. A source of your own
-implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit })` returning
-`{ changes, checkpoint, hasMore, reset? }`, and optionally `ids(ctx, { scope })` to support reconciliation.
+implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit, memo })` returning
+`{ changes, checkpoint, hasMore, reset? }`, and optionally `ids(ctx, { scope, memo })` to support
+reconciliation. `memo` is one object per server request, a key for caching per-request work (a `WeakMap`
+keyed by it); `mongoSource` caches `access(ctx)` that way. An unknown collection fails only its own stream.
 
 `createSyncServer` limits a request to 500 streams, 500 changes per stream and 5000 changes in all
 (`limits`); a source error other than `SyncError` is reported to `onError` and reaches the client as
@@ -210,9 +211,19 @@ The client relies on these; every source must keep them.
 - **Access is the source's job.** The source decides what `ctx` sees. The scope string comes from the
   client and is validated by the source: an invalid one is an error (`invalid_scope`), not an empty answer.
 - **Client shape.** The source returns docs as the client stores them: projected fields, a string `_id`.
-- **`deleted` only for what is invisible now.** A source sends `deleted` for a doc only when the doc was
-  visible in that stream before and is not visible there now. It never reveals an id the caller cannot see,
-  in `deleted` events included. The client keeps a doc while any stream still holds it.
+- **`deleted` only for what is invisible now.** A source sends `deleted` for a doc only when the doc is not
+  visible in that stream now. The client ignores `deleted` for ids it does not hold and keeps a doc while any
+  active stream still holds it. `memorySource` sends `deleted` only for docs that were visible in the stream
+  before. `mongoSource` guarantees less, as its removal log is kept per access value: a `deleted` id never
+  leaves the caller's access values, so `access` must be the visibility boundary. A narrowing `filter` will
+  reveal the ids (not the contents) of docs removed within the same access value, and sibling scopes receive
+  harmless `deleted` events for ids they never had.
+
+`mongoSource` with a filter function (no `accessField`/`access`) emits no removal events, and `tracked`
+sends no signals for it: a doc that leaves its view there is never sent as `deleted`. Such deletions surface only through
+reconciliation (`reconcileAfter`, or `sync.resync()`), so keep `ids()` reachable for those collections.
+A `removals` log keeps events `ttlDays` (default 30); a client whose checkpoint is older than `ttlDays − 1`
+days is reset. An unreadable checkpoint is answered with `reset` too.
 
 ## Limits
 

@@ -10,6 +10,8 @@ export interface RemovalCursor {
 const MAX_ID = 'ffffffffffffffffffffffff'
 
 export interface Removals {
+  /** How many days events are kept; a checkpoint older than that is reset. */
+  readonly ttlDays: number
   /** Failures reject; see `tracked` for what that means for the write. */
   record(collection: string, entries: { id: string; access: string }[]): Promise<void>
   /**
@@ -37,10 +39,13 @@ export function mongoRemovals(
   o: { collectionName?: string; ttlDays?: number; now?(): number } = {},
 ): Removals {
   const coll = db.collection<RemovalDoc>(o.collectionName ?? 'sync-removals')
-  const ttlSeconds = (o.ttlDays ?? 30) * 86400
+  const ttlDays = o.ttlDays ?? 30
+  const ttlSeconds = ttlDays * 86400
   const now = o.now ?? Date.now
 
   return {
+    ttlDays,
+
     async record(collection, entries) {
       if (entries.length === 0) return
       const at = new Date(now())

@@ -42,7 +42,7 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
   TrackedTarget & {
-    ids(ctx: Ctx, req: { scope: string | null }): AsyncIterable<string>
+    ids(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
     /** Indexes the pull query needs on the collection. */
     requiredIndexes(): Document[]
   }
@@ -50,7 +50,7 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
 type Checkpoint = { t: number; id: string; r: RemovalCursor; a: string }
 
 const MAX_ID = 'ffffffffffffffffffffffff'
-const RESET_AFTER_MS = 29 * 86400_000
+const DAY = 86400_000
 const REMOVALS_PER_PULL = 1000
 
 /** Largest time value a Date can hold. */
@@ -59,8 +59,8 @@ const MAX_TIME = 8.64e15
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_TIME
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
-/** The checkpoint comes from the client: anything but the exact shape is a bad request. */
-function parseCheckpoint(v: unknown): Checkpoint | null {
+/** The checkpoint comes from the client: anything but the exact shape is `'invalid'`. */
+function parseCheckpoint(v: unknown): Checkpoint | null | 'invalid' {
   if (v === null || v === undefined) return null
   const ok =
     isObject(v) &&
@@ -71,7 +71,7 @@ function parseCheckpoint(v: unknown): Checkpoint | null {
     isTime(v.r.at) &&
     typeof v.r.id === 'string' &&
     /^[0-9a-f]{24}$/.test(v.r.id)
-  if (!ok) throw new SyncError('bad_request', 'invalid checkpoint')
+  if (!ok) return 'invalid'
   return v as Checkpoint
 }
 
@@ -109,7 +109,13 @@ function readProjection(fields: Document | undefined, extra: string[]) {
 
 /**
  * A `Source` over a MongoDB collection, paged by (`updatedAt`, `_id`) with a removal log for deletes.
- * Create `requiredIndexes()` on the collection. With more than about 200 access values per caller MongoDB stops
+ * Create `requiredIndexes()` on the collection.
+ *
+ * The removal log is kept per access value, so a `deleted` id never leaves the caller's access values:
+ * `access` must be the visibility boundary. A narrowing `filter` will reveal the ids (not the contents) of
+ * docs removed within the same access value, and sibling scopes receive harmless deletes for ids they never
+ * had. With a filter function instead of `access` there are no removal events at all: deletions surface only
+ * through the client's reconciliation (`reconcileAfter`). With more than about 200 access values per caller MongoDB stops
  * merging the per-value index ranges and falls back to a blocking in-memory sort.
  */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {
@@ -126,13 +132,18 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   const { projection, hidden } = readProjection(o.fields, removedAt ? [u, removedAt] : [u])
   const alive: Query = removedAt ? { [removedAt]: null } : {}
 
-  const accessCache = new WeakMap<Ctx, Promise<string[]>>()
-  const accessOf = (ctx: Ctx): Promise<string[]> => {
+  // Removal events older than the log keeps may be gone: a checkpoint behind them must start over.
+  const resetAfterMs = ((removals?.ttlDays ?? 30) - 1) * DAY
+
+  // `access(ctx)` once per server request (`memo`); a direct call without one is not cached.
+  const accessCache = new WeakMap<object, Promise<string[]>>()
+  const accessOf = (ctx: Ctx, memo?: object): Promise<string[]> => {
     if (!o.access) return Promise.resolve([])
-    let A = accessCache.get(ctx)
+    if (!memo) return Promise.resolve(o.access(ctx))
+    let A = accessCache.get(memo)
     if (!A) {
       A = Promise.resolve(o.access(ctx))
-      accessCache.set(ctx, A)
+      accessCache.set(memo, A)
     }
     return A
   }
@@ -186,16 +197,18 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       return [{ ...o.indexKeys, ...(accessField ? { [accessField]: 1 } : {}), [u]: 1, _id: 1 }]
     },
 
-    async pull(ctx, { scope, checkpoint, limit }) {
-      const cp = parseCheckpoint(checkpoint)
-      const A = await accessOf(ctx)
+    async pull(ctx, { scope, checkpoint, limit, memo }) {
+      const parsed = parseCheckpoint(checkpoint)
+      if (parsed === 'invalid') return { changes: [], checkpoint: null, hasMore: true, reset: true }
+      const cp = parsed
+      const A = await accessOf(ctx, memo)
       const cond = await condition(ctx, scope, A)
       const a = o.accessVersion
         ? await o.accessVersion(ctx)
         : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
       const at = now()
       const horizon = at - lagMs
-      if (cp && (cp.a !== a || cp.r.at < at - RESET_AFTER_MS)) {
+      if (cp && (cp.a !== a || cp.r.at < at - resetAfterMs)) {
         return { changes: [], checkpoint: null, hasMore: true, reset: true }
       }
 
@@ -251,8 +264,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
     },
 
-    async *ids(ctx, { scope }) {
-      const cond = await condition(ctx, scope, await accessOf(ctx))
+    async *ids(ctx, { scope, memo }) {
+      const cond = await condition(ctx, scope, await accessOf(ctx, memo))
       for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
     },
   }
