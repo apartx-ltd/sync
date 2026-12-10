@@ -45,7 +45,7 @@
   },
   "scripts": {
     "build": "tsup",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "test": "vitest run"
   },
   "peerDependencies": {

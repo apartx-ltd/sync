@@ -92,6 +92,16 @@ describe('mongoRemovals', () => {
     await expect(read(removals, ['p'], null, 1, 1.5)).rejects.toMatchObject({ code: 'bad_request' })
   })
 
+  it('rejects a malformed cursor or untilMs', async () => {
+    const { removals } = setup()
+    const id = 'ffffffffffffffffffffffff'
+    for (const after of [{ at: NaN, id }, { at: Infinity, id }, { at: 1, id: 'nope' }, { at: 1, id: 7 }] as RemovalCursor[]) {
+      await expect(read(removals, ['p'], after)).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    await expect(read(removals, ['p'], null, NaN)).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(read(removals, ['p'], null, Infinity)).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
   it('ensureIndexes creates the lookup index and the TTL index', async () => {
     const { db, removals } = setup()
     await removals.ensureIndexes()
@@ -140,6 +150,39 @@ describe('tracked', () => {
     await w.updateOne({ _id: 'a' as any }, { $set: { archived: true } })
     expect((await log(db)).map((d) => d.access)).toEqual(['p1', 'p2'])
     expect(await w.updateOne({ _id: 'nope' as any }, { $set: { title: 'z' } })).toBe(0)
+  })
+
+  it('deleteMany logs only the docs actually deleted when one changed concurrently', async () => {
+    const { db, collection, target } = setup()
+    await collection.insertMany([
+      { _id: 'a' as any, scope: 'p1', kind: 'k' },
+      { _id: 'b' as any, scope: 'p1', kind: 'k' },
+    ])
+    // A concurrent writer changes b between tracked's read and its delete, so b no longer matches.
+    const racing = new Proxy(collection, {
+      get(c, key) {
+        if (key !== 'deleteMany') return Reflect.get(c, key)
+        return async (filter: object) => {
+          await c.updateOne({ _id: 'b' as any }, { $set: { kind: 'other' } })
+          return c.deleteMany(filter)
+        }
+      },
+    })
+    const w = tracked({ options: { ...target.options, collection: racing } })
+    expect(await w.deleteMany({ kind: 'k' })).toBe(1)
+    expect((await log(db)).map((d) => d.id)).toEqual(['a'])
+    expect((await collection.find().toArray()).map((d) => d._id)).toEqual(['b'])
+  })
+
+  it('detects a change of a Date-valued membership field, not an equal new Date', async () => {
+    const t = { now: 5_000 }
+    const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    const w = tracked(target)
+    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
+    expect(await log(db)).toHaveLength(0)
+    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(2_000) } })
+    expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
   })
 
   it('updateMany handles a mix of changed and unchanged docs', async () => {

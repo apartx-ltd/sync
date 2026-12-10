@@ -49,6 +49,10 @@ export function mongoRemovals(
 
     async read(collection, access, { after, untilMs, limit }) {
       if (!Number.isInteger(limit) || limit < 1) throw new SyncError('bad_request', 'limit must be an integer >= 1')
+      if (!Number.isFinite(untilMs)) throw new SyncError('bad_request', 'untilMs must be a finite number')
+      if (after && !(Number.isFinite(after.at) && typeof after.id === 'string' && /^[0-9a-f]{24}$/.test(after.id))) {
+        throw new SyncError('bad_request', 'invalid removal cursor')
+      }
       const end: RemovalCursor = { at: untilMs, id: MAX_ID }
       const ahead = !after || end.at > after.at || (end.at === after.at && end.id > after.id)
       const exhausted = ahead ? end : after
