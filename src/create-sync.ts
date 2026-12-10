@@ -7,6 +7,7 @@ import type { QueryEngine } from './query/engine'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { createScheduler } from './replication/scheduler'
+import { readStreams } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
 
@@ -184,15 +185,21 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     return def
   }
 
-  /** Reconciles every active stream of `collection` under the round lock, then runs a round. */
+  /**
+   * Reconciles every active, already pulled stream of `collection` under the round lock, resetting at
+   * once a stream that misses server ids, then runs a round. A failed reconciliation only warns; a
+   * failed round rejects.
+   */
   async function resync(collection: keyof C & string): Promise<void> {
     defOf(collection)
     if (closed) throw closedError
     const db = await database
     await withLock(`apartx-sync:${db.name}:round`, async () => {
-      for (const key of activeKeys().filter((k) => k.collection === collection)) {
+      const keys = activeKeys().filter((k) => k.collection === collection)
+      for (const state of await readStreams(db, keys)) {
         if (closed) return
-        await reconcileQuietly({ db, transport: options.transport }, key)
+        if (state.lastPulledAt === null) continue
+        await reconcileQuietly({ db, transport: options.transport }, { collection: state.collection, scope: state.scope }, 'immediate')
       }
     })
     await pull()

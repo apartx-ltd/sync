@@ -2,8 +2,8 @@ import type Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
-import { reconcileQuietly } from './reconcile'
-import { applyResponse, readStreams } from './store'
+import { reconcileQuietly, SUSPECT_AGE } from './reconcile'
+import { applyResponse, readStreams, type StreamState } from './store'
 
 export interface RoundContext {
   db: Dexie
@@ -24,8 +24,9 @@ const MAX_REQUESTS = 1000
 /**
  * Pulls every stream in `keys` until none has more, under a lock shared by all tabs on the database.
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
- * true the round stops without writing. With `reconcileAfter`, the stalest drained stream is then
- * reconciled, still under the lock, so local state matches the server as of its checkpoint.
+ * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
+ * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
+ * the server as of its checkpoint.
  */
 export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors: RoundError[] }> {
   return withLock(`apartx-sync:${ctx.db.name}:round`, async () => {
@@ -78,12 +79,16 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
   })
 }
 
+const oldest = (states: StreamState[], at: (s: StreamState) => number): StreamState | undefined =>
+  states.reduce<StreamState | undefined>((a, b) => (a && at(a) <= at(b) ? a : b), undefined)
+
+/** Reconciles one stream: ripe suspects to confirm first, otherwise the stalest digest. */
 async function reconcileStalest(ctx: RoundContext, keys: StreamKey[], after: number): Promise<void> {
   const now = Date.now()
-  const stale = (await readStreams(ctx.db, keys)).filter(
-    (s) => s.lastPulledAt !== null && now - (s.lastDigestAt ?? 0) > after,
-  )
-  if (stale.length === 0) return
-  const stalest = stale.reduce((a, b) => ((b.lastDigestAt ?? 0) < (a.lastDigestAt ?? 0) ? b : a))
-  await reconcileQuietly(ctx, { collection: stalest.collection, scope: stalest.scope })
+  const pulled = (await readStreams(ctx.db, keys)).filter((s) => s.lastPulledAt !== null)
+  const ripe = pulled.filter((s) => s.suspects?.length && now - (s.suspectsAt ?? 0) >= SUSPECT_AGE)
+  const stale = pulled.filter((s) => now - (s.lastDigestAt ?? 0) > after)
+  const pick = oldest(ripe, (s) => s.suspectsAt ?? 0) ?? oldest(stale, (s) => s.lastDigestAt ?? 0)
+  if (!pick) return
+  await reconcileQuietly(ctx, { collection: pick.collection, scope: pick.scope })
 }

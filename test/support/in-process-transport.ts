@@ -15,24 +15,30 @@ export function inProcessTransport<Ctx>(
   failAlways(on: boolean): void
   calls: PullRequest[]
   digestCalls: DigestRequest[]
+  /** Every pull and digest call in order. */
+  sequence: ('pull' | 'digest')[]
 } {
   const listeners = new Set<(signal?: Signal) => void>()
   const failing = new Set<number>()
   let always = false
   const calls: PullRequest[] = []
   const digestCalls: DigestRequest[] = []
+  const sequence: ('pull' | 'digest')[] = []
 
   return {
     calls,
     digestCalls,
+    sequence,
     async pull(req: PullRequest): Promise<PullResponse> {
       calls.push(req)
+      sequence.push('pull')
       const n = calls.length
       if (always || failing.delete(n)) throw new Error('network')
       return wire(await server.pull(ctx, wire(req)))
     },
     async digest(req): Promise<DigestResponse> {
       digestCalls.push(req)
+      sequence.push('digest')
       return wire(await server.digest(ctx, wire(req)))
     },
     onSignal(cb) {

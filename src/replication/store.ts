@@ -8,6 +8,9 @@ export type StreamState = StreamKey & {
   sweepPending: boolean
   lastPulledAt: number | null
   lastDigestAt: number | null
+  /** Server-only ids seen by the last reconciliation, awaiting confirmation; absent = none. */
+  suspects?: string[]
+  suspectsAt?: number
 }
 
 type StreamRow = StreamState & { key: string }
@@ -87,12 +90,29 @@ export function markReset(db: Dexie, key: StreamKey): Promise<void> {
     row.checkpoint = null
     row.gen += 1
     row.sweepPending = true
+    clearSuspects(row)
   })
 }
 
+function clearSuspects(row: StreamRow): void {
+  delete row.suspects
+  delete row.suspectsAt
+}
+
+/** Records a clean reconciliation: the digest time moves on and pending suspects are dropped. */
 export function touchDigest(db: Dexie, key: StreamKey, at: number): Promise<void> {
   return updateRow(db, key, (row) => {
     row.lastDigestAt = at
+    clearSuspects(row)
+  })
+}
+
+/** Records server-only ids to confirm on a later reconciliation before resetting the stream. */
+export function markSuspects(db: Dexie, key: StreamKey, ids: string[], at: number): Promise<void> {
+  return updateRow(db, key, (row) => {
+    row.lastDigestAt = at
+    row.suspects = ids
+    row.suspectsAt = at
   })
 }
 
@@ -177,6 +197,11 @@ export async function applyResponse(
       const row = rows.get(streamId(key))!
       row.checkpoint = response.checkpoint
       if (response.hasMore) continue
+      // A pull completed from null holds exactly the server's set: it is a fresh digest baseline.
+      if (row.lastPulledAt === null || row.sweepPending) {
+        row.lastDigestAt = Date.now()
+        clearSuspects(row)
+      }
       row.lastPulledAt = Date.now()
       if (!row.sweepPending) continue
       await sweep(db, key, row.gen)
