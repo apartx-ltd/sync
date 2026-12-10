@@ -1,0 +1,197 @@
+import { describe, expect, it } from 'vitest'
+import { defineCollection } from '../src/define'
+import { createSync } from '../src/create-sync'
+import { mingoEngine } from '../src/engine-mingo'
+import { SyncError, type Transport } from '../src/protocol'
+import { createSyncServer } from '../src/server/index'
+import { memorySource } from '../src/server/memory-source'
+import { inProcessTransport } from './support/in-process-transport'
+import type { StatusValue } from '../src/status'
+
+type Note = { _id: string; owner: string; scope: string | null; n: number }
+type Ctx = { user: string }
+
+let counter = 0
+const uniqueName = () => `create-sync-${++counter}-${Math.random().toString(36).slice(2)}`
+const collections = {
+  notes: defineCollection<Note>({ name: 'notes', scope: true, indexes: [{ n: 1 }] }),
+  tasks: defineCollection<Note>({ name: 'tasks' }),
+}
+
+function setup() {
+  const notes = memorySource<Ctx, Note>({
+    visible: (ctx, scope, doc) => doc.owner === ctx.user && doc.scope === scope,
+  })
+  const tasks = memorySource<Ctx, Note>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
+  const server = createSyncServer<Ctx>({ identify: (ctx) => ctx.user, sources: { notes, tasks } })
+  const transport = inProcessTransport(server, { user: 'u1' })
+  const make = (name = uniqueName(), t: Transport = transport) =>
+    createSync({ name, collections, transport: t, engine: mingoEngine(), autoStart: false })
+  return { notes, tasks, transport, make }
+}
+
+const ids = (docs: { _id: string }[]) => docs.map((d) => d._id).sort()
+
+describe('createSync', () => {
+  it('syncs an unscoped collection on pull() and serves it through find()', async () => {
+    const { tasks, transport, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    tasks.put({ _id: 't2', owner: 'u2', scope: null, n: 2 })
+    const sync = make()
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([])
+    await sync.pull()
+    expect(transport.calls[0].streams).toEqual([{ collection: 'tasks', scope: null, checkpoint: null }])
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 1 }])
+    await sync.close()
+  })
+
+  it('pulls only active scopes; adding a scope pulls it; removing one keeps its data', async () => {
+    const { notes, transport, make } = setup()
+    notes.put({ _id: 'a', owner: 'u1', scope: 's1', n: 1 })
+    notes.put({ _id: 'b', owner: 'u1', scope: 's2', n: 2 })
+    const sync = make()
+    expect(() => sync.scopes('tasks').set(['x'])).toThrow(SyncError)
+    expect(sync.scopes('notes').get()).toEqual([])
+
+    sync.scopes('notes').set(['s1'])
+    await sync.pull()
+    expect(ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a'])
+    expect(transport.calls.every((c) => c.streams.every((s) => s.scope !== 's2'))).toBe(true)
+
+    const before = transport.calls.length
+    sync.scopes('notes').set(['s1', 's2'])
+    expect(sync.scopes('notes').get()).toEqual(['s1', 's2'])
+    await expect.poll(() => transport.calls.length).toBeGreaterThan(before)
+    await sync.pull()
+    expect(ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a', 'b'])
+
+    sync.scopes('notes').set(['s1'])
+    const after = transport.calls.length
+    await sync.pull()
+    expect(transport.calls.slice(after).flatMap((c) => c.streams.map((s) => s.scope))).not.toContain('s2')
+    expect(ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a', 'b'])
+    await sync.close()
+  })
+
+  it('reflects a server-side update and removal after the next pull()', async () => {
+    const { tasks, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    tasks.put({ _id: 't2', owner: 'u1', scope: null, n: 2 })
+    const sync = make()
+    await sync.pull()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 10 })
+    tasks.remove('t2')
+    await sync.pull()
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 10 }])
+    await sync.close()
+  })
+
+  it('status goes syncing → idle with lastSyncedAt; a failing transport sets status.error and rejects pull()', async () => {
+    const { tasks, transport, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const sync = make()
+    const seen: StatusValue[] = []
+    const unsubscribe = sync.status.subscribe((v) => seen.push(v))
+    expect(sync.status.current).toEqual({ online: true, syncing: false, lastSyncedAt: null, error: null })
+    await sync.pull()
+    expect(seen.some((v) => v.syncing)).toBe(true)
+    expect(sync.status.current.syncing).toBe(false)
+    expect(sync.status.current.lastSyncedAt).toBeTypeOf('number')
+    expect(sync.status.current.error).toBeNull()
+
+    transport.failAlways(true)
+    await expect(sync.pull()).rejects.toThrow('network')
+    expect(sync.status.current).toMatchObject({ syncing: false, error: { message: 'network' } })
+
+    transport.failAlways(false)
+    await sync.pull()
+    expect(sync.status.current.error).toBeNull()
+
+    unsubscribe()
+    const count = seen.length
+    await sync.pull()
+    expect(seen.length).toBe(count)
+    await sync.close()
+  })
+
+  it('a second pull() during a round waits for it and runs one more round', async () => {
+    const { tasks, transport, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const sync = make()
+    await sync.ready
+    const first = sync.pull()
+    const second = sync.pull()
+    const third = sync.pull()
+    await Promise.all([first, second, third])
+    expect(transport.calls.length).toBe(2)
+    expect(transport.calls[1].streams[0].checkpoint).not.toBeNull()
+    await sync.close()
+  })
+
+  it('close() during a round resolves, leaves no unhandled rejection, and later pull() rejects with closed', async () => {
+    const { tasks, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const slow: Transport = {
+      async pull(req) {
+        await gate
+        return { ackedThrough: 0, streams: req.streams.map(() => ({ changes: [{ id: 'x', doc: { _id: 'x' } }], checkpoint: 1, hasMore: false })) }
+      },
+    }
+    const name = uniqueName()
+    const sync = make(name, slow)
+    const pending = sync.pull()
+    await expect.poll(() => sync.status.current.syncing).toBe(true)
+    await sync.close()
+    release()
+    await expect(pending).resolves.toBeUndefined()
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+
+    const reader = make(name)
+    expect(await reader.collections.tasks.find().fetchAsync()).toEqual([])
+    await reader.close()
+  })
+
+  it('a second createSync on the same name sees the data without pulling', async () => {
+    const { tasks, transport, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const name = uniqueName()
+    const first = make(name)
+    await first.pull()
+    const calls = transport.calls.length
+    const second = make(name)
+    expect(ids(await second.collections.tasks.find().fetchAsync())).toEqual(['t1'])
+    expect(transport.calls.length).toBe(calls)
+    await first.close()
+    await second.close()
+  })
+
+  it('closes itself when another tab changes the schema', async () => {
+    const { tasks, transport, make } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const name = uniqueName()
+    const old = make(name)
+    await old.ready
+    const upgraded = createSync({
+      name,
+      collections: { ...collections, tasks: defineCollection<Note>({ name: 'tasks', indexes: [{ n: 1 }] }) },
+      transport,
+      engine: mingoEngine(),
+      autoStart: false,
+    })
+    await upgraded.ready
+    expect(old.status.current.error).toEqual({ code: 'closed', message: 'database schema changed in another tab; reload' })
+    await expect(old.pull()).rejects.toMatchObject({ code: 'closed' })
+    await upgraded.pull()
+    expect(ids(await upgraded.collections.tasks.find().fetchAsync())).toEqual(['t1'])
+    await old.close()
+    await upgraded.close()
+  })
+
+  it('resync is not available yet', async () => {
+    const sync = setup().make()
+    await expect(sync.resync('tasks')).rejects.toMatchObject({ code: 'not_available' })
+    await sync.close()
+  })
+})

@@ -1,0 +1,180 @@
+import type Dexie from 'dexie'
+import { clientId as readClientId, openDatabase } from './db'
+import type { CollectionDef } from './define'
+import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
+import { Collection, type ReactivityHooks } from './query/collection'
+import type { QueryEngine } from './query/engine'
+import { runRound } from './replication/round'
+import { createStatus, type Status } from './status'
+
+export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
+  name: string
+  collections: C
+  transport: Transport
+  engine: QueryEngine
+  reactivity?: ReactivityHooks
+  /** Default 60_000. */
+  pollInterval?: number
+  /** Default 200. */
+  pullLimit?: number
+  /** Default 100. */
+  maxStreamsPerRequest?: number
+  /** Default 86_400_000. */
+  reconcileAfter?: number
+  /** Default true. */
+  autoStart?: boolean
+}
+
+type DocOf<D> = D extends CollectionDef<infer T extends Doc> ? T : never
+
+export interface Sync<C extends Record<string, CollectionDef<any>>> {
+  collections: { [K in keyof C]: Collection<DocOf<C[K]>> }
+  scopes(collection: keyof C & string): { set(scopes: string[]): void; get(): string[] }
+  /** Runs one round now (after the current one, if any); rejects when the transport fails. */
+  pull(): Promise<void>
+  resync(collection: keyof C & string): Promise<void>
+  status: Status
+  start(): void
+  stop(): void
+  close(): Promise<void>
+  ready: Promise<void>
+}
+
+const STALE_MESSAGE = 'database schema changed in another tab; reload'
+
+function errorValue(error: unknown): { code: string; message: string } {
+  if (error instanceof SyncError) return { code: error.code, message: error.message }
+  if (error instanceof Error) return { code: 'internal', message: error.message }
+  return { code: 'internal', message: String(error) }
+}
+
+/** Ties the local database, the collections and the transport together. Returns synchronously. */
+export function createSync<C extends Record<string, CollectionDef<any>>>(options: SyncOptions<C>): Sync<C> {
+  const defs = Object.values(options.collections) as CollectionDef[]
+  const status = createStatus()
+  const activeScopes = new Map<string, string[]>()
+  let closed = false
+  let closedError = new SyncError('closed', 'sync is closed')
+
+  const database: Promise<Dexie> = openDatabase(options.name, defs, {
+    onStale() {
+      closed = true
+      closedError = new SyncError('closed', STALE_MESSAGE)
+      status.set({ syncing: false, error: { code: 'closed', message: STALE_MESSAGE } })
+    },
+  })
+  const ready = database.then(() => {})
+  ready.catch(() => {})
+  const id = database.then(readClientId)
+  id.catch(() => {})
+
+  const collections = {} as Sync<C>['collections']
+  for (const name of Object.keys(options.collections) as (keyof C)[]) {
+    collections[name] = new Collection({
+      def: options.collections[name],
+      db: () => database,
+      engine: options.engine,
+      hooks: options.reactivity,
+    }) as Sync<C>['collections'][typeof name]
+  }
+
+  function activeKeys(): StreamKey[] {
+    return defs.flatMap((def): StreamKey[] => {
+      if (!def.scope) return [{ collection: def.name, scope: null }]
+      return (activeScopes.get(def.name) ?? []).map((scope) => ({ collection: def.name, scope }))
+    })
+  }
+
+  async function round(): Promise<void> {
+    if (closed) return
+    try {
+      const db = await database
+      const clientId = await id
+      if (closed) return
+      status.set({ syncing: true })
+      const { errors } = await runRound(
+        {
+          db,
+          defs,
+          transport: options.transport,
+          clientId,
+          limit: options.pullLimit ?? 200,
+          maxStreamsPerRequest: options.maxStreamsPerRequest ?? 100,
+          isClosed: () => closed,
+        },
+        activeKeys(),
+      )
+      if (closed) return
+      const first = errors[0]
+      status.set({ syncing: false, lastSyncedAt: Date.now(), error: first ? { code: first.code, message: first.message } : null })
+    } catch (error) {
+      // A round cut short by close() ends quietly; its writes were already stopped.
+      if (closed) return
+      status.set({ syncing: false, error: errorValue(error) })
+      throw error
+    }
+  }
+
+  let current: Promise<void> | null = null
+  let queued: Promise<void> | null = null
+
+  function startRound(): Promise<void> {
+    const run = round().finally(() => {
+      if (current === run) current = null
+    })
+    current = run
+    return run
+  }
+
+  function pull(): Promise<void> {
+    if (closed) return Promise.reject(closedError)
+    if (queued) return queued
+    if (!current) return startRound()
+    // One more round after the running one, so key-set changes made meanwhile are not lost.
+    const next = current.catch(() => {}).then(() => {
+      queued = null
+      return startRound()
+    })
+    queued = next
+    return next
+  }
+
+  function scopes(collection: keyof C & string) {
+    const def = Object.hasOwn(options.collections, collection) ? options.collections[collection] : undefined
+    if (!def) throw new SyncError('unknown_collection', `unknown collection: ${collection}`)
+    return {
+      get(): string[] {
+        return [...(activeScopes.get(collection) ?? [])]
+      },
+      set(list: string[]): void {
+        if (!def.scope) throw new SyncError('bad_request', `collection "${collection}" has no scopes`)
+        const previous = activeScopes.get(collection) ?? []
+        const next = [...new Set(list)]
+        activeScopes.set(collection, next)
+        if (closed || next.every((s) => previous.includes(s))) return
+        // Failures of this background round are reported through status.error.
+        pull().catch(() => {})
+      },
+    }
+  }
+
+  return {
+    collections,
+    scopes,
+    pull,
+    resync: () => Promise.reject(new SyncError('not_available', 'resync is not available yet')),
+    status,
+    start() {},
+    stop() {},
+    async close() {
+      closed = true
+      status.set({ syncing: false })
+      try {
+        ;(await database).close()
+      } catch {
+        // The database never opened; nothing to close.
+      }
+    },
+    ready,
+  }
+}

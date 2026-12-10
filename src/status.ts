@@ -1,0 +1,32 @@
+export type StatusValue = {
+  online: boolean
+  syncing: boolean
+  lastSyncedAt: number | null
+  error: { code: string; message: string } | null
+}
+
+export interface Status {
+  readonly current: StatusValue
+  /** Svelte store contract: `run` gets the current value immediately, then every change. */
+  subscribe(run: (v: StatusValue) => void): () => void
+}
+
+export function createStatus(): Status & { set(patch: Partial<StatusValue>): void } {
+  let current: StatusValue = { online: true, syncing: false, lastSyncedAt: null, error: null }
+  const listeners = new Set<(v: StatusValue) => void>()
+  return {
+    get current() {
+      return current
+    },
+    subscribe(run) {
+      const listener = (v: StatusValue) => run(v)
+      listeners.add(listener)
+      run(current)
+      return () => listeners.delete(listener)
+    },
+    set(patch) {
+      current = { ...current, ...patch }
+      for (const listener of [...listeners]) listener(current)
+    },
+  }
+}
