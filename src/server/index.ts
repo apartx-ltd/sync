@@ -19,12 +19,14 @@ export interface Source<Ctx> {
 }
 
 export interface SyncServerOptions<Ctx> {
-  /** The caller's identity, or null when unauthenticated. */
+  /** The caller's identity, or null when unauthenticated (undefined is treated as null). */
   identify(ctx: Ctx): string | null | Promise<string | null>
   sources: Record<string, Source<Ctx>>
   /** Defaults: 500 streams per request, 500 changes per stream, 5000 changes per request. */
   limits?: { streams?: number; perStream?: number; perRequest?: number }
   signal?(event: { collection: string; keys?: string[] }): void
+  /** Receives errors that are hidden from the client as `internal`. Default: `console.error`. */
+  onError?(error: unknown, info: { collection?: string }): void
 }
 
 export interface SyncServer<Ctx> {
@@ -41,8 +43,17 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   const perStream = options.limits?.perStream ?? 500
   const perRequest = options.limits?.perRequest ?? 5000
 
+  const onError = options.onError ?? ((error: unknown) => console.error(error))
+
   async function authorize(ctx: Ctx): Promise<void> {
-    if ((await options.identify(ctx)) === null) throw new SyncError('unauthorized')
+    if ((await options.identify(ctx)) == null) throw new SyncError('unauthorized')
+  }
+
+  /** SyncErrors reach the client as they are; anything else is reported and hidden as `internal`. */
+  function exposed(err: unknown, collection: string): SyncError {
+    if (err instanceof SyncError) return err
+    onError(err, { collection })
+    return new SyncError('internal', 'internal error')
   }
 
   function sourceOf(collection: string): Source<Ctx> {
@@ -55,8 +66,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     try {
       return await sourceOf(s.collection).pull(ctx, { scope: s.scope, checkpoint: s.checkpoint, limit })
     } catch (err) {
-      const code = err instanceof SyncError ? err.code : 'internal'
-      const message = err instanceof Error ? err.message : String(err)
+      const { code, message } = exposed(err, s.collection)
       return { changes: [], checkpoint: s.checkpoint, hasMore: false, error: { code, message } }
     }
   }
@@ -67,8 +77,11 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (req.streams.length > maxStreams) {
         throw new SyncError('limit_exceeded', `at most ${maxStreams} streams per request`)
       }
+      if (!Number.isInteger(req.limit) || req.limit <= 0) {
+        throw new SyncError('bad_request', 'limit must be a positive integer')
+      }
       for (const s of req.streams) sourceOf(s.collection)
-      const limit = Math.max(0, Math.min(req.limit, perStream))
+      const limit = Math.min(req.limit, perStream)
       const streams: StreamResponse[] = []
       let delivered = 0
       for (let i = 0; i < req.streams.length; i += BATCH) {
@@ -89,7 +102,11 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       const source = sourceOf(req.collection)
       if (!source.ids) throw new SyncError('not_available', `${req.collection} cannot list ids`)
       const ids: string[] = []
-      for await (const id of source.ids(ctx, { scope: req.scope })) ids.push(id)
+      try {
+        for await (const id of source.ids(ctx, { scope: req.scope })) ids.push(id)
+      } catch (err) {
+        throw exposed(err, req.collection)
+      }
       const { total, buckets } = digestIds(ids)
       if (req.want === 'total') return { total }
       if (req.want === 'buckets') return { total, buckets }

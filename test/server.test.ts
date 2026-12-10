@@ -30,9 +30,34 @@ describe('createSyncServer', () => {
     await expect(
       server.pull(u1, { clientId: 'c', limit: 10, streams: [stream, stream, stream] }),
     ).rejects.toMatchObject({ code: 'limit_exceeded' })
-    await expect(server.digest({ user: null }, { collection: 'notes', scope: null, want: 'total' })).rejects.toBeInstanceOf(
-      SyncError,
-    )
+    const total = { collection: 'notes', scope: null, want: 'total' } as const
+    await expect(server.digest({ user: null }, total)).rejects.toMatchObject({ code: 'unauthorized' })
+  })
+
+  it('treats an undefined identity as unauthorized', async () => {
+    const server = createSyncServer<Ctx>({
+      identify: () => undefined as unknown as string | null,
+      sources: { notes: notes(1) },
+    })
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    await expect(server.pull(u1, { clientId: 'c', limit: 10, streams: [stream] })).rejects.toMatchObject({
+      code: 'unauthorized',
+    })
+    await expect(server.digest(u1, { collection: 'notes', scope: null, want: 'total' })).rejects.toMatchObject({
+      code: 'unauthorized',
+    })
+  })
+
+  it('rejects a limit that is not a positive integer before calling any source', async () => {
+    const pull = vi.fn(async () => ({ changes: [], checkpoint: null, hasMore: false }))
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: { pull } } })
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    for (const limit of [0, -1, 1.5, Number.NaN, '10' as unknown as number]) {
+      await expect(server.pull(u1, { clientId: 'c', limit, streams: [stream] })).rejects.toMatchObject({
+        code: 'bad_request',
+      })
+    }
+    expect(pull).not.toHaveBeenCalled()
   })
 
   it('caps the per-stream limit', async () => {
@@ -78,7 +103,8 @@ describe('createSyncServer', () => {
         throw new Error('boom')
       },
     }
-    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(2), broken, crashing } })
+    const onError = vi.fn()
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(2), broken, crashing }, onError })
     const res = await server.pull(u1, {
       clientId: 'c',
       limit: 10,
@@ -99,8 +125,28 @@ describe('createSyncServer', () => {
       changes: [],
       checkpoint: 'k',
       hasMore: false,
-      error: { code: 'internal', message: 'boom' },
+      error: { code: 'internal', message: 'internal error' },
     })
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError.mock.calls[0]![0]).toMatchObject({ message: 'boom' })
+    expect(onError.mock.calls[0]![1]).toEqual({ collection: 'crashing' })
+  })
+
+  it('hides a crashing ids() behind internal and reports it to console.error by default', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const crashing: Source<Ctx> = {
+      pull: async () => ({ changes: [], checkpoint: null, hasMore: false }),
+      ids: async function* () {
+        throw new Error('db down')
+      },
+    }
+    const server = createSyncServer<Ctx>({ identify, sources: { crashing } })
+    await expect(server.digest(u1, { collection: 'crashing', scope: null, want: 'total' })).rejects.toMatchObject({
+      code: 'internal',
+      message: 'internal error',
+    })
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: 'db down' }))
+    error.mockRestore()
   })
 
   it('digest returns total, buckets and ids of requested buckets only', async () => {

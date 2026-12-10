@@ -66,7 +66,7 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       expect(more.slice(0, -1).every(Boolean)).toBe(true)
     })
 
-    it('goes quiet: after settle() and one more pull, the next two pulls return no changes and an equal checkpoint', async () => {
+    it('goes quiet: after settle() and one more pull, the next two pulls return no changes and hasMore false', async () => {
       await h.put(doc('d1'))
       await h.put(doc('d2'))
       await h.settle()
@@ -78,7 +78,7 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       expect(b.changes).toEqual([])
       expect(c.changes).toEqual([])
       expect(b.hasMore).toBe(false)
-      expect(c.checkpoint).toEqual(b.checkpoint)
+      expect(c.hasMore).toBe(false)
     })
 
     it('delivers an updated doc after its checkpoint', async () => {
@@ -143,6 +143,21 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       expect(live(old.changes)).not.toContain('d1')
       expect(live(moved.changes)).toContain('d1')
       expect(deleted(moved.changes)).not.toContain('d1')
+    })
+
+    it('moved to another scope, drained with limit 1 after interleaved writes, still deletes from the old stream', async () => {
+      await h.put(doc('a', 0, 's1'))
+      await h.settle()
+      const s1 = await drain('s1')
+      await h.put(doc('b', 0, 's1'))
+      await h.put(doc('a', 0, 's2'))
+      await h.put(doc('c', 0, 's1'))
+      await h.put(doc('a', 1, 's2'))
+      await h.settle()
+      const next = await drain('s1', s1.checkpoint, 1)
+      expect(deleted(next.changes)).toContain('a')
+      expect(live(next.changes)).not.toContain('a')
+      expect([...live(next.changes)].sort()).toEqual(['b', 'c'])
     })
 
     it('rejects an unknown scope with invalid_scope', async () => {

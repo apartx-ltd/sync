@@ -7,8 +7,8 @@ type State<T> = { version: number; doc: T | null }
 /**
  * An in-memory source for tests and prototypes. Every write gets the next version number;
  * the checkpoint is the last version a stream has seen. Each doc keeps its history so that
- * `deleted` is sent to a stream only when the doc was visible there as of the caller's
- * checkpoint and is not visible now.
+ * `deleted` is sent to a stream only when the doc is not visible there now but some state of
+ * it was: the caller never learns an id it could not see, and a page boundary never drops a delete.
  */
 export function memorySource<Ctx, T extends Doc>(o: {
   visible(ctx: Ctx, scope: string | null, doc: T): boolean
@@ -28,16 +28,11 @@ export function memorySource<Ctx, T extends Doc>(o: {
     history.set(id, states)
   }
 
-  function stateAt(states: State<T>[], at: number): State<T> | undefined {
-    for (let i = states.length - 1; i >= 0; i--) if (states[i]!.version <= at) return states[i]
-    return undefined
-  }
-
-  function changeFor(ctx: Ctx, scope: string | null, id: string, states: State<T>[], since: number): Change | null {
+  function changeFor(ctx: Ctx, scope: string | null, id: string, states: State<T>[]): Change | null {
     const now = states.at(-1)!.doc
     if (now && o.visible(ctx, scope, now)) return { id, doc: structuredClone(now) }
-    const before = stateAt(states, since)?.doc
-    if (before && o.visible(ctx, scope, before)) return { id, deleted: true }
+    const seen = states.some((s) => s.doc !== null && o.visible(ctx, scope, s.doc))
+    if (seen) return { id, deleted: true }
     return null
   }
 
@@ -57,7 +52,7 @@ export function memorySource<Ctx, T extends Doc>(o: {
       const changes: Change[] = []
       let next = since
       for (const e of pending) {
-        const change = changeFor(ctx, scope, e.id, e.states, since)
+        const change = changeFor(ctx, scope, e.id, e.states)
         if (change && changes.length >= limit) return { changes, checkpoint: next, hasMore: true }
         if (change) changes.push(change)
         next = e.version

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { memorySource } from '../src/server/memory-source'
-import { SyncError } from '../src/protocol'
+import { SyncError, type Change } from '../src/protocol'
 import { describeSourceContract, type TestDoc } from './support/source-contract'
 
 const make = () =>
@@ -46,9 +46,34 @@ describe('memorySource', () => {
     expect(next.changes).toEqual([{ id: 'a', deleted: true }])
   })
 
-  it('does not emit deleted for a doc created and removed after the checkpoint', async () => {
+  it('keeps a delete across pages when the doc left the stream amid interleaved writes', async () => {
     const source = make()
-    source.put({ _id: 'a', owner: 'u1', scope: 's1', n: 0 })
+    const put = (_id: string, scope: string, n = 0) => source.put({ _id, owner: 'u1', scope, n })
+    put('a', 's1')
+    const first = await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10 })
+    put('b', 's1')
+    put('a', 's2')
+    put('c', 's1')
+    put('a', 's2', 1)
+    const changes: Change[] = []
+    let cp = first.checkpoint
+    for (let more = true; more; ) {
+      const res = await source.pull(ctx, { scope: 's1', checkpoint: cp, limit: 1 })
+      changes.push(...res.changes)
+      cp = res.checkpoint
+      more = res.hasMore
+    }
+    expect(changes).toEqual([
+      { id: 'b', doc: { _id: 'b', owner: 'u1', scope: 's1', n: 0 } },
+      { id: 'c', doc: { _id: 'c', owner: 'u1', scope: 's1', n: 0 } },
+      { id: 'a', deleted: true },
+    ])
+  })
+
+  it('never emits deleted for a doc that was never visible in the stream', async () => {
+    const source = make()
+    source.put({ _id: 'a', owner: 'u1', scope: 's2', n: 0 })
+    source.put({ _id: 'a', owner: 'u2', scope: 's1', n: 0 })
     source.remove('a')
     const res = await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10 })
     expect(res.changes).toEqual([])
