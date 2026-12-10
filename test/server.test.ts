@@ -1,0 +1,165 @@
+import { describe, it, expect, vi } from 'vitest'
+import { createSyncServer, type Source } from '../src/server/index'
+import { memorySource } from '../src/server/memory-source'
+import { SyncError, type StreamResponse } from '../src/protocol'
+import { digestIds } from '../src/digest'
+import { inProcessTransport } from './support/in-process-transport'
+
+type Ctx = { user: string | null }
+type Note = { _id: string; n: number }
+
+function notes(count: number) {
+  const source = memorySource<Ctx, Note>({ visible: () => true })
+  for (let i = 0; i < count; i++) source.put({ _id: `n${String(i).padStart(3, '0')}`, n: i })
+  return source
+}
+
+const identify = (ctx: Ctx) => ctx.user
+const u1: Ctx = { user: 'u1' }
+
+describe('createSyncServer', () => {
+  it('rejects unauthorized, unknown collection and too many streams', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(1) }, limits: { streams: 2 } })
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    await expect(server.pull({ user: null }, { clientId: 'c', limit: 10, streams: [stream] })).rejects.toMatchObject(
+      { code: 'unauthorized' },
+    )
+    await expect(
+      server.pull(u1, { clientId: 'c', limit: 10, streams: [{ ...stream, collection: 'nope' }] }),
+    ).rejects.toMatchObject({ code: 'unknown_collection' })
+    await expect(
+      server.pull(u1, { clientId: 'c', limit: 10, streams: [stream, stream, stream] }),
+    ).rejects.toMatchObject({ code: 'limit_exceeded' })
+    await expect(server.digest({ user: null }, { collection: 'notes', scope: null, want: 'total' })).rejects.toBeInstanceOf(
+      SyncError,
+    )
+  })
+
+  it('caps the per-stream limit', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(10) }, limits: { perStream: 3 } })
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    const capped = await server.pull(u1, { clientId: 'c', limit: 100, streams: [stream] })
+    expect(capped.streams[0]!.changes).toHaveLength(3)
+    expect(capped.streams[0]!.hasMore).toBe(true)
+    expect(capped.ackedThrough).toBe(0)
+    const small = await server.pull(u1, { clientId: 'c', limit: 2, streams: [stream] })
+    expect(small.streams[0]!.changes).toHaveLength(2)
+  })
+
+  it('stops handing out data past perRequest and marks the rest hasMore with the same checkpoint', async () => {
+    const sources: Record<string, Source<Ctx>> = {}
+    const five: Source<Ctx> = {
+      pull: async () => ({
+        changes: Array.from({ length: 5 }, (_, i) => ({ id: `d${i}`, deleted: true as const })),
+        checkpoint: 'next',
+        hasMore: false,
+      }),
+    }
+    for (let i = 0; i < 10; i++) sources[`c${i}`] = five
+    const server = createSyncServer<Ctx>({ identify, sources, limits: { perRequest: 30 } })
+    const streams = Object.keys(sources).map((collection) => ({ collection, scope: null, checkpoint: `cp-${collection}` }))
+    const res = await server.pull(u1, { clientId: 'c', limit: 100, streams })
+    // first batch of 8 delivers 40 >= 30, so the 9th and 10th streams get nothing
+    for (const s of res.streams.slice(0, 8)) expect(s.changes).toHaveLength(5)
+    expect(res.streams.slice(8)).toEqual([
+      { changes: [], checkpoint: 'cp-c8', hasMore: true },
+      { changes: [], checkpoint: 'cp-c9', hasMore: true },
+    ])
+  })
+
+  it('isolates a failing source to its stream', async () => {
+    const broken: Source<Ctx> = {
+      pull: async () => {
+        throw new SyncError('invalid_scope', 'bad scope')
+      },
+    }
+    const crashing: Source<Ctx> = {
+      pull: async () => {
+        throw new Error('boom')
+      },
+    }
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(2), broken, crashing } })
+    const res = await server.pull(u1, {
+      clientId: 'c',
+      limit: 10,
+      streams: [
+        { collection: 'broken', scope: 'x', checkpoint: 7 },
+        { collection: 'notes', scope: null, checkpoint: null },
+        { collection: 'crashing', scope: null, checkpoint: 'k' },
+      ],
+    })
+    expect(res.streams[0]).toEqual({
+      changes: [],
+      checkpoint: 7,
+      hasMore: false,
+      error: { code: 'invalid_scope', message: 'bad scope' },
+    } satisfies StreamResponse)
+    expect(res.streams[1]!.changes).toHaveLength(2)
+    expect(res.streams[2]).toEqual({
+      changes: [],
+      checkpoint: 'k',
+      hasMore: false,
+      error: { code: 'internal', message: 'boom' },
+    })
+  })
+
+  it('digest returns total, buckets and ids of requested buckets only', async () => {
+    const source = notes(40)
+    const server = createSyncServer<Ctx>({
+      identify,
+      sources: { notes: source, bare: { pull: source.pull } },
+    })
+    const all = Array.from({ length: 40 }, (_, i) => `n${String(i).padStart(3, '0')}`)
+    const expected = digestIds(all)
+    const key = { collection: 'notes', scope: null }
+    expect(await server.digest(u1, { ...key, want: 'total' })).toEqual({ total: expected.total })
+    expect(await server.digest(u1, { ...key, want: 'buckets' })).toEqual(expected)
+    const [b1, b2] = Object.keys(expected.buckets)
+    const res = await server.digest(u1, { ...key, want: { ids: [b1!, b2!] } })
+    expect(res.total).toEqual(expected.total)
+    expect(res.buckets).toBeUndefined()
+    expect(Object.keys(res.ids!).sort()).toEqual([b1, b2].sort())
+    expect(res.ids![b1!]!.length).toBe(expected.buckets[b1!]!.count)
+    expect(digestIds(res.ids![b2!]!).total).toEqual(expected.buckets[b2!])
+    await expect(server.digest(u1, { collection: 'bare', scope: null, want: 'total' })).rejects.toMatchObject({
+      code: 'not_available',
+    })
+    await expect(server.digest(u1, { collection: 'nope', scope: null, want: 'total' })).rejects.toMatchObject({
+      code: 'unknown_collection',
+    })
+  })
+
+  it('changed() forwards to options.signal and is a no-op without it', () => {
+    const signal = vi.fn()
+    createSyncServer<Ctx>({ identify, sources: {}, signal }).changed('notes', ['k1'])
+    createSyncServer<Ctx>({ identify, sources: {}, signal }).changed('notes')
+    expect(signal.mock.calls).toEqual([[{ collection: 'notes', keys: ['k1'] }], [{ collection: 'notes' }]])
+    expect(() => createSyncServer<Ctx>({ identify, sources: {} }).changed('notes')).not.toThrow()
+  })
+})
+
+describe('inProcessTransport', () => {
+  it('pulls and digests through the server, fails on demand and records every call', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(2) } })
+    const t = inProcessTransport(server, u1)
+    const req = { clientId: 'c', limit: 10, streams: [{ collection: 'notes', scope: null, checkpoint: null }] }
+    t.failAt(2)
+    expect((await t.pull(req)).streams[0]!.changes).toHaveLength(2)
+    await expect(t.pull(req)).rejects.toThrow('network')
+    await t.pull(req)
+    t.failAlways(true)
+    await expect(t.pull(req)).rejects.toThrow('network')
+    t.failAlways(false)
+    await t.pull(req)
+    expect(t.calls).toHaveLength(5)
+    expect((await t.digest!({ collection: 'notes', scope: null, want: 'total' })).total.count).toBe(2)
+
+    const seen: unknown[] = []
+    const off = t.onSignal!((s) => seen.push(s))
+    t.signal({ collection: 'notes' })
+    t.signal()
+    off()
+    t.signal()
+    expect(seen).toEqual([{ collection: 'notes' }, undefined])
+  })
+})

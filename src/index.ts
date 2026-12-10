@@ -1,5 +1,6 @@
 export * from './protocol'
 export { encode, decode } from './wire'
+export { bucketOf, digestIds } from './digest'
 export type { QueryEngine, Selector, SortSpec, FieldsSpec } from './query/engine'
 export { defineCollection } from './define'
 export type { CollectionDef, IndexSpec } from './define'
