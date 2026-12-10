@@ -47,15 +47,38 @@ async function clearCollection(tx: Transaction, collection: string, dropped = fa
     .delete()
 }
 
-export async function openDatabase(name: string, defs: CollectionDef[]): Promise<Dexie> {
-  const desired = storesFor(defs)
+export interface OpenOptions {
+  /** Our upgrade waits for another connection (usually another tab) to close. */
+  onBlocked?(): void
+  /** Another connection upgraded the schema; this one is closed and will not reopen. */
+  onStale?(): void
+}
+
+export async function openDatabase(name: string, defs: CollectionDef[], options: OpenOptions = {}): Promise<Dexie> {
   const db = new Dexie(name)
+  db.on('versionchange', () => {
+    db.close({ disableAutoOpen: true })
+    options.onStale?.()
+    return false
+  })
+  db.on('blocked', () => options.onBlocked?.())
+  try {
+    await openWithSchema(db, name, defs)
+    await checkVersions(db, defs)
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+async function openWithSchema(db: Dexie, name: string, defs: CollectionDef[]): Promise<void> {
+  const desired = storesFor(defs)
 
   if (!(await Dexie.exists(name))) {
     db.version(1).stores(desired)
     await db.open()
-    await checkVersions(db, defs)
-    return db
+    return
   }
 
   const current = await readCurrent(name)
@@ -68,8 +91,7 @@ export async function openDatabase(name: string, defs: CollectionDef[]): Promise
   if (changed.length === 0 && added.length === 0 && dropped.length === 0) {
     db.version(current.verno).stores(desired)
     await db.open()
-    await checkVersions(db, defs)
-    return db
+    return
   }
 
   const next: Record<string, string | null> = { ...desired }
@@ -82,8 +104,6 @@ export async function openDatabase(name: string, defs: CollectionDef[]): Promise
       for (const t of dropped) await clearCollection(tx, t, true)
     })
   await db.open()
-  await checkVersions(db, defs)
-  return db
 }
 
 /** Clears every collection whose `version` differs from the one stored in `_meta`. */

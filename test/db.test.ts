@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import Dexie from 'dexie'
 import { defineCollection, type CollectionDef } from '../src/define'
 import { clientId, dexieIndex, openDatabase, storesFor } from '../src/db'
@@ -44,16 +44,29 @@ describe('defineCollection', () => {
     expect(() => defineCollection({ name: 'notes', indexes: [{ _id: 1 }] })).toThrow(SyncError)
     expect(() => defineCollection({ name: 'notes', indexes: [{}] })).toThrow(SyncError)
     expect(() => defineCollection({ name: 'notes', writes: 'crud' })).toThrow(/not available/)
-    try {
-      defineCollection({ name: 'notes', writes: 'crud' })
-    } catch (e) {
-      expect((e as SyncError).code).toBe('not_available')
-    }
-    try {
-      defineCollection({ name: '_x' })
-    } catch (e) {
-      expect((e as SyncError).code).toBe('bad_request')
-    }
+    expect(() => defineCollection({ name: 'notes', writes: 'crud' })).toThrowError(
+      expect.objectContaining({ code: 'not_available' }),
+    )
+    expect(() => defineCollection({ name: '_x' })).toThrowError(expect.objectContaining({ code: 'bad_request' }))
+  })
+
+  it.each([
+    ['a name with |', { name: 'no|tes' }],
+    ['a name with a comma', { name: 'no,tes' }],
+    ['a name with whitespace', { name: 'no tes' }],
+    ['a name with +', { name: 'no+tes' }],
+    ['a name with [', { name: 'no[tes' }],
+    ['a non-integer version', { name: 'notes', version: 1.5 }],
+    ['a zero version', { name: 'notes', version: 0 }],
+    ['an index value other than 1', { name: 'notes', indexes: [{ a: -1 as unknown as 1 }] }],
+    ['an index field with +', { name: 'notes', indexes: [{ 'a+b': 1 as const }] }],
+  ])('rejects %s', (_, def) => {
+    expect(() => defineCollection(def as CollectionDef)).toThrowError(expect.objectContaining({ code: 'bad_request' }))
+  })
+
+  it('accepts a valid definition', () => {
+    const def: CollectionDef = { name: 'notes', indexes: [{ a: 1 }], scope: true, version: 3, writes: 'none' }
+    expect(defineCollection(def)).toBe(def)
   })
 })
 
@@ -131,6 +144,64 @@ describe('openDatabase', () => {
     const third = await openDatabase(name, v2)
     expect(await counts(third, 'notes')).toEqual({ docs: 1, streams: 2, members: 2 })
     third.close()
+  })
+
+  it('closes a stale connection when another one upgrades the schema', async () => {
+    const name = dbName()
+    const stale: string[] = []
+    const first = await openDatabase(name, [defineCollection({ name: 'notes', indexes: [{ a: 1 }] })], {
+      onStale: () => stale.push('first'),
+    })
+    await seed(first, 'notes')
+
+    const second = await openDatabase(name, [defineCollection({ name: 'notes', indexes: [{ b: 1 }] })])
+    expect(stale).toEqual(['first'])
+    expect(first.isOpen()).toBe(false)
+    await expect(first.table('notes').count()).rejects.toThrowError(
+      expect.objectContaining({ name: 'DatabaseClosedError' }),
+    )
+    expect(first.isOpen()).toBe(false)
+    expect(second.table('notes').schema.indexes.map((i) => i.src)).toEqual(['b'])
+    expect(await counts(second, 'notes')).toEqual({ docs: 0, streams: 0, members: 0 })
+    second.close()
+  })
+
+  it('reports a blocked upgrade and completes once the other connection closes', async () => {
+    const name = dbName()
+    const db = await openDatabase(name, [defineCollection({ name: 'notes' })])
+    db.close()
+    // A raw connection that ignores versionchange, like a tab that does not cooperate.
+    const raw = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name)
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+
+    let blocked = 0
+    const again = await openDatabase(name, [defineCollection({ name: 'notes', indexes: [{ a: 1 }] })], {
+      onBlocked: () => {
+        blocked++
+        raw.close()
+      },
+    })
+    expect(blocked).toBe(1)
+    expect(again.table('notes').schema.indexes.map((i) => i.src)).toEqual(['a'])
+    again.close()
+  })
+
+  it('closes the database when opening fails after the connection is up', async () => {
+    let captured: Dexie | undefined
+    const spy = vi.spyOn(Dexie.prototype, 'transaction').mockImplementationOnce(function (this: Dexie) {
+      captured = this
+      return Promise.reject(new Error('meta write failed')) as never
+    })
+    try {
+      await expect(openDatabase(dbName(), [defineCollection({ name: 'notes' })])).rejects.toThrow('meta write failed')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(captured).toBeDefined()
+    expect(captured!.isOpen()).toBe(false)
   })
 
   it('returns the same clientId across reopen and a different one for another database', async () => {
