@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { withLock } from '../src/lock'
 import { defineCollection } from '../src/define'
 import { createSync } from '../src/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
@@ -61,7 +62,7 @@ describe('createSync', () => {
     const before = transport.calls.length
     sync.scopes('notes').set(['s1', 's2'])
     expect(sync.scopes('notes').get()).toEqual(['s1', 's2'])
-    await expect.poll(() => transport.calls.length).toBeGreaterThan(before)
+    expect(transport.calls.length).toBe(before) // not started: setting scopes does not pull
     await sync.pull()
     expect(ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a', 'b'])
 
@@ -189,9 +190,87 @@ describe('createSync', () => {
     await upgraded.close()
   })
 
+  it('lastSyncedAt is not set by a round with per-stream errors', async () => {
+    const { tasks } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const partial: Transport = {
+      async pull(req) {
+        return {
+          ackedThrough: 0,
+          streams: req.streams.map(() => ({ error: { code: 'forbidden', message: 'nope' } }) as never),
+        }
+      },
+    }
+    const sync = setup().make(uniqueName(), partial)
+    await sync.pull()
+    expect(sync.status.current.lastSyncedAt).toBeNull()
+    expect(sync.status.current.error).toMatchObject({ code: 'forbidden' })
+    await sync.close()
+  })
+
+  it('a scope added while a round is in flight is requested by the queued round', async () => {
+    const { notes, transport, make } = setup()
+    notes.put({ _id: 'a', owner: 'u1', scope: 's1', n: 1 })
+    notes.put({ _id: 'b', owner: 'u1', scope: 's2', n: 2 })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    let first = true
+    const gated: Transport = {
+      async pull(req) {
+        if (first) {
+          first = false
+          await gate
+        }
+        return transport.pull(req)
+      },
+    }
+    const sync = make(uniqueName(), gated)
+    sync.scopes('notes').set(['s1'])
+    const running = sync.pull()
+    await expect.poll(() => sync.status.current.syncing).toBe(true)
+    sync.scopes('notes').set(['s1', 's2'])
+    const queued = sync.pull()
+    release()
+    await Promise.all([running, queued])
+    expect(transport.calls.at(-1)!.streams.map((s) => s.scope)).toContain('s2')
+    expect(ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a', 'b'])
+    await sync.close()
+  })
+
   it('resync is not available yet', async () => {
     const sync = setup().make()
     await expect(sync.resync('tasks')).rejects.toMatchObject({ code: 'not_available' })
     await sync.close()
+  })
+
+  it('start() runs rounds, setting scopes kicks while started, stop() halts them', async () => {
+    const { notes, transport, make } = setup()
+    notes.put({ _id: 'a', owner: 'u1', scope: 's1', n: 1 })
+    const sync = make()
+    await sync.ready
+    sync.start()
+    await expect.poll(() => transport.calls.length).toBe(1)
+    sync.scopes('notes').set(['s1'])
+    await expect.poll(async () => ids(await sync.collections.notes.find().fetchAsync())).toEqual(['a'])
+    sync.stop()
+    const calls = transport.calls.length
+    sync.scopes('notes').set(['s1', 's2'])
+    transport.signal()
+    await new Promise((r) => setTimeout(r, 400))
+    expect(transport.calls.length).toBe(calls)
+    await sync.close()
+  })
+})
+
+describe('withLock', () => {
+  it('uses navigator.locks when present', async () => {
+    const request = vi.fn(async (_name: string, fn: () => Promise<unknown>) => fn())
+    vi.stubGlobal('navigator', { locks: { request } })
+    try {
+      expect(await withLock('lock-name', async () => 42)).toBe(42)
+      expect(request).toHaveBeenCalledWith('lock-name', expect.any(Function))
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

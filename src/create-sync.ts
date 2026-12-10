@@ -5,6 +5,7 @@ import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
 import { runRound } from './replication/round'
+import { createScheduler } from './replication/scheduler'
 import { createStatus, type Status } from './status'
 
 export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
@@ -106,7 +107,11 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       )
       if (closed) return
       const first = errors[0]
-      status.set({ syncing: false, lastSyncedAt: Date.now(), error: first ? { code: first.code, message: first.message } : null })
+      status.set(
+        first
+          ? { syncing: false, error: { code: first.code, message: first.message } }
+          : { syncing: false, lastSyncedAt: Date.now(), error: null },
+      )
     } catch (error) {
       // A round cut short by close() ends quietly; its writes were already stopped.
       if (closed) return
@@ -139,6 +144,37 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     return next
   }
 
+  const scheduler = createScheduler({
+    run: pull,
+    pollInterval: options.pollInterval ?? 60_000,
+    onOnline: (online) => status.set({ online }),
+  })
+
+  // Server signals: several in a row become one round.
+  let signalTimer: ReturnType<typeof setTimeout> | undefined
+  const unsubscribeSignal = options.transport.onSignal?.(() => {
+    if (signalTimer) return
+    signalTimer = setTimeout(() => {
+      signalTimer = undefined
+      scheduler.kick()
+    }, 300)
+  })
+
+  function stop(): void {
+    scheduler.stop()
+    clearTimeout(signalTimer)
+    signalTimer = undefined
+  }
+
+  if (options.autoStart !== false) {
+    ready.then(
+      () => {
+        if (!closed) scheduler.start()
+      },
+      () => {},
+    )
+  }
+
   function scopes(collection: keyof C & string) {
     const def = Object.hasOwn(options.collections, collection) ? options.collections[collection] : undefined
     if (!def) throw new SyncError('unknown_collection', `unknown collection: ${collection}`)
@@ -152,8 +188,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
         const next = [...new Set(list)]
         activeScopes.set(collection, next)
         if (closed || next.every((s) => previous.includes(s))) return
-        // Failures of this background round are reported through status.error.
-        pull().catch(() => {})
+        scheduler.kick()
       },
     }
   }
@@ -164,9 +199,11 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     pull,
     resync: () => Promise.reject(new SyncError('not_available', 'resync is not available yet')),
     status,
-    start() {},
-    stop() {},
+    start: () => scheduler.start(),
+    stop,
     async close() {
+      stop()
+      unsubscribeSignal?.()
       closed = true
       status.set({ syncing: false })
       try {
