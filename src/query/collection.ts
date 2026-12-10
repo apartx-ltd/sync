@@ -1,0 +1,198 @@
+import Dexie, { liveQuery, type Collection as DexieCollection, type Table } from 'dexie'
+import type { CollectionDef } from '../define'
+import { SyncError, type Doc } from '../protocol'
+import type { FieldsSpec, QueryEngine, Selector, SortSpec } from './engine'
+import { plan, type KeyRange } from './planner'
+
+export interface FindOptions {
+  sort?: SortSpec
+  limit?: number
+  skip?: number
+  fields?: FieldsSpec
+}
+
+export interface ReactivityHooks {
+  depend(cursor: Cursor<any>): void
+  snapshot?<T>(cursor: Cursor<T & Doc>): { docs: T[]; ready: boolean }
+}
+
+export interface CollectionDeps<T extends Doc> {
+  def: CollectionDef<T>
+  db: () => Promise<Dexie>
+  engine: QueryEngine
+  hooks?: ReactivityHooks
+}
+
+/** Deterministic JSON: object keys sorted, dates by time value, undefined dropped. */
+function stable(value: unknown): string {
+  if (value instanceof Date) return `{"$date":${value.getTime()}}`
+  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? 'null' : stable(v))).join(',')}]`
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.keys(value)
+      .sort()
+      .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`)
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
+function orderedKey(spec: object | undefined): string {
+  if (!spec) return 'null'
+  return `[${Object.entries(spec).map(([k, v]) => `[${JSON.stringify(k)},${v}]`).join(',')}]`
+}
+
+function select(table: Table, index: string, range: KeyRange): DexieCollection {
+  const where = table.where(index)
+  if (range.type === 'equals') return where.equals(range.value as never)
+  if (range.type === 'anyOf') return where.anyOf(range.values as never[])
+  return where.between(
+    (range.lower ?? Dexie.minKey) as never,
+    (range.upper ?? Dexie.maxKey) as never,
+    !range.lowerOpen,
+    !range.upperOpen,
+  )
+}
+
+export class Cursor<T extends Doc> {
+  readonly key: string
+
+  constructor(
+    private readonly deps: CollectionDeps<T>,
+    private readonly selector: Selector,
+    private readonly options: FindOptions,
+  ) {
+    this.key = [
+      JSON.stringify(deps.def.name),
+      stable(selector),
+      orderedKey(options.sort),
+      options.skip ?? 0,
+      options.limit ?? 'null',
+      orderedKey(options.fields),
+    ].join('|')
+  }
+
+  private async execute(dexie?: Dexie): Promise<T[]> {
+    const { def, db, engine } = this.deps
+    const { sort, skip = 0, limit, fields } = this.options
+    const table = (dexie ?? (await db())).table(def.name)
+    const p = plan(this.selector, sort, def.indexes ?? [])
+    const matches = engine.matcher(this.selector)
+    let source: DexieCollection =
+      p.index && p.keyRange ? select(table, p.index, p.keyRange) : table.toCollection()
+    source = source.filter(matches)
+
+    let docs: Doc[]
+    if (!sort || p.sortCovered) {
+      if (p.reverse) source = source.reverse()
+      if (skip > 0) source = source.offset(skip)
+      if (limit !== undefined) source = source.limit(limit)
+      docs = await source.toArray()
+    } else {
+      docs = (await source.toArray()).sort(engine.sorter(sort))
+      docs = docs.slice(skip, limit === undefined ? undefined : skip + limit)
+    }
+    if (fields) docs = docs.map(engine.projector(fields))
+    return docs as T[]
+  }
+
+  private snapshot(): { docs: T[]; ready: boolean } {
+    const snapshot = this.deps.hooks?.snapshot
+    if (!snapshot) throw new SyncError('reactive_context_required')
+    return snapshot.call(this.deps.hooks, this as Cursor<T>) as { docs: T[]; ready: boolean }
+  }
+
+  fetchAsync(): Promise<T[]> {
+    this.deps.hooks?.depend(this)
+    return this.execute()
+  }
+
+  async countAsync(): Promise<number> {
+    this.deps.hooks?.depend(this)
+    return (await this.execute()).length
+  }
+
+  async forEachAsync(fn: (doc: T, i: number) => void | Promise<void>): Promise<void> {
+    this.deps.hooks?.depend(this)
+    const docs = await this.execute()
+    for (let i = 0; i < docs.length; i++) await fn(docs[i], i)
+  }
+
+  async mapAsync<U>(fn: (doc: T, i: number) => U | Promise<U>): Promise<U[]> {
+    this.deps.hooks?.depend(this)
+    const docs = await this.execute()
+    const out: U[] = []
+    for (let i = 0; i < docs.length; i++) out.push(await fn(docs[i], i))
+    return out
+  }
+
+  /** `cb` runs after every change of the result, starting with the current result. */
+  observe(cb: (docs: T[]) => void): { stop(): void } {
+    let stopped = false
+    let unsubscribe: (() => void) | undefined
+    // The database is resolved before liveQuery starts so Dexie can track every read of the query.
+    void this.deps.db().then((dexie) => {
+      if (stopped) return
+      const subscription = liveQuery(() => this.execute(dexie)).subscribe({ next: cb, error: () => {} })
+      unsubscribe = () => subscription.unsubscribe()
+    })
+    return {
+      stop() {
+        stopped = true
+        unsubscribe?.()
+      },
+    }
+  }
+
+  /** Svelte store contract: `run([])` immediately, then every result. Returns the unsubscriber. */
+  subscribe(run: (docs: T[]) => void): () => void {
+    run([])
+    const handle = this.observe(run)
+    return () => handle.stop()
+  }
+
+  fetch(): T[] {
+    return this.snapshot().docs
+  }
+
+  count(): number {
+    return this.snapshot().docs.length
+  }
+
+  map<U>(fn: (doc: T, i: number) => U): U[] {
+    return this.snapshot().docs.map(fn)
+  }
+
+  forEach(fn: (doc: T, i: number) => void): void {
+    this.snapshot().docs.forEach(fn)
+  }
+
+  ready(): boolean {
+    return this.snapshot().ready
+  }
+}
+
+export class Collection<T extends Doc> {
+  readonly name: string
+
+  constructor(private readonly deps: CollectionDeps<T>) {
+    this.name = deps.def.name
+  }
+
+  find(selector: Selector = {}, options: FindOptions = {}): Cursor<T> {
+    return new Cursor(this.deps, selector, options)
+  }
+
+  private one(selectorOrId: Selector | string | undefined, options: FindOptions | undefined): Cursor<T> {
+    const selector = typeof selectorOrId === 'string' ? { _id: selectorOrId } : (selectorOrId ?? {})
+    return this.find(selector, { ...options, limit: 1 })
+  }
+
+  async findOneAsync(selectorOrId?: Selector | string, options?: FindOptions): Promise<T | undefined> {
+    return (await this.one(selectorOrId, options).fetchAsync())[0]
+  }
+
+  findOne(selectorOrId?: Selector | string, options?: FindOptions): T | undefined {
+    return this.one(selectorOrId, options).fetch()[0]
+  }
+}
