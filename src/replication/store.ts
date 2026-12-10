@@ -37,10 +37,11 @@ async function readRow(db: Dexie, key: StreamKey): Promise<StreamRow> {
 }
 
 export async function readStreams(db: Dexie, keys: StreamKey[]): Promise<StreamState[]> {
-  return Promise.all(keys.map(async (key) => {
-    const { key: _key, ...state } = await readRow(db, key)
+  const rows = (await db.table('_streams').bulkGet(keys.map(streamId))) as (StreamRow | undefined)[]
+  return keys.map((key, i) => {
+    const { key: _key, ...state } = rows[i] ?? emptyRow(key)
     return state
-  }))
+  })
 }
 
 function memberRange(db: Dexie, key: StreamKey) {
@@ -111,28 +112,34 @@ function warnArrayIndexedFields(def: CollectionDef | undefined, doc: Doc): void 
 
 export async function applyResponse(
   db: Dexie,
-  entries: { key: StreamKey; response: StreamResponse }[],
+  entries: { key: StreamKey; response: StreamResponse; gen: number }[],
   defs: CollectionDef[],
 ): Promise<void> {
-  const known = new Set(db.tables.map((t) => t.name))
-  const active = entries.filter(({ key, response }) => {
+  const known = new Set(defs.map((d) => d.name))
+  const candidates = entries.filter(({ key, response }) => {
     if (response.error) return false
     if (known.has(key.collection)) return true
     console.warn(`@apartx/sync: skipping response for unknown collection "${key.collection}"`)
     return false
   })
-  if (active.length === 0) return
-  const tables = [...new Set(active.map((e) => e.key.collection)), '_streams', '_members']
+  if (candidates.length === 0) return
+  const tables = [...new Set(candidates.map((e) => e.key.collection)), '_streams', '_members']
 
   await db.transaction('rw', tables, async () => {
     const rows = new Map<string, StreamRow>()
-    for (const { key, response } of active) {
-      const row = rows.get(streamId(key)) ?? (await readRow(db, key))
-      if (response.reset) {
-        row.gen += 1
-        row.sweepPending = true
-      }
-      rows.set(row.key, row)
+    const storedGen = new Map<string, number>()
+    const active: typeof candidates = []
+    for (const entry of candidates) {
+      const id = streamId(entry.key)
+      const row = rows.get(id) ?? (await readRow(db, entry.key))
+      if (!rows.has(id)) storedGen.set(id, row.gen)
+      rows.set(id, row)
+      // A round that read the stream before a reset was marked is stale: the next round pulls from null.
+      if (entry.gen !== storedGen.get(id)) continue
+      active.push(entry)
+      if (!entry.response.reset) continue
+      row.gen += 1
+      row.sweepPending = true
     }
 
     const upserted = new Map<string, Set<string>>()
@@ -141,13 +148,21 @@ export async function applyResponse(
       const seen = upserted.get(row.key) ?? new Set<string>()
       upserted.set(row.key, seen)
       const def = defs.find((d) => d.name === key.collection)
+      const docs: Doc[] = []
       for (const change of response.changes) {
         if (!('doc' in change)) continue
+        if (change.id !== change.doc._id) {
+          console.warn(`@apartx/sync: skipping change with mismatched ids "${change.id}" and "${change.doc._id}" in "${key.collection}"`)
+          continue
+        }
         warnArrayIndexedFields(def, change.doc)
-        await db.table(key.collection).put(change.doc)
-        await db.table('_members').put({ collection: key.collection, scope: memberScope(key), id: change.doc._id, gen: row.gen })
+        docs.push(change.doc)
         seen.add(change.doc._id)
       }
+      await db.table(key.collection).bulkPut(docs)
+      await db.table('_members').bulkPut(
+        docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen })),
+      )
     }
 
     for (const { key, response } of active) {
