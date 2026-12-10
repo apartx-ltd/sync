@@ -12,7 +12,12 @@ export interface FindOptions {
 }
 
 export interface ReactivityHooks {
-  depend(cursor: Cursor<any>): void
+  /**
+   * Called synchronously by every async read before it touches the database. May return a callback
+   * that receives the docs the read resolved with, so the adapter can tell whether its own subscription
+   * saw the same data.
+   */
+  depend(cursor: Cursor<any>): void | ((docs: Doc[]) => void)
   snapshot?<T>(cursor: Cursor<T & Doc>): { docs: T[]; ready: boolean }
 }
 
@@ -107,25 +112,29 @@ export class Cursor<T extends Doc> {
     return snapshot.call(this.deps.hooks, this as Cursor<T>) as { docs: T[]; ready: boolean }
   }
 
+  /** `depend` runs before the first await, so a Tracker computation sees it. */
+  private async read(): Promise<T[]> {
+    const seen = this.deps.hooks?.depend(this)
+    const docs = await this.execute()
+    if (seen) seen(docs)
+    return docs
+  }
+
   fetchAsync(): Promise<T[]> {
-    this.deps.hooks?.depend(this)
-    return this.execute()
+    return this.read()
   }
 
   async countAsync(): Promise<number> {
-    this.deps.hooks?.depend(this)
-    return (await this.execute()).length
+    return (await this.read()).length
   }
 
   async forEachAsync(fn: (doc: T, i: number) => void | Promise<void>): Promise<void> {
-    this.deps.hooks?.depend(this)
-    const docs = await this.execute()
+    const docs = await this.read()
     for (let i = 0; i < docs.length; i++) await fn(docs[i], i)
   }
 
   async mapAsync<U>(fn: (doc: T, i: number) => U | Promise<U>): Promise<U[]> {
-    this.deps.hooks?.depend(this)
-    const docs = await this.execute()
+    const docs = await this.read()
     const out: U[] = []
     for (let i = 0; i < docs.length; i++) out.push(await fn(docs[i], i))
     return out
