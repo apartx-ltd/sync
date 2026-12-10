@@ -1,14 +1,27 @@
-import type { Db } from 'mongodb'
+import { ObjectId, type Db, type Filter } from 'mongodb'
+import { SyncError } from '../protocol'
+
+/** Position in the log: `id` is the hex ObjectId of the log document. */
+export interface RemovalCursor {
+  at: number
+  id: string
+}
+
+const MAX_ID = 'ffffffffffffffffffffffff'
 
 export interface Removals {
+  /** Failures reject; see `tracked` for what that means for the write. */
   record(collection: string, entries: { id: string; access: string }[]): Promise<void>
-  /** Events with `at > afterMs`, oldest first. `more` is true when capped by `limit` (then `next` is last `at` − 1 ms). */
+  /**
+   * Events with `at <= untilMs`, strictly after `after` in (at, _id) order, oldest first.
+   * Capped by `limit`: `more` is true and `next` is the last returned event. Otherwise `more` is false
+   * and `next` is `{ at: untilMs, id: max }` (or `after` when that is not ahead of it).
+   */
   read(
     collection: string,
     access: string[],
-    afterMs: number,
-    limit: number,
-  ): Promise<{ ids: string[]; next: number; more: boolean }>
+    o: { after: RemovalCursor | null; untilMs: number; limit: number },
+  ): Promise<{ ids: string[]; next: RemovalCursor | null; more: boolean }>
   ensureIndexes(): Promise<void>
 }
 
@@ -34,26 +47,31 @@ export function mongoRemovals(
       await coll.insertMany(entries.map((e) => ({ collection, id: e.id, access: e.access, at })))
     },
 
-    async read(collection, access, afterMs, limit) {
-      if (access.length === 0) return { ids: [], next: afterMs, more: false }
-      const docs = await coll
-        .find({ collection, access: { $in: access }, at: { $gt: new Date(afterMs) } })
-        .sort({ at: 1, _id: 1 })
-        .limit(limit + 1)
-        .toArray()
+    async read(collection, access, { after, untilMs, limit }) {
+      if (!Number.isInteger(limit) || limit < 1) throw new SyncError('bad_request', 'limit must be an integer >= 1')
+      const end: RemovalCursor = { at: untilMs, id: MAX_ID }
+      const ahead = !after || end.at > after.at || (end.at === after.at && end.id > after.id)
+      const exhausted = ahead ? end : after
+      if (access.length === 0) return { ids: [], next: exhausted, more: false }
+      const filter: Filter<RemovalDoc> = { collection, access: { $in: access }, at: { $lte: new Date(untilMs) } }
+      if (after) {
+        const t = new Date(after.at)
+        const id = new ObjectId(after.id)
+        filter.$or = [{ at: { $gt: t } }, { at: t, _id: { $gt: id } }]
+      }
+      const docs = await coll.find(filter).sort({ at: 1, _id: 1 }).limit(limit + 1).toArray()
       const more = docs.length > limit
       const page = more ? docs.slice(0, limit) : docs
       const last = page[page.length - 1]
-      if (!last) return { ids: [], next: afterMs, more: false }
       return {
         ids: [...new Set(page.map((d) => d.id))],
-        next: more ? last.at.getTime() - 1 : last.at.getTime(),
+        next: more && last ? { at: last.at.getTime(), id: last._id.toHexString() } : exhausted,
         more,
       }
     },
 
     async ensureIndexes() {
-      await coll.createIndex({ collection: 1, access: 1, at: 1 })
+      await coll.createIndex({ collection: 1, access: 1, at: 1, _id: 1 })
       await coll.createIndex({ at: 1 }, { expireAfterSeconds: ttlSeconds })
     },
   }

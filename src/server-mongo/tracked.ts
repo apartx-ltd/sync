@@ -1,4 +1,6 @@
 import type { Collection, Document, Filter, UpdateFilter } from 'mongodb'
+import { isDeepStrictEqual } from 'node:util'
+import { SyncError } from '../protocol'
 import type { Removals } from './removals'
 
 /** What `tracked()` needs from a source; `mongoSource` provides it. */
@@ -21,9 +23,13 @@ export interface Tracked {
   deleteMany(filter: Filter<Document>): Promise<number>
 }
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
-
-/** Write wrappers that stamp `updatedAt` and log removals and scope moves. */
+/**
+ * Write wrappers that stamp `updatedAt` and log removals and scope moves.
+ * - `updatedAt` supplied by the caller is overwritten.
+ * - `updateMany` / `deleteMany` load all matching ids into memory: keep filters bounded.
+ * - If logging a removal fails after the write succeeded, the call rejects although the write is applied;
+ *   reconciliation repairs the missing event.
+ */
 export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): Tracked {
   const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
   const projection: Document = { _id: 1 }
@@ -62,13 +68,11 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
     )
   }
 
-  const update = async (before: Document[], u: UpdateFilter<Document>, selector: Filter<Document>) => {
-    if (before.length === 0) return 0
-    const res = await collection.updateMany(selector, u)
-    if (!accessField) return res.matchedCount
-    const ids = before.map((d) => d._id)
+  /** Compares pre-images with the current documents, logs moves, signals every touched access key. */
+  const afterWrite = async (before: Document[], matched: number) => {
+    if (!accessField) return matched
     const after = new Map(
-      (await collection.find({ _id: { $in: ids } }, { projection }).toArray()).map((d) => [d._id, d]),
+      (await collection.find({ _id: { $in: before.map((d) => d._id) } }, { projection }).toArray()).map((d) => [d._id, d]),
     )
     const moved: { id: string; access: string }[] = []
     const touched: Document[] = []
@@ -78,50 +82,58 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
       if (a) touched.push(a)
       const access = keyOf(b)
       if (access === undefined || !a) continue
-      const changed = [accessField, ...membershipFields].some((f) => !same(b[f], a[f]))
-      if (changed) moved.push({ id: String(b._id), access })
+      if ([accessField, ...membershipFields].some((f) => !isDeepStrictEqual(b[f], a[f]))) {
+        moved.push({ id: String(b._id), access })
+      }
     }
     await log(moved)
     emit(touched)
-    return res.matchedCount
+    return matched
   }
 
   return {
     async insertOne(doc) {
+      if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
       const stamped = { ...doc, [updatedAt]: new Date(now()) }
       await collection.insertOne(stamped)
       emit([stamped])
     },
 
     async updateOne(filter, u) {
-      const stamped = stamp(u)
-      const doc = await collection.findOne(filter, { projection })
-      if (!doc) return 0
-      return update([doc], stamped, { _id: doc._id })
+      const before = await collection.findOneAndUpdate(filter, stamp(u), { projection, returnDocument: 'before' })
+      if (!before) return 0
+      return afterWrite([before], 1)
     },
 
     async updateMany(filter, u) {
       const stamped = stamp(u)
       const before = await collection.find(filter, { projection }).toArray()
-      return update(before, stamped, { $and: [{ _id: { $in: before.map((d) => d._id) } }, filter] })
+      if (before.length === 0) return 0
+      const res = await collection.updateMany({ $and: [{ _id: { $in: before.map((d) => d._id) } }, filter] }, stamped)
+      return afterWrite(before, res.matchedCount)
     },
 
     async deleteOne(filter) {
-      const doc = await collection.findOne(filter, { projection })
+      const doc = await collection.findOneAndDelete(filter, { projection })
       if (!doc) return 0
-      const res = await collection.deleteOne({ _id: doc._id })
-      if (res.deletedCount === 0) return 0
       await removed([doc])
       emit([doc])
-      return res.deletedCount
+      return 1
     },
 
     async deleteMany(filter) {
       const docs = await collection.find(filter, { projection }).toArray()
       if (docs.length === 0) return 0
       const res = await collection.deleteMany({ $and: [{ _id: { $in: docs.map((d) => d._id) } }, filter] })
-      await removed(docs)
-      emit(docs)
+      const gone =
+        res.deletedCount === docs.length
+          ? docs
+          : await collection.find({ _id: { $in: docs.map((d) => d._id) } }, { projection: { _id: 1 } }).toArray().then((alive) => {
+              const left = new Set(alive.map((d) => d._id))
+              return docs.filter((d) => !left.has(d._id))
+            })
+      await removed(gone)
+      emit(gone)
       return res.deletedCount
     },
   }

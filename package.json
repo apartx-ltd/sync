@@ -67,6 +67,7 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/node": "^22.20.8",
     "dexie": "^4.4.7",
     "fake-indexeddb": "^6.2.9",
     "mingo": "^6.7.2",
