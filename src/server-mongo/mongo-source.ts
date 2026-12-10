@@ -15,18 +15,27 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   filter?: Filter<Document> | ((ctx: Ctx, scope: string | null) => Filter<Document> | Promise<Filter<Document>>)
   /** Changes whenever what `ctx` may see changes; required with a filter function and no `access`. */
   accessVersion?(ctx: Ctx): string | Promise<string>
-  /** A MongoDB projection; `_id` is always kept. */
+  /** A MongoDB projection of plain 0/1 values (no operators); `_id` is always kept. */
   fields?: Document
+  /** Fields put in front of the required index, e.g. the fields a filter function matches on by equality. */
+  indexKeys?: Document
   /** Adds data to live docs, a page at a time; must return the same docs in the same order. */
   enrich?(docs: T[], ctx: Ctx): T[] | Promise<T[]>
-  /** Default `'updatedAt'`. Every doc must carry it as a Date; `tracked()` writes stamp it. */
+  /**
+   * Default `'updatedAt'`. Every doc must carry it as a Date (`tracked()` writes stamp it); a pulled doc
+   * without one is an error, so existing data needs a backfill.
+   */
   updatedAt?: string
   /** Soft removal: a doc whose field is set (not null) is sent as deleted. Unset — no soft removal. */
   removedAt?: string
   /** Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`. */
   membershipFields?: string[]
   removals?: Removals
-  /** How far behind now the checkpoint stays, to catch writes committed late. Default 3000. */
+  /**
+   * How far behind now the checkpoint stays, to catch writes committed late. Default 10000. Must exceed the
+   * largest clock skew between app servers plus the longest delay from stamping to commit; it applies to both
+   * `updatedAt` and the removal log's `at`.
+   */
   lagMs?: number
   now?(): number
 }
@@ -44,7 +53,10 @@ const MAX_ID = 'ffffffffffffffffffffffff'
 const RESET_AFTER_MS = 29 * 86400_000
 const REMOVALS_PER_PULL = 1000
 
-const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+/** Largest time value a Date can hold. */
+const MAX_TIME = 8.64e15
+
+const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_TIME
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 /** The checkpoint comes from the client: anything but the exact shape is a bad request. */
@@ -52,11 +64,11 @@ function parseCheckpoint(v: unknown): Checkpoint | null {
   if (v === null || v === undefined) return null
   const ok =
     isObject(v) &&
-    isFiniteNumber(v.t) &&
+    isTime(v.t) &&
     typeof v.id === 'string' &&
     typeof v.a === 'string' &&
     isObject(v.r) &&
-    isFiniteNumber(v.r.at) &&
+    isTime(v.r.at) &&
     typeof v.r.id === 'string' &&
     /^[0-9a-f]{24}$/.test(v.r.id)
   if (!ok) throw new SyncError('bad_request', 'invalid checkpoint')
@@ -71,8 +83,6 @@ const and = (...filters: Query[]): Query => {
   return parts.length === 0 ? {} : { $and: parts }
 }
 
-const ms = (v: unknown): number => (v instanceof Date ? v.getTime() : 0)
-
 /** Later of two (t, id) positions. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
   b.t > a.t || (b.t === a.t && b.id > a.id) ? b : a
@@ -83,12 +93,13 @@ const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
  */
 function readProjection(fields: Document | undefined, extra: string[]) {
   if (!fields) return { projection: undefined, hidden: [] as string[] }
+  if (Object.values(fields).some((v) => typeof v !== 'number')) throw new Error('mongoSource: fields values must be 0 or 1')
   const projection: Document = { ...fields }
   delete projection._id
-  const inclusion = Object.values(projection).some((v) => v !== 0 && v !== false)
+  const inclusion = Object.values(projection).some((v) => v !== 0)
   const hidden: string[] = []
   for (const f of extra) {
-    const dropped = inclusion ? !fields[f] : fields[f] === 0 || fields[f] === false
+    const dropped = inclusion ? !fields[f] : fields[f] === 0
     if (dropped) hidden.push(f)
     if (inclusion) projection[f] = 1
     if (!inclusion) delete projection[f]
@@ -96,7 +107,11 @@ function readProjection(fields: Document | undefined, extra: string[]) {
   return { projection, hidden }
 }
 
-/** A `Source` over a MongoDB collection, paged by (`updatedAt`, `_id`) with a removal log for deletes. */
+/**
+ * A `Source` over a MongoDB collection, paged by (`updatedAt`, `_id`) with a removal log for deletes.
+ * Create `requiredIndexes()` on the collection. With more than about 200 access values per caller MongoDB stops
+ * merging the per-value index ranges and falls back to a blocking in-memory sort.
+ */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {
   const byAccess = !!o.accessField && !!o.access
   const byFilter = typeof o.filter === 'function' && !!o.accessVersion
@@ -105,7 +120,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
   const collection = o.collection
   const u = o.updatedAt ?? 'updatedAt'
-  const lagMs = o.lagMs ?? 3000
+  const lagMs = o.lagMs ?? 10_000
   const now = o.now ?? Date.now
   const { accessField, removedAt, removals } = o
   const { projection, hidden } = readProjection(o.fields, removedAt ? [u, removedAt] : [u])
@@ -134,9 +149,20 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     )
   }
 
+  /** Strictly after (t, id), written so the planner keeps the index order (an `$or` here forces a sort). */
   const after = (t: number, id: string): Query => ({
-    $or: [{ [u]: { $gt: new Date(t) } }, { [u]: new Date(t), _id: { $gt: id } }],
+    [u]: { $gte: new Date(t) },
+    $nor: [{ [u]: new Date(t), _id: { $lte: id } }],
   })
+
+  const timeOf = (d: Document): number => {
+    if (typeof d._id !== 'string') throw new Error(`${collection.collectionName}: _id must be a string, got ${String(d._id)}`)
+    const v = d[u]
+    if (!(v instanceof Date)) {
+      throw new Error(`${collection.collectionName}/${d._id}: ${u} must be a Date (backfill required)`)
+    }
+    return v.getTime()
+  }
 
   async function enriched(docs: T[], ctx: Ctx): Promise<T[]> {
     if (!o.enrich || docs.length === 0) return docs
@@ -157,7 +183,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     },
 
     requiredIndexes() {
-      return [accessField ? { [accessField]: 1, [u]: 1, _id: 1 } : { [u]: 1, _id: 1 }]
+      return [{ ...o.indexKeys, ...(accessField ? { [accessField]: 1 } : {}), [u]: 1, _id: 1 }]
     },
 
     async pull(ctx, { scope, checkpoint, limit }) {
@@ -166,7 +192,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const cond = await condition(ctx, scope, A)
       const a = o.accessVersion
         ? await o.accessVersion(ctx)
-        : createHash('sha1').update([...A].sort().join('\n')).digest('hex').slice(0, 16)
+        : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
       const at = now()
       const horizon = at - lagMs
       if (cp && (cp.a !== a || cp.r.at < at - RESET_AFTER_MS)) {
@@ -180,12 +206,17 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         .toArray()
       let hasMore = docs.length > limit
       const page = hasMore ? docs.slice(0, limit) : docs
-      const last = page.at(-1)
+      const times = page.map(timeOf)
+      const lastTime = times.at(-1)
 
+      // The checkpoint never passes the horizon: docs beyond it are sent now and again until it passes them.
       const prev = { t: cp?.t ?? 0, id: cp?.id ?? '' }
-      let pos = later({ t: horizon, id: '' }, prev)
-      if (!last) pos = prev
-      if (last && (hasMore || ms(last[u]) <= horizon)) pos = { t: ms(last[u]), id: String(last._id) }
+      let pos = prev
+      if (lastTime !== undefined && lastTime <= horizon) pos = { t: lastTime, id: page[page.length - 1]._id }
+      if (lastTime !== undefined && lastTime > horizon) {
+        pos = later({ t: horizon, id: '' }, prev)
+        hasMore = false
+      }
 
       const isRemoved = (d: Document) => !!removedAt && d[removedAt] !== null && d[removedAt] !== undefined
       const live = await enriched(
@@ -195,7 +226,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         }),
         ctx,
       )
-      const liveById = new Map(live.map((d) => [d._id, d]))
+      const liveById = new Map(live.map((d) => [String(d._id), d]))
       const changes: Change[] = page.map((d) =>
         isRemoved(d) ? { id: String(d._id), deleted: true } : { id: String(d._id), doc: liveById.get(String(d._id))! },
       )
