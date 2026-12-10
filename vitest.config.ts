@@ -3,5 +3,9 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 
 export default defineConfig({
   plugins: [svelte({ configFile: false })],
-  test: { setupFiles: ['fake-indexeddb/auto'] },
+  resolve: { conditions: ['browser'] },
+  test: {
+    setupFiles: ['fake-indexeddb/auto'],
+    environment: './test/support/client-environment.ts',
+  },
 })
