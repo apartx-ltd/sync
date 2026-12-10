@@ -4,8 +4,10 @@ import type { CollectionDef } from './define'
 import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
+import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { createScheduler } from './replication/scheduler'
+import { withLock } from './lock'
 import { createStatus, type Status } from './status'
 
 export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
@@ -102,6 +104,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
           limit: options.pullLimit ?? 200,
           maxStreamsPerRequest: options.maxStreamsPerRequest ?? 100,
           isClosed: () => closed,
+          reconcileAfter: options.reconcileAfter ?? 86_400_000,
         },
         activeKeys(),
       )
@@ -175,9 +178,28 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     )
   }
 
-  function scopes(collection: keyof C & string) {
+  function defOf(collection: string): CollectionDef {
     const def = Object.hasOwn(options.collections, collection) ? options.collections[collection] : undefined
     if (!def) throw new SyncError('unknown_collection', `unknown collection: ${collection}`)
+    return def
+  }
+
+  /** Reconciles every active stream of `collection` under the round lock, then runs a round. */
+  async function resync(collection: keyof C & string): Promise<void> {
+    defOf(collection)
+    if (closed) throw closedError
+    const db = await database
+    await withLock(`apartx-sync:${db.name}:round`, async () => {
+      for (const key of activeKeys().filter((k) => k.collection === collection)) {
+        if (closed) return
+        await reconcileQuietly({ db, transport: options.transport }, key)
+      }
+    })
+    await pull()
+  }
+
+  function scopes(collection: keyof C & string) {
+    const def = defOf(collection)
     return {
       get(): string[] {
         return [...(activeScopes.get(collection) ?? [])]
@@ -197,7 +219,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     collections,
     scopes,
     pull,
-    resync: () => Promise.reject(new SyncError('not_available', 'resync is not available yet')),
+    resync,
     status,
     start: () => scheduler.start(),
     stop,

@@ -237,10 +237,10 @@ describe('createSync', () => {
     await sync.close()
   })
 
-  it('resync is not available yet', async () => {
+  it('resync rejects once closed', async () => {
     const sync = setup().make()
-    await expect(sync.resync('tasks')).rejects.toMatchObject({ code: 'not_available' })
     await sync.close()
+    await expect(sync.resync('tasks')).rejects.toMatchObject({ code: 'closed' })
   })
 
   it('start() runs rounds, setting scopes kicks while started, stop() halts them', async () => {

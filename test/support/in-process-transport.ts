@@ -1,5 +1,5 @@
 import type { SyncServer } from '../../src/server/index'
-import type { DigestResponse, PullRequest, PullResponse, Signal, Transport } from '../../src/protocol'
+import type { DigestRequest, DigestResponse, PullRequest, PullResponse, Signal, Transport } from '../../src/protocol'
 import { decode, encode } from '../../src/wire'
 
 /** Round-trips a value through the wire codec, as a real transport would. */
@@ -14,14 +14,17 @@ export function inProcessTransport<Ctx>(
   failAt(pullCallNumber: number): void
   failAlways(on: boolean): void
   calls: PullRequest[]
+  digestCalls: DigestRequest[]
 } {
   const listeners = new Set<(signal?: Signal) => void>()
   const failing = new Set<number>()
   let always = false
   const calls: PullRequest[] = []
+  const digestCalls: DigestRequest[] = []
 
   return {
     calls,
+    digestCalls,
     async pull(req: PullRequest): Promise<PullResponse> {
       calls.push(req)
       const n = calls.length
@@ -29,6 +32,7 @@ export function inProcessTransport<Ctx>(
       return wire(await server.pull(ctx, wire(req)))
     },
     async digest(req): Promise<DigestResponse> {
+      digestCalls.push(req)
       return wire(await server.digest(ctx, wire(req)))
     },
     onSignal(cb) {
