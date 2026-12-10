@@ -150,12 +150,29 @@ describe('runRound', () => {
     expect(calls[1].streams.map((s) => s.scope)).toEqual(['s2', 's3', 's1'])
   })
 
-  it('gives up after 1000 requests in one round that brought nothing', async () => {
+  it('gives up after 1000 requests when the server repeats the same page and checkpoint', async () => {
     const { make } = setup()
     const ctx = await make()
     let n = 0
     ctx.transport = {
-      pull: async (req) => ({ ackedThrough: 0, streams: req.streams.map(() => ({ changes: [], checkpoint: ++n, hasMore: true })) }),
+      pull: async (req) => {
+        n++
+        return { ackedThrough: 0, streams: req.streams.map(() => ({ changes: [{ id: 'x', doc: { _id: 'x' } }], checkpoint: 1, hasMore: true })) }
+      },
+    }
+    await expect(runRound(ctx, [key('s1')])).rejects.toMatchObject({ code: 'bad_request', message: 'pull round did not converge' })
+    expect(n).toBe(1000)
+  })
+
+  it('gives up after 1000 requests in one round that brought nothing and moved no checkpoint', async () => {
+    const { make } = setup()
+    const ctx = await make()
+    let n = 0
+    ctx.transport = {
+      pull: async (req) => {
+        n++
+        return { ackedThrough: 0, streams: req.streams.map(() => ({ changes: [], checkpoint: 7, hasMore: true })) }
+      },
     }
     await expect(runRound(ctx, [key('s1')])).rejects.toMatchObject({ code: 'bad_request', message: 'pull round did not converge' })
     expect(n).toBe(1000)
