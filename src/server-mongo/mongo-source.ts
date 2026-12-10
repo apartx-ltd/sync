@@ -22,10 +22,12 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   /**
    * Access mode only. The fields after `accessField` in the index a first load reads in, each `1`, e.g.
    * `{ day: 1 }` when scopes are ranges of `day`. The snapshot index is `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`.
-   * Default `{}`. Every field named here must be present on every synced doc and hold one scalar type there:
+   * Default `{}`; it must not name `_id`, `accessField`, `updatedAt` or `removedAt`. Every field named here
+   * must be present on every synced doc and hold one scalar type there:
    * string, number or Date (not null, not an array). A snapshot page that meets anything else fails with an
    * error naming the field. Pages are read with typed bounds, so a doc whose value has another type than the
-   * page before it may be passed over without notice; the contract rules that out.
+   * page before it may be passed over without notice; the contract rules that out. A snapshot checkpoint
+   * holding another type than the docs now returned (after a migration) is answered with a reset.
    */
   snapshotIndex?: Document
   /** Adds data to live docs, a page at a time; must return the same docs in the same order. */
@@ -142,13 +144,13 @@ function readProjection(fields: Document | undefined, extra: string[]) {
   return { projection, hidden }
 }
 
-/** The fields of `snapshotIndex`, validated: plain top-level names, each `1`, neither `_id` nor `accessField`. */
-function snapshotFieldsOf(index: Document | undefined, accessField: string): string[] {
+/** The fields of `snapshotIndex`, validated: plain top-level names, each `1`, not `_id` nor a `reserved` field. */
+function snapshotFieldsOf(index: Document | undefined, reserved: string[]): string[] {
   if (index === undefined) return []
   if (!isObject(index)) throw new Error('mongoSource: snapshotIndex must be an object of fields')
   for (const [f, v] of Object.entries(index)) {
     if (v !== 1) throw new Error(`mongoSource: snapshotIndex.${f} must be 1 (ascending)`)
-    if (f === '_id' || f === accessField) throw new Error(`mongoSource: snapshotIndex must not name ${f}`)
+    if (f === '_id' || reserved.includes(f)) throw new Error(`mongoSource: snapshotIndex must not name ${f}`)
     if (f.includes('.') || f.startsWith('$')) throw new Error(`mongoSource: snapshotIndex field ${f} must be a top-level field`)
   }
   return Object.keys(index)
@@ -183,7 +185,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   const lagMs = o.lagMs ?? 10_000
   const now = o.now ?? Date.now
   const { accessField, removedAt, removals } = o
-  const snapshotFields = byAccess ? snapshotFieldsOf(o.snapshotIndex, accessField!) : null
+  // accessField leads the index; updatedAt and removedAt change on writes that must not move a doc in a snapshot
+  const snapshotFields = byAccess
+    ? snapshotFieldsOf(o.snapshotIndex, [accessField!, u, ...(removedAt ? [removedAt] : [])])
+    : null
   if (!byAccess && o.snapshotIndex !== undefined) throw new Error('mongoSource: snapshotIndex needs accessField + access')
   const snapshotKey: Document | null = snapshotFields && {
     [accessField!]: 1,
@@ -337,6 +342,13 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     }
     const hasMore = docs.length > limit
     const page = hasMore ? docs.slice(0, limit) : docs
+    // A checkpoint whose value types the docs no longer have (say, a field migrated from number to Date)
+    // cannot continue: start over. Disagreement between the docs themselves stays a configuration error.
+    const stale =
+      cp &&
+      page.length > 0 &&
+      snapshotFields!.some((f, i) => kindOf(page[0][f]) !== null && kindOf(page[0][f]) !== kindOf(cp.s[i + 1]))
+    if (stale) return { changes: [], checkpoint: null, hasMore: true, reset: true }
     let like: KeyValue[] = cp?.s ?? []
     for (const d of page) {
       timeOf(d)
@@ -358,8 +370,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     },
 
     requiredIndexes() {
-      const same = (x: Document, y: Document) => JSON.stringify(Object.entries(x)) === JSON.stringify(Object.entries(y))
-      return snapshotKey && !same(snapshotKey, incremental) ? [incremental, snapshotKey] : [incremental]
+      return snapshotKey ? [incremental, snapshotKey] : [incremental]
     },
 
     async pull(ctx, { scope, checkpoint, limit, memo }) {

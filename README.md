@@ -89,7 +89,10 @@ A collection without `scope: true` is one stream for the whole collection. `crea
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
 60 s; failures back off), when the browser comes back online or the tab becomes visible, when scopes are
 added, and on `sync.pull()`. A round makes at most 1000 requests; a backlog bigger than that is continued by
-the next round, which the scheduler runs at once, and `lastSyncedAt` is set when it is drained. `sync.resync(name)` checks the local copy of a collection against the server and
+the next round, which a running scheduler starts at once, and `lastSyncedAt` is set when it is drained. Without a
+running scheduler (`autoStart: false`, or after `stop()`), `sync.pull()` resolves with the backlog unfinished and
+`lastSyncedAt` unchanged: call it again until `lastSyncedAt` moves. A round fails with `pull round did not
+converge` only when no stream's checkpoint moved in its last hundred requests. `sync.resync(name)` checks the local copy of a collection against the server and
 refetches a stream that misses server docs; a lighter check also runs on its own about once a day per stream
 (`reconcileAfter`). Bumping a collection's `version` drops its local copy
 and refetches it. `sync.stop()` / `sync.start()` pause and resume the scheduler; `sync.close()` shuts down.
@@ -213,8 +216,12 @@ own conditions bound the index scan however many access values the caller has; n
 fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by `updatedAt`
 from the moment the snapshot started, which picks up everything written meanwhile. Every field of
 `snapshotIndex` must be present on every synced doc and hold one type there (string, number or Date); a
-snapshot page that meets anything else fails with an error naming the field. `requiredIndexes()` returns both
-indexes, and a pull fails while one of them is missing.
+snapshot page that meets anything else fails the pull. The client sees `internal`; the error naming the doc
+and the field goes to the server's `onError`. A client whose snapshot checkpoint holds another type than the
+docs now (a field migrated from number to Date, say) is reset and loads again.
+
+In access mode, both indexes from `requiredIndexes()` must exist before pulls are served: the queries are
+hinted, so a missing index fails the pull (the client sees `internal`). Create them before deploying.
 
 `memorySource({ visible })` is an in-memory source for tests and prototypes. A source of your own
 implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit, memo })` returning
@@ -263,6 +270,9 @@ days is reset, so `ttlDays` must be at least 2. An unreadable checkpoint is answ
   doc. `tracked()` writes stamp it; existing docs need a backfill, or pulls fail.
 - `mongoSource`: `lagMs` (default 10 000) must exceed the largest clock skew between app servers plus the
   longest delay between stamping a write and its commit, or late commits can be missed.
+- `mongoSource`: a doc whose `snapshotIndex` field breaks the type contract fails the pull only when a page
+  returns it next to a doc of another type; one whose type sorts after the cursor's type is skipped by the
+  snapshot without notice. Keep each of those fields one type on every doc.
 - `mongoSource`: in the incremental phase, more than about 200 access values per user make MongoDB fall back
   from merging index ranges to an in-memory sort of the docs changed since the checkpoint. The snapshot phase
   (first load) is not affected.

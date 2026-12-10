@@ -331,7 +331,7 @@ describe('mongoSource', () => {
     expect(Object.entries(both.requiredIndexes()[0])).toEqual([['team', 1], ['owner', 1], ['updatedAt', 1], ['_id', 1]])
   })
 
-  it('requiredIndexes() lists the snapshot index next to the incremental one, without duplicates', () => {
+  it('requiredIndexes() lists the snapshot index next to the incremental one', () => {
     const collection = freshDb().collection('notes')
     const base = { collection, accessField: 'owner', access: () => [] }
     const dayed = mongoSource<Ctx, Note>({ ...base, snapshotIndex: { day: 1, kind: 1 } }).requiredIndexes()
@@ -339,9 +339,15 @@ describe('mongoSource', () => {
       [['owner', 1], ['updatedAt', 1], ['_id', 1]],
       [['owner', 1], ['day', 1], ['kind', 1], ['_id', 1]],
     ])
-    expect(mongoSource<Ctx, Note>({ ...base, snapshotIndex: { updatedAt: 1 } }).requiredIndexes()).toEqual([
-      { owner: 1, updatedAt: 1, _id: 1 },
-    ])
+  })
+
+  it('rejects a snapshotIndex naming the updatedAt or removedAt field', () => {
+    const collection = freshDb().collection('notes')
+    const base = { collection, accessField: 'owner', access: () => [] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { updatedAt: 1 } })).toThrow(/snapshotIndex/)
+    expect(() => mongoSource<Ctx, Note>({ ...base, updatedAt: 'mtime', snapshotIndex: { mtime: 1 } })).toThrow(/snapshotIndex/)
+    expect(() => mongoSource<Ctx, Note>({ ...base, updatedAt: 'mtime', snapshotIndex: { updatedAt: 1 } })).not.toThrow()
+    expect(() => mongoSource<Ctx, Note>({ ...base, removedAt: 'gone', snapshotIndex: { gone: 1 } })).toThrow(/snapshotIndex/)
   })
 
   it('validates snapshotIndex at creation', () => {
@@ -758,12 +764,36 @@ describe('mongoSource snapshot phase', () => {
       expect(err).not.toBeInstanceOf(SyncError)
       expect((err as Error).message).toMatch(/notes\/c: snapshot field n/)
     }
-    // a type different from the cursor's, met on a later page
-    const s = await seeded([{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2', n: 'x' }], { snapshotIndex: { n: 1 } })
+    // types that disagree between docs of one page stay an error, also on a page after a cursor
+    const mixed = await seeded(
+      [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2', n: 2 }, { _id: 'c', owner: 'u2', n: 'x' }],
+      { snapshotIndex: { n: 1 } },
+    )
+    const c = { user: 'x', groups: ['u1', 'u2'] }
+    const first = await mixed.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
+    expect(ids(first.changes)).toEqual(['a'])
+    await expect(mixed.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 10 })).rejects.toThrow(
+      /notes\/c: snapshot field n/,
+    )
+    // a missing value right after a cursor is a configuration error, not a reset
+    const gap = await seeded([{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2' }], { snapshotIndex: { n: 1 } })
+    const page1 = await gap.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
+    await expect(gap.source.pull(c, { scope: null, checkpoint: page1.checkpoint, limit: 1 })).rejects.toThrow(/notes\/b: snapshot field n/)
+  })
+
+  it('a snapshot checkpoint whose value types disagree with the docs now returned is answered with a reset', async () => {
+    const docs = [...[1, 2, 3].map((n) => ({ _id: `d${n}`, owner: 'u1', n })), { _id: 'e1', owner: 'u2', n: 4 }]
+    const s = await seeded(docs, { snapshotIndex: { n: 1 } })
     const c = { user: 'x', groups: ['u1', 'u2'] }
     const first = await s.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
-    expect(ids(first.changes)).toEqual(['a'])
-    await expect(s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })).rejects.toThrow(/notes\/b: snapshot field n/)
+    expect(ids(first.changes)).toEqual(['d1'])
+    // a migration turns the field into a Date while a client holds the old cursor; the typed bounds of the
+    // cursor's own access value see none of the new values, the next access value's docs show the mismatch
+    await s.collection.updateMany({}, [{ $set: { n: { $toDate: { $toLong: { $multiply: ['$n', 1000] } } } } }])
+    const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
+    expect(await s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })).toEqual(reset)
+    const { seen } = await load(s, c, null, 1)
+    expect(seen).toEqual(['d1', 'd2', 'd3', 'e1'])
   })
 
   it('fails clearly when the snapshot index does not exist', async () => {
