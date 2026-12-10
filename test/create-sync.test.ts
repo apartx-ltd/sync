@@ -211,6 +211,30 @@ describe('createSync', () => {
     await upgraded.close()
   })
 
+  it('a backlog too big for one round is no error: the next pull() goes on and then sets lastSyncedAt', async () => {
+    let n = 0
+    const big: Transport = {
+      async pull(req) {
+        return {
+          ackedThrough: 0,
+          streams: req.streams.map(() => {
+            n++
+            return { changes: [{ id: `t${n}`, doc: { _id: `t${n}`, owner: 'u1', scope: null, n } }], checkpoint: n, hasMore: n < 1200 }
+          }),
+        }
+      },
+    }
+    const sync = setup().make(uniqueName(), big)
+    await sync.pull()
+    expect(n).toBe(1000)
+    expect(sync.status.current).toMatchObject({ syncing: false, error: null, lastSyncedAt: null })
+    await sync.pull()
+    expect(n).toBe(1200)
+    expect(sync.status.current.lastSyncedAt).not.toBeNull()
+    expect(await sync.collections.tasks.find().countAsync()).toBe(1200)
+    await sync.close()
+  }, 30_000)
+
   it('lastSyncedAt is not set by a round with per-stream errors', async () => {
     const { tasks } = setup()
     tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })

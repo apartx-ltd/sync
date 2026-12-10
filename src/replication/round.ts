@@ -35,14 +35,19 @@ const MAX_REQUESTS = 1000
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
  * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
- * the server as of its checkpoint.
+ * the server as of its checkpoint. A round stops after 1000 requests: `more` is then true, and the
+ * next round continues from the stored checkpoints.
  */
-export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors: RoundError[]; reset?: boolean }> {
+export function runRound(
+  ctx: RoundContext,
+  keys: StreamKey[],
+): Promise<{ errors: RoundError[]; reset?: boolean; more?: boolean }> {
   return withLock(`apartx-sync:${ctx.db.name}:round`, async () => {
     const errors: RoundError[] = []
     const drained: StreamKey[] = []
     let pending = keys
     let requests = 0
+    let applied = 0
     if (ctx.isClosed()) return { errors }
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
@@ -55,7 +60,12 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
         const batch = pending.slice(i, i + ctx.maxStreamsPerRequest)
         const states = await readStreams(ctx.db, batch)
         if (ctx.isClosed()) return { errors }
-        if (++requests > MAX_REQUESTS) throw new SyncError('bad_request', 'pull round did not converge')
+        if (++requests > MAX_REQUESTS) {
+          // Nothing arrived in a thousand requests: the server is looping. Otherwise this is just a big
+          // backlog; the pages are applied, and the caller runs another round to go on from here.
+          if (applied === 0) throw new SyncError('bad_request', 'pull round did not converge')
+          return { errors, more: true }
+        }
         const response = await timed(
           ctx.transport.pull({
             clientId: ctx.clientId,
@@ -76,6 +86,7 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
         )
         batch.forEach((key, j) => {
           const stream = response.streams[j]
+          applied += stream.changes?.length ?? 0
           if (stream.error) {
             errors.push({ key, code: stream.error.code, message: stream.error.message })
             return

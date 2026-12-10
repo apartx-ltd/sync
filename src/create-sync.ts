@@ -154,7 +154,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       await releasing
       if (closed) return
       status.set({ syncing: true })
-      const { errors, reset } = await runRound(
+      const { errors, reset, more } = await runRound(
         {
           db,
           defs,
@@ -173,13 +173,15 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       )
       if (closed) return
       // A stream reset by reconciliation is pulled again at once rather than at the next poll.
-      if (reset) scheduler.kick()
+      // So is a backlog too big for one round: the next round continues it.
+      if (reset || more) scheduler.kick()
       const first = errors[0]
-      status.set(
-        first
-          ? { syncing: false, error: { code: first.code, message: first.message } }
-          : { syncing: false, lastSyncedAt: Date.now(), error: null },
-      )
+      if (first) {
+        status.set({ syncing: false, error: { code: first.code, message: first.message } })
+        return
+      }
+      // Not synced yet while a backlog remains: `lastSyncedAt` waits for the round that drains it.
+      status.set(more ? { syncing: false, error: null } : { syncing: false, lastSyncedAt: Date.now(), error: null })
     } catch (error) {
       // A round cut short by close() ends quietly; its writes were already stopped.
       if (closed) return

@@ -88,7 +88,8 @@ re-syncs them as needed when it resumes. `now` (default `Date.now`) is the clock
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
 60 s; failures back off), when the browser comes back online or the tab becomes visible, when scopes are
-added, and on `sync.pull()`. `sync.resync(name)` checks the local copy of a collection against the server and
+added, and on `sync.pull()`. A round makes at most 1000 requests; a backlog bigger than that is continued by
+the next round, which the scheduler runs at once, and `lastSyncedAt` is set when it is drained. `sync.resync(name)` checks the local copy of a collection against the server and
 refetches a stream that misses server docs; a lighter check also runs on its own about once a day per stream
 (`reconcileAfter`). Bumping a collection's `version` drops its local copy
 and refetches it. `sync.stop()` / `sync.start()` pause and resume the scheduler; `sync.close()` shuts down.
