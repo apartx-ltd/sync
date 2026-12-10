@@ -1,0 +1,127 @@
+import { describe, expect, it, vi } from 'vitest'
+import { createSync } from '../src/create-sync'
+import { defineCollection } from '../src/define'
+import { mingoEngine } from '../src/engine-mingo'
+import { httpTransport } from '../src/http-transport'
+import { SyncError } from '../src/protocol'
+import { createSyncServer } from '../src/server/index'
+import { fetchHandler } from '../src/server/fetch-handler'
+import { memorySource } from '../src/server/memory-source'
+
+type Note = { _id: string; owner: string; scope: string | null; at: Date }
+type Ctx = { user: string }
+
+function setup(authenticate: (r: Request) => Ctx | null | Promise<Ctx | null> = () => ({ user: 'u1' })) {
+  const notes = memorySource<Ctx, Note>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
+  const onError = vi.fn()
+  const server = createSyncServer<Ctx>({ identify: (c) => c.user, sources: { notes }, onError })
+  const handler = fetchHandler(server, { authenticate, onError })
+  const transport = httpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+  return { notes, server, handler, transport, onError }
+}
+
+const pullReq = (collection = 'notes') => ({
+  clientId: 'c',
+  limit: 10,
+  streams: [{ collection, scope: null, checkpoint: null }],
+})
+
+describe('http', () => {
+  it('round-trips a pull with Date fields intact', async () => {
+    const { notes, transport } = setup()
+    const at = new Date(1_700_000_000_000)
+    notes.put({ _id: 'a', owner: 'u1', scope: null, at })
+    const res = await transport.pull(pullReq())
+    const change = res.streams[0].changes[0] as unknown as { doc: Note }
+    expect(change.doc.at).toBeInstanceOf(Date)
+    expect(change.doc.at.getTime()).toBe(at.getTime())
+  })
+
+  it('round-trips a digest', async () => {
+    const { notes, transport } = setup()
+    notes.put({ _id: 'a', owner: 'u1', scope: null, at: new Date() })
+    const res = await transport.digest!({ collection: 'notes', scope: null, want: 'total' })
+    expect(res.total.count).toBe(1)
+  })
+
+  it('401 when authenticate returns null; the transport throws SyncError unauthorized', async () => {
+    const { handler, transport } = setup(() => null)
+    const res = await handler(new Request('http://x', { method: 'POST', body: '{}' }))
+    expect(res.status).toBe(401)
+    expect(res.headers.get('content-type')).toBe('application/json')
+    await expect(transport.pull(pullReq())).rejects.toMatchObject({ name: 'SyncError', code: 'unauthorized' })
+  })
+
+  it('400 with the SyncError code for an unknown collection', async () => {
+    const { transport } = setup()
+    await expect(transport.pull(pullReq('nope'))).rejects.toMatchObject({ code: 'unknown_collection' })
+  })
+
+  it('400 for a malformed body or unknown op', async () => {
+    const { handler } = setup()
+    const post = (body: string) => handler(new Request('http://x', { method: 'POST', body }))
+    expect((await post('not json')).status).toBe(400)
+    expect((await post('{"op":"nope","req":{}}')).status).toBe(400)
+  })
+
+  it('405 for GET; 500 with code internal and no leaked message for a thrown Error', async () => {
+    const { handler, notes, onError } = setup()
+    expect((await handler(new Request('http://x'))).status).toBe(405)
+
+    vi.spyOn(notes, 'pull').mockRejectedValue(new Error('secret db password'))
+    const body = JSON.stringify({ op: 'pull', req: pullReq() })
+    const res = await handler(new Request('http://x', { method: 'POST', body }))
+    // a source failure is isolated into the stream and hidden
+    expect(await res.text()).not.toContain('secret')
+    expect(onError).toHaveBeenCalled()
+
+    const boom = setup(() => {
+      throw new Error('secret auth failure')
+    })
+    const r = await boom.handler(new Request('http://x', { method: 'POST', body }))
+    expect(r.status).toBe(500)
+    const text = await r.text()
+    expect(JSON.parse(text).error.code).toBe('internal')
+    expect(text).not.toContain('secret')
+    expect(boom.onError).toHaveBeenCalled()
+  })
+
+  it('transport maps non-JSON and unknown-code error bodies', async () => {
+    const t = (res: Response) => httpTransport({ url: 'http://x', fetch: async () => res })
+    await expect(t(new Response('oops', { status: 502 })).pull(pullReq())).rejects.toMatchObject({
+      code: 'bad_request',
+      message: 'HTTP 502',
+    })
+    const odd = new Response(JSON.stringify({ error: { code: 'weird', message: 'm' } }), { status: 400 })
+    await expect(t(odd).pull(pullReq())).rejects.toMatchObject({ code: 'internal' })
+  })
+
+  it('rethrows a network failure as-is', async () => {
+    const err = new TypeError('fetch failed')
+    const t = httpTransport({ url: 'http://x', fetch: () => Promise.reject(err) })
+    await expect(t.pull(pullReq())).rejects.toBe(err)
+  })
+
+  it('times out a hung request with SyncError internal', async () => {
+    const t = httpTransport({ url: 'http://x', timeout: 20, fetch: () => new Promise<Response>(() => {}) })
+    const err = await t.pull(pullReq()).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'internal', message: 'request timed out' })
+  })
+
+  it('a full createSync over httpTransport syncs end to end', async () => {
+    const { notes, transport } = setup()
+    notes.put({ _id: 'a', owner: 'u1', scope: null, at: new Date(5) })
+    const sync = createSync({
+      name: `http-${Math.random().toString(36).slice(2)}`,
+      collections: { notes: defineCollection<Note>({ name: 'notes' }) },
+      transport,
+      engine: mingoEngine(),
+      autoStart: false,
+    })
+    await sync.pull()
+    const docs = await sync.collections.notes.find().fetchAsync()
+    expect(docs).toEqual([{ _id: 'a', owner: 'u1', scope: null, at: new Date(5) }])
+    await sync.close()
+  })
+})

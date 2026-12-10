@@ -1,5 +1,7 @@
 export * from './protocol'
 export { encode, decode } from './wire'
+export { httpTransport } from './http-transport'
+export type { HttpTransportOptions } from './http-transport'
 export { bucketOf, digestIds } from './digest'
 export type { QueryEngine, Selector, SortSpec, FieldsSpec } from './query/engine'
 export { defineCollection } from './define'

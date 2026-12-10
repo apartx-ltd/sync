@@ -10,6 +10,8 @@ import {
 } from '../protocol'
 
 export { memorySource } from './memory-source'
+export { fetchHandler } from './fetch-handler'
+export type { FetchHandlerOptions } from './fetch-handler'
 
 /** Where one collection's data comes from. Must never reveal ids the caller cannot see. */
 export interface Source<Ctx> {

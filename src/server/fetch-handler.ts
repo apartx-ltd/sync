@@ -1,0 +1,65 @@
+import { decode, encode } from '../wire'
+import { SyncError, type DigestRequest, type PullRequest } from '../protocol'
+import type { SyncServer } from './index'
+
+export interface FetchHandlerOptions<Ctx> {
+  /** The caller's context, or null when unauthenticated. A throw is reported and answered as 500. */
+  authenticate(request: Request): Promise<Ctx | null> | Ctx | null
+  /** Receives exceptions hidden from the client as `internal`. Default: `console.error`. */
+  onError?(error: unknown): void
+}
+
+const STATUS: Record<string, number> = { unauthorized: 401, internal: 500 }
+
+function json(status: number, body: unknown): Response {
+  return new Response(encode(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+function failure(code: string, message: string): Response {
+  return json(STATUS[code] ?? 400, { error: { code, message } })
+}
+
+/** Adapts a sync server to the Fetch API: `POST { op: 'pull' | 'digest', req }` → JSON. */
+export function fetchHandler<Ctx>(
+  server: SyncServer<Ctx>,
+  options: FetchHandlerOptions<Ctx>,
+): (request: Request) => Promise<Response> {
+  const onError = options.onError ?? ((error: unknown) => console.error(error))
+  const hidden = () => failure('internal', 'internal error')
+
+  return async (request) => {
+    if (request.method !== 'POST') return json(405, { error: { code: 'bad_request', message: 'method not allowed' } })
+
+    let ctx: Ctx | null
+    try {
+      ctx = await options.authenticate(request)
+    } catch (err) {
+      onError(err)
+      return hidden()
+    }
+    if (ctx == null) return failure('unauthorized', 'unauthorized')
+
+    let body: { op?: unknown; req?: unknown }
+    try {
+      const parsed = decode(await request.text())
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
+      body = parsed
+    } catch {
+      return failure('bad_request', 'malformed request body')
+    }
+    if (body.op !== 'pull' && body.op !== 'digest') return failure('bad_request', 'unknown op')
+    if (body.req === null || typeof body.req !== 'object') return failure('bad_request', 'missing req')
+
+    try {
+      const result =
+        body.op === 'pull'
+          ? await server.pull(ctx, body.req as PullRequest)
+          : await server.digest(ctx, body.req as DigestRequest)
+      return json(200, result)
+    } catch (err) {
+      if (err instanceof SyncError) return failure(err.code, err.message)
+      onError(err)
+      return hidden()
+    }
+  }
+}
