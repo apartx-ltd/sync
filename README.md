@@ -178,6 +178,8 @@ const notes = mongoSource<Ctx, Note>({
     return { projectId: scope }
   },
   membershipFields: ['projectId'],   // a change here moves the doc between scopes
+  snapshotIndex: {},                 // the default: a scope here is a whole project, nothing after projectId
+                                     // (scopes by month of a `day` field would use { day: 1 })
   fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 }, // the client's Note shape
   removals,
 })
@@ -204,6 +206,15 @@ export const handle = fetchHandler(server, {
 `accessField`/`access`, a source can use `filter: (ctx, scope) => query` together with
 `accessVersion(ctx)`, a string that changes whenever what `ctx` may see changes. `enrich(docs, ctx)` adds
 data to a page of docs before it is sent. `removedAt` turns a soft-removal field into deletes.
+
+With `accessField`/`access`, a stream loads in two phases. The first load (and the one after a reset) is a
+snapshot read in the order of the index `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`, so the scope's
+own conditions bound the index scan however many access values the caller has; name in `snapshotIndex` the
+fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by `updatedAt`
+from the moment the snapshot started, which picks up everything written meanwhile. Every field of
+`snapshotIndex` must be present on every synced doc and hold one type there (string, number or Date); a
+snapshot page that meets anything else fails with an error naming the field. `requiredIndexes()` returns both
+indexes, and a pull fails while one of them is missing.
 
 `memorySource({ visible })` is an in-memory source for tests and prototypes. A source of your own
 implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit, memo })` returning
@@ -252,8 +263,9 @@ days is reset, so `ttlDays` must be at least 2. An unreadable checkpoint is answ
   doc. `tracked()` writes stamp it; existing docs need a backfill, or pulls fail.
 - `mongoSource`: `lagMs` (default 10 000) must exceed the largest clock skew between app servers plus the
   longest delay between stamping a write and its commit, or late commits can be missed.
-- `mongoSource`: more than about 200 access values per user make MongoDB fall back from merging index ranges
-  to an in-memory sort.
+- `mongoSource`: in the incremental phase, more than about 200 access values per user make MongoDB fall back
+  from merging index ranges to an in-memory sort of the docs changed since the checkpoint. The snapshot phase
+  (first load) is not affected.
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
 - Types are tested with `moduleResolution: bundler`.
