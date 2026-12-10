@@ -6,7 +6,7 @@ import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
-import { createScheduler } from './replication/scheduler'
+import { BACKOFF_CAP, createScheduler } from './replication/scheduler'
 import { readStreams, releaseLeases } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
@@ -29,7 +29,8 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
   requestTimeout?: number
   /**
    * How long a scope stays live after a tab last synced it (ms): while live, its docs are kept even when
-   * another scope reports them gone. Must exceed `pollInterval`. Default 900_000 (15 minutes).
+   * another scope reports them gone. Must exceed both `pollInterval` and the retry backoff cap (300_000).
+   * Default 900_000 (15 minutes).
    */
   scopeLease?: number
   /** The clock for scope leases. Default `Date.now`. */
@@ -81,7 +82,13 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
   const requestTimeout = positive('requestTimeout', options.requestTimeout, 60_000, false)
   const pollInterval = options.pollInterval ?? 60_000
   const scopeLease = positive('scopeLease', options.scopeLease, 900_000, false)
-  if (scopeLease <= pollInterval) throw new SyncError('bad_request', 'scopeLease must be greater than pollInterval')
+  const leaseFloor = Math.max(pollInterval, BACKOFF_CAP)
+  if (scopeLease <= leaseFloor) {
+    throw new SyncError(
+      'bad_request',
+      `scopeLease (${scopeLease} ms) must be greater than ${leaseFloor} ms, the larger of pollInterval (${pollInterval} ms) and the retry backoff cap (${BACKOFF_CAP} ms): set scopeLease`,
+    )
+  }
   const now = options.now ?? Date.now
   const tabId = randomId()
   const status = createStatus(initiallyOnline())
@@ -256,7 +263,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       for (const state of await readStreams(db, keys)) {
         if (closed) return
         if (state.lastPulledAt === null) continue
-        await reconcileQuietly({ db, transport: options.transport, requestTimeout, now, scopeLease }, { collection: state.collection, scope: state.scope }, 'immediate')
+        await reconcileQuietly({ db, transport: options.transport, requestTimeout, now, scopeLease, tabId }, { collection: state.collection, scope: state.scope }, 'immediate')
       }
     })
     await pull()

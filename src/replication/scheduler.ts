@@ -5,7 +5,8 @@ export interface Scheduler {
 }
 
 const BACKOFF_BASE = 5_000
-const BACKOFF_CAP = 300_000
+/** The longest wait between rounds after failures (ms). */
+export const BACKOFF_CAP = 300_000
 
 type Target = { addEventListener(type: string, cb: () => void): void; removeEventListener(type: string, cb: () => void): void }
 

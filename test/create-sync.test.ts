@@ -440,12 +440,57 @@ describe('createSync', () => {
     expect((await streamRows(name))['notes|march'].leases).toEqual({})
   })
 
-  it('rejects a scope lease that is not positive or not longer than the poll interval', () => {
+  it('rejects a scope lease that is not positive or not longer than both the poll interval and the backoff cap', async () => {
     const { transport } = setup()
     const base = { name: uniqueName(), collections, transport, engine: mingoEngine(), autoStart: false }
-    for (const bad of [{ scopeLease: 0 }, { scopeLease: -5 }, { scopeLease: 60_000 }, { pollInterval: 1_000, scopeLease: 500 }]) {
+    for (const bad of [{ scopeLease: 0 }, { scopeLease: -5 }, { scopeLease: 60_000 }, { scopeLease: 300_000 }, { pollInterval: 1_000, scopeLease: 500 }]) {
       expect(() => createSync({ ...base, ...bad })).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request' }))
     }
+    expect(() => createSync({ ...base, pollInterval: 1_200_000 })).toThrowError(
+      'scopeLease (900000 ms) must be greater than 1200000 ms, the larger of pollInterval (1200000 ms) and the retry backoff cap (300000 ms): set scopeLease',
+    )
+    expect(() => createSync({ ...base, scopeLease: 200_000 })).toThrowError(/scopeLease \(200000 ms\) must be greater than 300000 ms.*set scopeLease/)
+    await createSync({ ...base, scopeLease: 300_001 }).close()
+  })
+
+  it('a doc moved between two scopes of one tab stays when the tab then drops the scope it left', async () => {
+    const { notes, transport, make } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    const sync = make(name)
+    sync.scopes('notes').set(['march', 'december'])
+    await sync.pull()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await sync.pull() // december upserts x, march reports it gone: december is this tab's own, no doubt
+    sync.scopes('notes').set(['march'])
+    await sync.pull()
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['x'])
+    expect((await streamRows(name))['notes|december'].dirty).toBeFalsy()
+    sync.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await sync.pull()
+    expect(checkpointOf(transport.calls[before], 'december')).not.toBeNull()
+    await sync.close()
+  })
+
+  it('the same move seen across two rounds leaves no doubt on the scope this tab keeps', async () => {
+    const { notes, transport, make } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march,december', n: 1 })
+    const sync = make(name)
+    sync.scopes('notes').set(['march', 'december'])
+    await sync.pull() // round 1: both scopes hold x
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 2 })
+    await sync.pull() // round 2: march reports x gone, december's claim dates from round 1
+    sync.scopes('notes').set(['march'])
+    await sync.pull()
+    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'december', n: 2 }])
+    expect((await streamRows(name))['notes|december'].dirty).toBeFalsy()
+    sync.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await sync.pull()
+    expect(checkpointOf(transport.calls[before], 'december')).not.toBeNull()
+    await sync.close()
   })
 
   it('a transport that never answers times out the round and releases the lock', async () => {

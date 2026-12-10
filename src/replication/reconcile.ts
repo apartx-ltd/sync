@@ -6,10 +6,17 @@ import { dropMembers, markReset, markSuspects, memberIds, readStreams, touchDige
 export type ReconcileResult = 'match' | 'swept' | 'suspect' | 'reset' | 'skipped'
 
 /**
- * What reconciliation needs; `requestTimeout` (ms) bounds every digest request; `now` and `scopeLease`
- * decide which streams are live when a dropped ghost was shared with another stream.
+ * What reconciliation needs; `requestTimeout` (ms) bounds every digest request; `now`, `scopeLease` and
+ * `tabId` decide which streams are live (and which this tab syncs) when a dropped ghost was shared.
  */
-export type ReconcileContext = { db: Dexie; transport: Transport; requestTimeout?: number; now(): number; scopeLease: number }
+export type ReconcileContext = {
+  db: Dexie
+  transport: Transport
+  requestTimeout?: number
+  now(): number
+  scopeLease: number
+  tabId: string
+}
 
 /** Rejects with `SyncError('internal', 'request timed out')` when `request` takes longer than `ms`. */
 export function timed<T>(request: Promise<T>, ms: number | undefined): Promise<T> {
@@ -66,7 +73,7 @@ export async function reconcileStream(
   const ours = new Set(local)
 
   const ghosts = local.filter((id) => suspect.has(bucketOf(id)) && !theirs.has(id))
-  if (ghosts.length > 0) await dropMembers(ctx.db, key, ghosts, { now: ctx.now(), lease: ctx.scopeLease })
+  if (ghosts.length > 0) await dropMembers(ctx.db, key, ghosts, { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId })
   const missing = [...theirs].filter((id) => !ours.has(id))
   if (missing.length === 0) return clean(ctx.db, key, 'swept')
   if (mode === 'immediate') return reset(ctx.db, key)

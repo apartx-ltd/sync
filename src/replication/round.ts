@@ -72,7 +72,7 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
-          { now: ctx.now(), lease: ctx.scopeLease },
+          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId },
         )
         batch.forEach((key, j) => {
           const stream = response.streams[j]

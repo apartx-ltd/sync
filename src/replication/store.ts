@@ -19,8 +19,11 @@ export type StreamState = StreamKey & {
   doubts?: boolean
 }
 
-/** The time and the lease duration that decide which streams are live. */
-export type Clock = { now: number; lease: number }
+/**
+ * The time and the lease duration that decide which streams are live; `tabId` names the instance that
+ * applies a change, whose own fresh leases need no doubt.
+ */
+export type Clock = { now: number; lease: number; tabId?: string }
 
 type StreamRow = StreamState & { key: string }
 
@@ -77,6 +80,12 @@ export function isLive(state: Pick<StreamState, 'leases'>, clock: Clock): boolea
   return Object.values(state.leases ?? {}).some((at) => clock.now - at < clock.lease)
 }
 
+/** The stream is synced by the tab applying the change itself: it will receive its own deletions. */
+function ownedBy(state: Pick<StreamState, 'leases'>, clock: Clock): boolean {
+  const at = clock.tabId === undefined ? undefined : state.leases?.[clock.tabId]
+  return at !== undefined && clock.now - at < clock.lease
+}
+
 /**
  * Stream rows read within one transaction, written back once at its end. Rows are loaded with `load`
  * (a Dexie promise, so the transaction stays alive) and then read synchronously with `row`.
@@ -120,8 +129,8 @@ async function evict(db: Dexie, rows: StreamRows, collection: string, id: string
 /**
  * Removes one membership. The doc goes when no membership remains, or when all remaining ones belong to
  * streams no tab syncs (no live lease): those go along and their streams turn dirty. When a live stream
- * still holds the doc, it stays and every remaining membership is put in doubt, to be checked once its
- * stream is no longer live.
+ * still holds the doc, it stays; each remaining membership is put in doubt, to be checked once its stream
+ * is no longer live, except those of streams this tab syncs itself (they receive their own deletions).
  */
 async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: string, clock: Clock): Promise<void> {
   await db.table('_members').delete([key.collection, memberScope(key), id])
@@ -136,8 +145,9 @@ async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: strin
     await evict(db, rows, key.collection, id, others)
     return
   }
-  await db.table('_members').bulkPut(others.map((m) => ({ ...m, doubt: true })))
-  for (const row of owners) row.doubts = true
+  const doubted = others.filter((_, i) => !ownedBy(owners[i], clock))
+  await db.table('_members').bulkPut(doubted.map((m) => ({ ...m, doubt: true })))
+  for (const m of doubted) rows.row(memberKey(m)).doubts = true
 }
 
 export async function dropMembers(db: Dexie, key: StreamKey, ids: string[], clock: Clock): Promise<void> {

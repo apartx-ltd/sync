@@ -176,6 +176,21 @@ describe('store', () => {
     expect(one.doubts).toBeUndefined()
   })
 
+  it('a membership held by this tab\'s own fresh lease is not put in doubt; one held by another tab is', async () => {
+    const db = await open()
+    const s3: StreamKey = { collection: 'notes', scope: 's3' }
+    await live(db, [s1, s3])
+    await live(db, [s2], 'other')
+    await applyResponse(db, [s1, s2, s3].map((key) => ({ key, gen: 0, response: resp([doc('a')]) })), defs, clock)
+    await dropMembers(db, s3, ['a'], { ...clock, tabId: 'tab' })
+    expect(await ids(db)).toEqual(['a'])
+    expect((await member(db, s1, 'a')).doubt).toBeUndefined()
+    expect((await member(db, s2, 'a')).doubt).toBe(true)
+    const [one, two] = await readStreams(db, [s1, s2])
+    expect(one.doubts).toBeUndefined()
+    expect(two.doubts).toBe(true)
+  })
+
   it('an upsert clears the doubt of that membership, so the doc survives its stream lapsing', async () => {
     const db = await open()
     await live(db, [s1, s2])

@@ -75,11 +75,15 @@ handle.stop()
 sync.status.subscribe(({ syncing, error }) => showSpinner(syncing, error))
 ```
 
-A scope that no tab has synced for `scopeLease` (default 15 minutes; it must exceed `pollInterval`) stops
-pinning documents; dropping it from the list, or closing the tab, ends that at once for this tab. Its data
-stays queryable until then, or until an active scope reports a document gone (there is no eviction yet).
-Such a scope re-syncs fully when it is turned back on if anything it held was removed in between, and
-otherwise continues where it stopped.
+A scope keeps its documents while some tab syncs it. One that no tab has synced for `scopeLease` (default
+15 minutes; it must exceed both `pollInterval` and the 5-minute retry backoff cap) stops pinning documents;
+dropping it from the list, or closing the tab, ends that at once for this tab. Its data stays queryable, but
+a document an active scope reports gone is then removed with it (there is no eviction yet). While another
+tab still syncs that scope, such a document stays until that tab confirms it or stops syncing; a scope this
+tab syncs itself needs no such wait. A scope that lost documents this way re-syncs fully when it is turned
+back on; otherwise it continues where it stopped. A tab whose rounds stop for longer than `scopeLease`
+(after `sync.stop()`, or a background tab the browser froze) stops pinning its scopes the same way and
+re-syncs them as needed when it resumes. `now` (default `Date.now`) is the clock for these leases.
 
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
