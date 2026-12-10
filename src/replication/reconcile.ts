@@ -5,6 +5,20 @@ import { dropMembers, markReset, markSuspects, memberIds, readStreams, touchDige
 
 export type ReconcileResult = 'match' | 'swept' | 'suspect' | 'reset' | 'skipped'
 
+/** What reconciliation needs; `requestTimeout` (ms) bounds every digest request. */
+export type ReconcileContext = { db: Dexie; transport: Transport; requestTimeout?: number }
+
+/** Rejects with `SyncError('internal', 'request timed out')` when `request` takes longer than `ms`. */
+export function timed<T>(request: Promise<T>, ms: number | undefined): Promise<T> {
+  if (ms === undefined) return request
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new SyncError('internal', 'request timed out')), ms)
+  })
+  request.catch(() => {}) // a late rejection after the timeout must not be unhandled
+  return Promise.race([request, timeout]).finally(() => clearTimeout(timer))
+}
+
 /** How old suspects must be before a reconciliation that sees them again resets the stream. */
 export const SUSPECT_AGE = 30_000
 
@@ -18,14 +32,14 @@ const same = (a?: BucketDigest, b?: BucketDigest) => a?.count === b?.count && a?
  * resets at once. Takes no lock: the caller holds the round lock.
  */
 export async function reconcileStream(
-  ctx: { db: Dexie; transport: Transport },
+  ctx: ReconcileContext,
   key: StreamKey,
   mode: 'confirm' | 'immediate' = 'confirm',
 ): Promise<ReconcileResult> {
   const transport = ctx.transport
   if (!transport.digest) return 'skipped'
   const digest = (want: DigestRequest['want']): Promise<DigestResponse> =>
-    transport.digest!({ collection: key.collection, scope: key.scope, want })
+    timed(transport.digest!({ collection: key.collection, scope: key.scope, want }), ctx.requestTimeout)
   const local = await memberIds(ctx.db, key)
   const mine = digestIds(local)
 
@@ -77,14 +91,15 @@ async function reset(db: Dexie, key: StreamKey): Promise<ReconcileResult> {
 
 /** Reconciles and reports a failure as a warning: reconciliation never fails its caller. */
 export async function reconcileQuietly(
-  ctx: { db: Dexie; transport: Transport },
+  ctx: ReconcileContext,
   key: StreamKey,
   mode: 'confirm' | 'immediate' = 'confirm',
-): Promise<void> {
+): Promise<ReconcileResult | 'failed'> {
   try {
-    await reconcileStream(ctx, key, mode)
+    return await reconcileStream(ctx, key, mode)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     console.warn(`@apartx/sync: reconciliation of "${key.collection}" (scope ${key.scope ?? 'none'}) failed: ${message}`)
+    return 'failed'
   }
 }

@@ -90,6 +90,14 @@ and refetches it. `sync.stop()` / `sync.start()` pause and resume the scheduler;
 Indexes drive local queries: a selector is served from an index only when every field of it has a usable
 condition (equality on all fields, the last may be a range); otherwise the collection is scanned.
 
+### Transport
+
+`httpTransport({ url, headers?, fetch?, timeout? })` posts to a `fetchHandler` and aborts a request after
+`timeout` (default 30 s). A transport of your own implements `Transport`: `pull`, optionally `digest` (for
+reconciliation) and `onSignal` (to run a round when the server reports a change). It should time out its own
+requests too: `createSync`'s `requestTimeout` (default 60 s) fails the round and frees the other tabs, but it
+cannot cancel a request still in flight.
+
 ### Query engines
 
 The engine matches selectors, sorts and projects. `mingoEngine()` works anywhere. In a Meteor app pass

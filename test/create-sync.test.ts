@@ -274,6 +274,34 @@ describe('createSync', () => {
     await sync.close()
   })
 
+  it('a transport that never answers times out the round and releases the lock', async () => {
+    const { tasks, transport } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const name = uniqueName()
+    const hung: Transport = { pull: () => new Promise(() => {}) }
+    const stuck = createSync({ name, collections, transport: hung, engine: mingoEngine(), autoStart: false, requestTimeout: 50 })
+    await expect(stuck.pull()).rejects.toMatchObject({ name: 'SyncError', code: 'internal', message: 'request timed out' })
+    expect(stuck.status.current.error).toEqual({ code: 'internal', message: 'request timed out' })
+    const other = createSync({ name, collections, transport, engine: mingoEngine(), autoStart: false })
+    await other.pull()
+    expect(ids(await other.collections.tasks.find().fetchAsync())).toEqual(['t1'])
+    await stuck.close()
+    await other.close()
+  })
+
+  it('a digest that never answers times out without failing resync', async () => {
+    const { tasks, transport } = setup()
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const hung: Transport = { pull: (req) => transport.pull(req), digest: () => new Promise(() => {}) }
+    const sync = createSync({ name: uniqueName(), collections, transport: hung, engine: mingoEngine(), autoStart: false, requestTimeout: 50 })
+    await sync.pull()
+    await sync.resync('tasks')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('request timed out'))
+    warn.mockRestore()
+    await sync.close()
+  })
+
   it('resync rejects once closed', async () => {
     const sync = setup().make()
     await sync.close()

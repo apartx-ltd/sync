@@ -25,6 +25,8 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
   maxStreamsPerRequest?: number
   /** Default 86_400_000. */
   reconcileAfter?: number
+  /** Every pull and digest request fails with `internal` after this many ms. Default 60_000. */
+  requestTimeout?: number
   /** Default true. */
   autoStart?: boolean
 }
@@ -55,6 +57,7 @@ function errorValue(error: unknown): { code: string; message: string } {
 /** Ties the local database, the collections and the transport together. Returns synchronously. */
 export function createSync<C extends Record<string, CollectionDef<any>>>(options: SyncOptions<C>): Sync<C> {
   const defs = Object.values(options.collections) as CollectionDef[]
+  const requestTimeout = options.requestTimeout ?? 60_000
   const status = createStatus()
   const activeScopes = new Map<string, string[]>()
   let closed = false
@@ -126,6 +129,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
           maxStreamsPerRequest: options.maxStreamsPerRequest ?? 100,
           isClosed: () => closed,
           reconcileAfter: options.reconcileAfter ?? 86_400_000,
+          requestTimeout,
         },
         activeKeys(),
       )
@@ -219,7 +223,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       for (const state of await readStreams(db, keys)) {
         if (closed) return
         if (state.lastPulledAt === null) continue
-        await reconcileQuietly({ db, transport: options.transport }, { collection: state.collection, scope: state.scope }, 'immediate')
+        await reconcileQuietly({ db, transport: options.transport, requestTimeout }, { collection: state.collection, scope: state.scope }, 'immediate')
       }
     })
     await pull()

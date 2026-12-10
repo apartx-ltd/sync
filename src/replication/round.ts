@@ -2,7 +2,7 @@ import type Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
-import { reconcileQuietly, SUSPECT_AGE } from './reconcile'
+import { reconcileQuietly, SUSPECT_AGE, timed } from './reconcile'
 import { applyResponse, readStreams, wakeStreams, type StreamState } from './store'
 
 export interface RoundContext {
@@ -15,6 +15,8 @@ export interface RoundContext {
   isClosed(): boolean
   /** Reconcile one stream drained this round whose last reconciliation is older than this (ms); unset = never. */
   reconcileAfter?: number
+  /** Every pull and digest request rejects with `internal` after this many ms; unset = no limit. */
+  requestTimeout?: number
 }
 
 export type RoundError = { key: StreamKey; code: string; message: string }
@@ -45,11 +47,14 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
         const states = await readStreams(ctx.db, batch)
         if (ctx.isClosed()) return { errors }
         if (++requests > MAX_REQUESTS) throw new SyncError('bad_request', 'pull round did not converge')
-        const response = await ctx.transport.pull({
-          clientId: ctx.clientId,
-          limit: ctx.limit,
-          streams: states.map((s) => ({ collection: s.collection, scope: s.scope, checkpoint: s.checkpoint })),
-        })
+        const response = await timed(
+          ctx.transport.pull({
+            clientId: ctx.clientId,
+            limit: ctx.limit,
+            streams: states.map((s) => ({ collection: s.collection, scope: s.scope, checkpoint: s.checkpoint })),
+          }),
+          ctx.requestTimeout,
+        )
         if (ctx.isClosed()) return { errors }
         if (response.streams.length !== batch.length) {
           throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
