@@ -47,7 +47,7 @@ export function runRound(
     const drained: StreamKey[] = []
     let pending = keys
     let requests = 0
-    let moved = false
+    let movedAt = 0
     if (ctx.isClosed()) return { errors }
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
@@ -61,9 +61,9 @@ export function runRound(
         const states = await readStreams(ctx.db, batch)
         if (ctx.isClosed()) return { errors }
         if (++requests > MAX_REQUESTS) {
-          // No checkpoint moved in a thousand requests: the server is looping. Otherwise this is just a
-          // big backlog; the pages are applied, and the caller runs another round to go on from here.
-          if (!moved) throw new SyncError('bad_request', 'pull round did not converge')
+          // No checkpoint moved in the last hundred requests: the server is looping. Otherwise this is
+          // just a big backlog; the pages are applied, and the caller runs another round to go on from here.
+          if (requests - movedAt > 100) throw new SyncError('bad_request', 'pull round did not converge')
           return { errors, more: true }
         }
         const response = await timed(
@@ -94,7 +94,7 @@ export function runRound(
             drained.push(key)
             return
           }
-          if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) moved = true
+          if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) movedAt = requests
           if (stream.changes.length === 0) empty.push(key)
           if (stream.changes.length > 0) fed.push(key)
         })
