@@ -52,9 +52,13 @@ describe('http', () => {
     await expect(transport.pull(pullReq())).rejects.toMatchObject({ name: 'SyncError', code: 'unauthorized' })
   })
 
-  it('400 with the SyncError code for an unknown collection', async () => {
+  it('400 with the SyncError code for a digest of an unknown collection; a pull fails only that stream', async () => {
     const { transport } = setup()
-    await expect(transport.pull(pullReq('nope'))).rejects.toMatchObject({ code: 'unknown_collection' })
+    await expect(transport.digest!({ collection: 'nope', scope: null, want: 'total' })).rejects.toMatchObject({
+      code: 'unknown_collection',
+    })
+    const res = await transport.pull(pullReq('nope'))
+    expect(res.streams[0].error).toMatchObject({ code: 'unknown_collection' })
   })
 
   it('400 for a malformed body or unknown op', async () => {

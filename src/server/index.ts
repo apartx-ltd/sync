@@ -14,12 +14,18 @@ export { fetchHandler } from './fetch-handler'
 export type { FetchHandlerOptions } from './fetch-handler'
 // Server entries' declarations refer to Doc; without a public re-export it stays in a private chunk.
 export type { Doc } from '../protocol'
+export { SyncError } from '../protocol'
+export type { SyncErrorCode } from '../protocol'
 
-/** Where one collection's data comes from. Must never reveal ids the caller cannot see. */
+/**
+ * Where one collection's data comes from. Must never reveal ids the caller cannot see.
+ * `memo` is one object per server request, shared by every source call it makes: a key for caching
+ * per-request work such as the caller's access list. Absent when a source is called directly.
+ */
 export interface Source<Ctx> {
-  pull(ctx: Ctx, req: { scope: string | null; checkpoint: unknown; limit: number }): Promise<StreamResponse>
+  pull(ctx: Ctx, req: { scope: string | null; checkpoint: unknown; limit: number; memo?: object }): Promise<StreamResponse>
   /** Ids visible to `ctx` in `scope` right now; enables reconciliation via `digest`. */
-  ids?(ctx: Ctx, req: { scope: string | null }): AsyncIterable<string>
+  ids?(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
 }
 
 export interface SyncServerOptions<Ctx> {
@@ -87,9 +93,10 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     return source
   }
 
-  async function pullStream(ctx: Ctx, s: StreamRequest, limit: number): Promise<StreamResponse> {
+  /** Fails this stream only, an unknown collection included. */
+  async function pullStream(ctx: Ctx, s: StreamRequest, limit: number, memo: object): Promise<StreamResponse> {
     try {
-      return await sourceOf(s.collection).pull(ctx, { scope: s.scope, checkpoint: s.checkpoint, limit })
+      return await sourceOf(s.collection).pull(ctx, { scope: s.scope, checkpoint: s.checkpoint, limit, memo })
     } catch (err) {
       const { code, message } = exposed(err, s.collection)
       return { changes: [], checkpoint: s.checkpoint, hasMore: false, error: { code, message } }
@@ -106,7 +113,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (!Number.isInteger(req.limit) || req.limit <= 0) {
         throw new SyncError('bad_request', 'limit must be a positive integer')
       }
-      for (const s of req.streams) sourceOf(s.collection)
+      const memo = {}
       const limit = Math.min(req.limit, perStream)
       const streams: StreamResponse[] = []
       let delivered = 0
@@ -116,7 +123,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
           streams.push(...batch.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: true })))
           continue
         }
-        const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit)))
+        const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit, memo)))
         for (const r of results) delivered += r.changes.length
         streams.push(...results)
       }
@@ -130,7 +137,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (!source.ids) throw new SyncError('not_available', `${req.collection} cannot list ids`)
       const ids: string[] = []
       try {
-        for await (const id of source.ids(ctx, { scope: req.scope })) ids.push(id)
+        for await (const id of source.ids(ctx, { scope: req.scope, memo: {} })) ids.push(id)
       } catch (err) {
         throw exposed(err, req.collection)
       }

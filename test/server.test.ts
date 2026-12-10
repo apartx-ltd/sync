@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { createSyncServer, type Source } from '../src/server/index'
+import { createSyncServer, SyncError as ServerSyncError, type Source } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
 import { SyncError, type StreamResponse } from '../src/protocol'
 import { digestIds } from '../src/digest'
@@ -18,15 +18,16 @@ const identify = (ctx: Ctx) => ctx.user
 const u1: Ctx = { user: 'u1' }
 
 describe('createSyncServer', () => {
-  it('rejects unauthorized, unknown collection and too many streams', async () => {
+  it('re-exports SyncError from the server entry', () => {
+    expect(ServerSyncError).toBe(SyncError)
+  })
+
+  it('rejects unauthorized and too many streams', async () => {
     const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(1) }, limits: { streams: 2 } })
     const stream = { collection: 'notes', scope: null, checkpoint: null }
     await expect(server.pull({ user: null }, { clientId: 'c', limit: 10, streams: [stream] })).rejects.toMatchObject(
       { code: 'unauthorized' },
     )
-    await expect(
-      server.pull(u1, { clientId: 'c', limit: 10, streams: [{ ...stream, collection: 'nope' }] }),
-    ).rejects.toMatchObject({ code: 'unknown_collection' })
     await expect(
       server.pull(u1, { clientId: 'c', limit: 10, streams: [stream, stream, stream] }),
     ).rejects.toMatchObject({ code: 'limit_exceeded' })
@@ -110,6 +111,54 @@ describe('createSyncServer', () => {
       { changes: [], checkpoint: 'cp-c8', hasMore: true },
       { changes: [], checkpoint: 'cp-c9', hasMore: true },
     ])
+  })
+
+  it('an unknown collection fails its own stream only', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: notes(2) } })
+    const res = await server.pull(u1, {
+      clientId: 'c',
+      limit: 10,
+      streams: [
+        { collection: 'nope', scope: null, checkpoint: 'cp' },
+        { collection: 'notes', scope: null, checkpoint: null },
+      ],
+    })
+    expect(res.streams[0]).toEqual({
+      changes: [],
+      checkpoint: 'cp',
+      hasMore: false,
+      error: { code: 'unknown_collection', message: 'unknown collection: nope' },
+    })
+    expect(res.streams[1].changes.map((c) => c.id)).toEqual(['n000', 'n001'])
+    await expect(server.digest(u1, { collection: 'nope', scope: null, want: 'total' })).rejects.toMatchObject({ code: 'unknown_collection' })
+    expect((await server.digest(u1, { collection: 'notes', scope: null, want: 'total' })).total.count).toBe(2)
+  })
+
+  it('passes one memo object per request to every source call', async () => {
+    const memos: unknown[] = []
+    const source: Source<Ctx> = {
+      async pull(_ctx, req) {
+        memos.push(req.memo)
+        return { changes: [], checkpoint: null, hasMore: false }
+      },
+      async *ids(_ctx, req) {
+        memos.push(req.memo)
+      },
+    }
+    const server = createSyncServer<Ctx>({ identify, sources: { a: source, b: source } })
+    const streams = [
+      { collection: 'a', scope: null, checkpoint: null },
+      { collection: 'b', scope: null, checkpoint: null },
+    ]
+    await server.pull(u1, { clientId: 'c', limit: 10, streams })
+    await server.pull(u1, { clientId: 'c', limit: 10, streams })
+    await server.digest(u1, { collection: 'a', scope: null, want: 'total' })
+    expect(memos[0]).toBeTypeOf('object')
+    expect(memos[1]).toBe(memos[0])
+    expect(memos[2]).not.toBe(memos[0])
+    expect(memos[3]).toBe(memos[2])
+    expect(memos[4]).toBeTypeOf('object')
+    expect(new Set(memos).size).toBe(3)
   })
 
   it('isolates a failing source to its stream', async () => {
