@@ -27,6 +27,14 @@ describe('mongoRemovals', () => {
   const read = (r: ReturnType<typeof mongoRemovals>, access: string[], after: RemovalCursor | null, untilMs = 10_000, limit = 10) =>
     r.read('notes', access, { after, untilMs, limit })
 
+  it('rejects ttlDays below 2, since a source resets streams older than ttlDays - 1 days', () => {
+    const db = freshDb()
+    for (const ttlDays of [1, 1.5, 0, -1]) {
+      expect(() => mongoRemovals(db, { ttlDays })).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request' }))
+    }
+    expect(mongoRemovals(db, { ttlDays: 2 }).ttlDays).toBe(2)
+  })
+
   it('record + read returns ids for matching access after the cursor, oldest first', async () => {
     const t = { now: 1_000 }
     const { removals } = setup({}, t)

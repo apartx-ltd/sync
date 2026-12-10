@@ -62,7 +62,9 @@ async function clearCollection(tx: Transaction, collection: string, dropped = fa
     row.lastDigestAt = null
     delete row.suspects
     delete row.suspectsAt
-    delete row.dormant
+    delete row.leases
+    delete row.dirty
+    delete row.doubts
   })
 }
 
@@ -141,7 +143,7 @@ async function checkVersions(db: Dexie, defs: CollectionDef[]): Promise<void> {
 }
 
 /** A v4 UUID; `crypto.randomUUID` exists only in secure contexts, so it falls back to `getRandomValues`. */
-function randomId(): string {
+export function randomId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   const b = crypto.getRandomValues(new Uint8Array(16))
   b[6] = (b[6] & 0x0f) | 0x40

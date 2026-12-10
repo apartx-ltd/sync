@@ -3,13 +3,18 @@ import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
-import { applyResponse, readStreams, wakeStreams, type StreamState } from './store'
+import { applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
   db: Dexie
   defs: CollectionDef[]
   transport: Transport
   clientId: string
+  /** This instance's id for its leases on the streams it pulls. */
+  tabId: string
+  /** How long a lease keeps a stream live (ms). */
+  scopeLease: number
+  now(): number
   limit: number
   maxStreamsPerRequest: number
   isClosed(): boolean
@@ -25,7 +30,8 @@ const MAX_REQUESTS = 1000
 
 /**
  * Pulls every stream in `keys` until none has more, under a lock shared by all tabs on the database.
- * Dormant streams among them are reset first, as they may have lost documents while inactive.
+ * First, before any request, it stamps this tab's lease on them (a dirty one is reset), then settles
+ * doubted docs of streams whose leases lapsed.
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
  * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
@@ -37,7 +43,10 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
     const drained: StreamKey[] = []
     let pending = keys
     let requests = 0
-    await wakeStreams(ctx.db, keys)
+    if (ctx.isClosed()) return { errors }
+    const clock = { now: ctx.now(), lease: ctx.scopeLease }
+    await claimStreams(ctx.db, keys, ctx.tabId, clock)
+    await sweepLapsed(ctx.db, clock)
     while (pending.length > 0) {
       const empty: StreamKey[] = []
       const fed: StreamKey[] = []
@@ -63,6 +72,7 @@ export function runRound(ctx: RoundContext, keys: StreamKey[]): Promise<{ errors
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
+          { now: ctx.now(), lease: ctx.scopeLease },
         )
         batch.forEach((key, j) => {
           const stream = response.streams[j]

@@ -52,6 +52,9 @@ function setup() {
       defs,
       transport: options.transport ?? transport,
       clientId: 'c1',
+      tabId: 't1',
+      now: () => Date.now(),
+      scopeLease: 900_000,
       limit: 100,
       maxStreamsPerRequest: 100,
       isClosed: () => false,
@@ -151,7 +154,7 @@ describe('reconcileStream', () => {
     seed('s1', 5)
     const ctx = await make()
     await runRound(ctx, [key('s1')])
-    await dropMembers(ctx.db, key('s1'), ['s1-2'])
+    await dropMembers(ctx.db, key('s1'), ['s1-2'], { now: Date.now(), lease: ctx.scopeLease })
     expect(await reconcileStream(ctx, key('s1'), 'immediate')).toBe('reset')
     expect((await readStreams(ctx.db, [key('s1')]))[0].checkpoint).toBeNull()
     await runRound(ctx, [key('s1')])
@@ -186,7 +189,7 @@ describe('reconcileStream', () => {
     const ctx = await make({ reconcileAfter: 60_000 })
     at(0)
     await runRound(ctx, [key('s1')])
-    await dropMembers(ctx.db, key('s1'), ['s1-2']) // lost locally; the server will never send it again
+    await dropMembers(ctx.db, key('s1'), ['s1-2'], { now: Date.now(), lease: ctx.scopeLease }) // lost locally; the server will never send it again
     at(61_000)
     await runRound(ctx, [key('s1')]) // stale: reconciles, finds a suspect
     expect((await readStreams(ctx.db, [key('s1')]))[0]).toMatchObject({ suspects: ['s1-2'], suspectsAt: T + 61_000 })
@@ -268,6 +271,7 @@ describe('reconciliation in createSync', () => {
       autoStart: false,
       reconcileAfter: 60_000,
       pollInterval: 1e9,
+      scopeLease: 2e9,
     })
     sync.scopes('notes').set(['s1'])
     at(0)

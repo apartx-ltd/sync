@@ -75,9 +75,11 @@ handle.stop()
 sync.status.subscribe(({ syncing, error }) => showSpinner(syncing, error))
 ```
 
-A scope dropped from the list becomes inactive: its docs stay queryable as they were (they are not
-evicted yet; eviction comes in a later version) but are no longer updated. A doc it shares with an active
-scope follows the active one, deletion included. Setting the scope again pulls it afresh from the server.
+A scope that no tab has synced for `scopeLease` (default 15 minutes; it must exceed `pollInterval`) stops
+pinning documents; dropping it from the list, or closing the tab, ends that at once for this tab. Its data
+stays queryable until then, or until an active scope reports a document gone (there is no eviction yet).
+Such a scope re-syncs fully when it is turned back on if anything it held was removed in between, and
+otherwise continues where it stopped.
 
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
@@ -232,7 +234,7 @@ The client relies on these; every source must keep them.
 sends no signals for it: a doc that leaves its view there is never sent as `deleted`. Such deletions surface only through
 reconciliation (`reconcileAfter`, or `sync.resync()`), so keep `ids()` reachable for those collections.
 A `removals` log keeps events `ttlDays` (default 30); a client whose checkpoint is older than `ttlDays − 1`
-days is reset. An unreadable checkpoint is answered with `reset` too.
+days is reset, so `ttlDays` must be at least 2. An unreadable checkpoint is answered with `reset` too.
 
 ## Limits
 

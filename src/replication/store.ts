@@ -11,9 +11,16 @@ export type StreamState = StreamKey & {
   /** Server-only ids seen by the last reconciliation, awaiting confirmation; absent = none. */
   suspects?: string[]
   suspectsAt?: number
-  /** No tab had the stream active when it was last dropped from a scope list; its memberships hold no doc. */
-  dormant?: boolean
+  /** When each tab (by id) last started a round pulling the stream. A lease younger than the lease duration makes it live. */
+  leases?: Record<string, number>
+  /** A doc was deleted while the stream was not live, taking its membership along: the stream re-pulls from null when synced again. */
+  dirty?: boolean
+  /** Some membership of the stream may be in doubt: checked once the stream is no longer live. */
+  doubts?: boolean
 }
+
+/** The time and the lease duration that decide which streams are live. */
+export type Clock = { now: number; lease: number }
 
 type StreamRow = StreamState & { key: string }
 
@@ -61,32 +68,89 @@ export async function memberIds(db: Dexie, key: StreamKey): Promise<string[]> {
   return (await memberRange(db, key).primaryKeys()).map((pk) => (pk as [string, string, string])[2])
 }
 
-type MemberRow = { collection: string; scope: string; id: string; gen?: number }
+type MemberRow = { collection: string; scope: string; id: string; gen?: number; doubt?: boolean }
 
-/**
- * Removes one membership and deletes the document when no active stream holds it any more. Memberships of
- * dormant streams do not keep a document: nothing would ever deliver its deletion. They go with it.
- */
-async function dropMember(db: Dexie, key: StreamKey, id: string): Promise<void> {
-  await db.table('_members').delete([key.collection, memberScope(key), id])
-  const others = (await db.table('_members').where('[collection+id]').equals([key.collection, id]).toArray()) as MemberRow[]
-  if (others.length > 0) {
-    const rows = (await db.table('_streams').bulkGet(others.map((m) => `${m.collection}|${m.scope}`))) as (StreamRow | undefined)[]
-    if (rows.some((row) => !row?.dormant)) return
-    await db.table('_members').bulkDelete(others.map((m) => [m.collection, m.scope, m.id]))
-  }
-  await db.table(key.collection).delete(id)
+const memberKey = (m: MemberRow): StreamKey => ({ collection: m.collection, scope: m.scope === '' ? null : m.scope })
+
+/** A stream is live while some tab's lease on it is younger than the lease duration; a row without leases is not. */
+export function isLive(state: Pick<StreamState, 'leases'>, clock: Clock): boolean {
+  return Object.values(state.leases ?? {}).some((at) => clock.now - at < clock.lease)
 }
 
-export async function dropMembers(db: Dexie, key: StreamKey, ids: string[]): Promise<void> {
+/**
+ * Stream rows read within one transaction, written back once at its end. Rows are loaded with `load`
+ * (a Dexie promise, so the transaction stays alive) and then read synchronously with `row`.
+ */
+class StreamRows {
+  private rows = new Map<string, StreamRow>()
+  constructor(private db: Dexie) {}
+
+  load(keys: StreamKey[]): Promise<void> {
+    const missing = keys.filter((key) => !this.rows.has(streamId(key)))
+    return this.db
+      .table('_streams')
+      .bulkGet(missing.map(streamId))
+      .then((found: (StreamRow | undefined)[]) => {
+        missing.forEach((key, i) => this.rows.set(streamId(key), found[i] ?? emptyRow(key)))
+      })
+  }
+
+  row(key: StreamKey): StreamRow {
+    const row = this.rows.get(streamId(key))
+    if (!row) throw new Error(`stream ${streamId(key)} not loaded`)
+    return row
+  }
+
+  flush(): Promise<unknown> {
+    return this.db.table('_streams').bulkPut([...this.rows.values()])
+  }
+}
+
+const membersOf = (db: Dexie, collection: string, id: string) =>
+  db.table('_members').where('[collection+id]').equals([collection, id]).toArray() as Promise<MemberRow[]>
+
+/** Deletes a doc with all its memberships, every one of a stream that is not live; those streams turn dirty. */
+async function evict(db: Dexie, rows: StreamRows, collection: string, id: string, members: MemberRow[]): Promise<void> {
+  await db.table('_members').bulkDelete(members.map((m) => [m.collection, m.scope, m.id]))
+  await rows.load(members.map(memberKey))
+  for (const m of members) rows.row(memberKey(m)).dirty = true
+  await db.table(collection).delete(id)
+}
+
+/**
+ * Removes one membership. The doc goes when no membership remains, or when all remaining ones belong to
+ * streams no tab syncs (no live lease): those go along and their streams turn dirty. When a live stream
+ * still holds the doc, it stays and every remaining membership is put in doubt, to be checked once its
+ * stream is no longer live.
+ */
+async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: string, clock: Clock): Promise<void> {
+  await db.table('_members').delete([key.collection, memberScope(key), id])
+  const others = await membersOf(db, key.collection, id)
+  if (others.length === 0) {
+    await db.table(key.collection).delete(id)
+    return
+  }
+  await rows.load(others.map(memberKey))
+  const owners = others.map((m) => rows.row(memberKey(m)))
+  if (!owners.some((row) => isLive(row, clock))) {
+    await evict(db, rows, key.collection, id, others)
+    return
+  }
+  await db.table('_members').bulkPut(others.map((m) => ({ ...m, doubt: true })))
+  for (const row of owners) row.doubts = true
+}
+
+export async function dropMembers(db: Dexie, key: StreamKey, ids: string[], clock: Clock): Promise<void> {
   await db.transaction('rw', [key.collection, '_members', '_streams'], async () => {
-    for (const id of ids) await dropMember(db, key, id)
+    const rows = new StreamRows(db)
+    for (const id of ids) await dropMember(db, rows, key, id, clock)
+    await rows.flush()
   })
 }
 
-async function sweep(db: Dexie, key: StreamKey, gen: number): Promise<void> {
+async function sweep(db: Dexie, rows: StreamRows, key: StreamKey, gen: number, clock: Clock): Promise<void> {
   const stale = await memberRange(db, key).filter((m) => (m.gen ?? 0) < gen).toArray()
-  for (const member of stale) await dropMember(db, key, member.id)
+  for (const member of stale) await dropMember(db, rows, key, member.id, clock)
 }
 
 async function updateRow(db: Dexie, key: StreamKey, patch: (row: StreamRow) => void): Promise<void> {
@@ -97,42 +161,84 @@ async function updateRow(db: Dexie, key: StreamKey, patch: (row: StreamRow) => v
   })
 }
 
+/** Pulls the stream again from null; docs not delivered again are swept when it completes. */
+function resetRow(row: StreamRow): void {
+  row.checkpoint = null
+  row.gen += 1
+  row.sweepPending = true
+  clearSuspects(row)
+}
+
 export function markReset(db: Dexie, key: StreamKey): Promise<void> {
-  return updateRow(db, key, (row) => {
-    row.checkpoint = null
-    row.gen += 1
-    row.sweepPending = true
-    clearSuspects(row)
+  return updateRow(db, key, resetRow)
+}
+
+/**
+ * Stamps this tab's lease on streams it is about to pull, dropping lapsed leases. A dirty stream among
+ * them is reset first: docs it held were deleted while no tab synced it.
+ */
+export async function claimStreams(db: Dexie, keys: StreamKey[], tabId: string, clock: Clock): Promise<void> {
+  await db.transaction('rw', '_streams', async () => {
+    const found = (await db.table('_streams').bulkGet(keys.map(streamId))) as (StreamRow | undefined)[]
+    const rows = keys.map((key, i) => found[i] ?? emptyRow(key))
+    for (const row of rows) {
+      const leases = Object.entries(row.leases ?? {}).filter(([, at]) => clock.now - at < clock.lease)
+      row.leases = { ...Object.fromEntries(leases), [tabId]: clock.now }
+      if (!row.dirty) continue
+      resetRow(row)
+      delete row.dirty
+    }
+    await db.table('_streams').bulkPut(rows)
   })
 }
 
-/** Marks streams no longer active in this tab as dormant; a stream never pulled has no row and stays so. */
-export async function markDormant(db: Dexie, keys: StreamKey[]): Promise<void> {
+/** Drops this tab's lease from the given streams, or from every stream when `keys` is omitted. */
+export async function releaseLeases(db: Dexie, tabId: string, keys?: StreamKey[]): Promise<void> {
   await db.transaction('rw', '_streams', async () => {
-    const rows = (await db.table('_streams').bulkGet(keys.map(streamId))) as (StreamRow | undefined)[]
-    const found = rows.filter((row): row is StreamRow => !!row)
-    for (const row of found) row.dormant = true
-    await db.table('_streams').bulkPut(found)
+    const table = db.table('_streams')
+    const rows = (keys ? await table.bulkGet(keys.map(streamId)) : await table.toArray()) as (StreamRow | undefined)[]
+    const held = rows.filter((row): row is StreamRow => !!row?.leases && tabId in row.leases)
+    for (const row of held) delete row.leases![tabId]
+    await table.bulkPut(held)
   })
 }
 
 /**
- * Reactivates dormant streams among `keys`: each is reset (pulled again from null), since documents it held
- * may have been deleted while it was dormant.
+ * Settles doubted memberships of streams that are no longer live: a doc no live stream holds goes with
+ * its memberships (their streams turn dirty); otherwise the doubt is lifted. Reads only stream rows when
+ * no lapsed stream has doubts.
  */
-export async function wakeStreams(db: Dexie, keys: StreamKey[]): Promise<void> {
-  await db.transaction('rw', '_streams', async () => {
-    const rows = (await db.table('_streams').bulkGet(keys.map(streamId))) as (StreamRow | undefined)[]
-    const dormant = rows.filter((row): row is StreamRow => !!row?.dormant)
-    for (const row of dormant) {
-      row.checkpoint = null
-      row.gen += 1
-      row.sweepPending = true
-      clearSuspects(row)
-      delete row.dormant
+export async function sweepLapsed(db: Dexie, clock: Clock): Promise<void> {
+  const tables = new Set(db.tables.map((t) => t.name))
+  const all = (await db.table('_streams').toArray()) as StreamRow[]
+  const lapsed = all.filter((row) => row.doubts && !isLive(row, clock) && tables.has(row.collection))
+  if (lapsed.length === 0) return
+  await db.transaction('rw', [...new Set(lapsed.map((row) => row.collection)), '_members', '_streams'], async () => {
+    const rows = new StreamRows(db)
+    await rows.load(lapsed)
+    for (const key of lapsed) {
+      const row = rows.row(key)
+      if (!row.doubts || isLive(row, clock)) continue
+      const doubted = (await memberRange(db, row).filter((m) => !!m.doubt).toArray()) as MemberRow[]
+      for (const m of doubted) await settle(db, rows, m, clock)
+      delete row.doubts
     }
-    await db.table('_streams').bulkPut(dormant)
+    await rows.flush()
   })
+}
+
+async function settle(db: Dexie, rows: StreamRows, doubted: MemberRow, clock: Clock): Promise<void> {
+  const members = await membersOf(db, doubted.collection, doubted.id)
+  // Already evicted with another doubted membership of the same doc.
+  if (!members.some((m) => m.scope === doubted.scope)) return
+  await rows.load(members.map(memberKey))
+  const owners = members.map((m) => rows.row(memberKey(m)))
+  if (owners.some((row) => isLive(row, clock))) {
+    const { doubt: _doubt, ...cleared } = doubted
+    await db.table('_members').put(cleared)
+    return
+  }
+  await evict(db, rows, doubted.collection, doubted.id, members)
 }
 
 function clearSuspects(row: StreamRow): void {
@@ -175,6 +281,7 @@ export async function applyResponse(
   db: Dexie,
   entries: { key: StreamKey; response: StreamResponse; gen: number }[],
   defs: CollectionDef[],
+  clock: Clock,
 ): Promise<void> {
   const known = new Set(defs.map((d) => d.name))
   const candidates = entries.filter(({ key, response }) => {
@@ -187,22 +294,17 @@ export async function applyResponse(
   const tables = [...new Set(candidates.map((e) => e.key.collection)), '_streams', '_members']
 
   await db.transaction('rw', tables, async () => {
-    const rows = new Map<string, StreamRow>()
+    const rows = new StreamRows(db)
+    await rows.load(candidates.map((e) => e.key))
     const storedGen = new Map<string, number>()
     const active: typeof candidates = []
     for (const entry of candidates) {
       const id = streamId(entry.key)
-      const row = rows.get(id) ?? (await readRow(db, entry.key))
-      if (!rows.has(id)) storedGen.set(id, row.gen)
-      rows.set(id, row)
+      const row = rows.row(entry.key)
+      if (!storedGen.has(id)) storedGen.set(id, row.gen)
       // A round that read the stream before a reset was marked is stale: the next round pulls from null.
       if (entry.gen !== storedGen.get(id)) continue
       active.push(entry)
-      // A stream pulled here is active in some tab: its memberships count again.
-      if (row.dormant) {
-        delete row.dormant
-        await db.table('_streams').put(row)
-      }
       if (!entry.response.reset) continue
       row.gen += 1
       row.sweepPending = true
@@ -210,7 +312,7 @@ export async function applyResponse(
 
     const upserted = new Map<string, Set<string>>()
     for (const { key, response } of active) {
-      const row = rows.get(streamId(key))!
+      const row = rows.row(key)
       const seen = upserted.get(row.key) ?? new Set<string>()
       upserted.set(row.key, seen)
       const def = defs.find((d) => d.name === key.collection)
@@ -226,6 +328,7 @@ export async function applyResponse(
         seen.add(change.doc._id)
       }
       await db.table(key.collection).bulkPut(docs)
+      // A fresh membership row: an upsert by the stream lifts any doubt on it.
       await db.table('_members').bulkPut(
         docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen })),
       )
@@ -235,12 +338,12 @@ export async function applyResponse(
       const seen = upserted.get(streamId(key))!
       for (const change of response.changes) {
         if ('doc' in change || seen.has(change.id)) continue
-        await dropMember(db, key, change.id)
+        await dropMember(db, rows, key, change.id, clock)
       }
     }
 
     for (const { key, response } of active) {
-      const row = rows.get(streamId(key))!
+      const row = rows.row(key)
       row.checkpoint = response.checkpoint
       if (response.hasMore) continue
       // A pull completed from null holds exactly the server's set: it is a fresh digest baseline.
@@ -250,9 +353,9 @@ export async function applyResponse(
       }
       row.lastPulledAt = Date.now()
       if (!row.sweepPending) continue
-      await sweep(db, key, row.gen)
+      await sweep(db, rows, key, row.gen, clock)
       row.sweepPending = false
     }
-    for (const row of rows.values()) await db.table('_streams').put(row)
+    await rows.flush()
   })
 }

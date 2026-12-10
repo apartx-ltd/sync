@@ -21,18 +21,38 @@ const collections = {
 }
 
 function setup() {
+  // A doc's `scope` may list several scopes, comma-separated: it is visible in each of them.
   const notes = memorySource<Ctx, Note>({
-    visible: (ctx, scope, doc) => doc.owner === ctx.user && doc.scope === scope,
+    visible: (ctx, scope, doc) => doc.owner === ctx.user && !!scope && (doc.scope ?? '').split(',').includes(scope),
   })
   const tasks = memorySource<Ctx, Note>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
   const server = createSyncServer<Ctx>({ identify: (ctx) => ctx.user, sources: { notes, tasks } })
   const transport = inProcessTransport(server, { user: 'u1' })
   const make = (name = uniqueName(), t: Transport = transport) =>
     createSync({ name, collections, transport: t, engine: mingoEngine(), autoStart: false })
-  return { notes, tasks, transport, make }
+  // Several instances (tabs, sessions) on one database, sharing a clock for their leases.
+  const clock = { now: Date.UTC(2026, 0, 1) }
+  const tab = (name: string) =>
+    createSync({ name, collections, transport, engine: mingoEngine(), autoStart: false, now: () => clock.now })
+  return { notes, tasks, transport, make, clock, tab }
 }
 
 const ids = (docs: { _id: string }[]) => docs.map((d) => d._id).sort()
+const LEASE = 15 * 60_000
+
+type Row = { leases?: Record<string, number>; dirty?: boolean; gen: number; checkpoint: unknown }
+
+/** The stream rows of a database, read through a separate connection. */
+async function streamRows(name: string): Promise<Record<string, Row>> {
+  const db = new Dexie(name)
+  await db.open()
+  const rows = await db.table('_streams').toArray()
+  db.close()
+  return Object.fromEntries(rows.map((r) => [r.key, r]))
+}
+
+const checkpointOf = (call: { streams: { scope: string | null; checkpoint: unknown }[] } | undefined, scope: string) =>
+  call?.streams.find((s) => s.scope === scope)?.checkpoint
 
 describe('createSync', () => {
   it('syncs an unscoped collection on pull() and serves it through find()', async () => {
@@ -256,7 +276,30 @@ describe('createSync', () => {
     await sync.close()
   })
 
-  it('reactivating an inactive scope pulls it again from scratch', async () => {
+  it('reactivating an inactive scope that lost a doc meanwhile pulls it again from scratch', async () => {
+    const { notes, transport, make } = setup()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    notes.put({ _id: 'y', owner: 'u1', scope: 'march', n: 2 })
+    const sync = make()
+    sync.scopes('notes').set(['march'])
+    await sync.pull()
+    sync.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await sync.pull()
+    notes.remove('x')
+    await sync.pull()
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['y'])
+    sync.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await sync.pull()
+    expect(checkpointOf(transport.calls[before], 'march')).toBeNull()
+    expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['y'])
+    await sync.pull()
+    expect(checkpointOf(transport.calls.at(-1), 'march')).not.toBeNull()
+    await sync.close()
+  })
+
+  it('reactivating an inactive scope that lost nothing continues from its checkpoint', async () => {
     const { notes, transport, make } = setup()
     notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
     const sync = make()
@@ -267,12 +310,142 @@ describe('createSync', () => {
     sync.scopes('notes').set(['march', 'december'])
     const before = transport.calls.length
     await sync.pull()
-    const march = transport.calls.slice(before).flatMap((c) => c.streams).find((s) => s.scope === 'march')
-    expect(march?.checkpoint).toBeNull()
+    expect(checkpointOf(transport.calls[before], 'march')).not.toBeNull()
     expect(ids(await sync.collections.notes.find({}).fetchAsync())).toEqual(['x'])
-    await sync.pull()
-    expect(transport.calls.at(-1)!.streams.find((s) => s.scope === 'march')?.checkpoint).not.toBeNull()
     await sync.close()
+  })
+
+  it('a scope released by a closed session holds no ghost in the next session', async () => {
+    const { notes, tab } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    const first = tab(name)
+    first.scopes('notes').set(['march'])
+    await first.pull()
+    await first.close()
+
+    const second = tab(name)
+    second.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await second.pull()
+    expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual(['x'])
+    notes.remove('x')
+    await second.pull()
+    expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual([])
+    await second.close()
+  })
+
+  it('a scope of an abandoned session stops pinning docs once its lease lapses, and then re-syncs fully', async () => {
+    const { notes, transport, clock, tab } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    const first = tab(name)
+    first.scopes('notes').set(['march'])
+    await first.pull() // never closed during the test: its lease on march stays until it lapses
+
+    const second = tab(name)
+    second.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await second.pull()
+    notes.remove('x')
+    await second.pull()
+    // march may still be shown by the first session: x is kept, in doubt.
+    expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual(['x'])
+    clock.now += LEASE + 1
+    await second.pull()
+    expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual([])
+    expect((await streamRows(name))['notes|march'].dirty).toBe(true)
+
+    second.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await second.pull()
+    expect(checkpointOf(transport.calls[before], 'march')).toBeNull()
+    expect((await streamRows(name))['notes|march'].dirty).toBeFalsy()
+    await first.close()
+    await second.close()
+  })
+
+  it('a scope dropped in one tab keeps pinning docs while another tab still syncs it', async () => {
+    const { notes, transport, tab } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    notes.put({ _id: 'y', owner: 'u1', scope: 'march', n: 2 })
+    const a = tab(name)
+    const b = tab(name)
+    a.scopes('notes').set(['march'])
+    await a.pull()
+    b.scopes('notes').set(['march', 'december'])
+    await b.pull()
+    const { gen } = (await streamRows(name))['notes|march']
+
+    b.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await b.pull()
+    notes.remove('x')
+    await b.pull()
+    expect(ids(await a.collections.notes.find({ scope: 'march' }).fetchAsync())).toEqual(['y'])
+    expect(ids(await b.collections.notes.find({}).fetchAsync())).toEqual(['x', 'y']) // x is in doubt, not gone
+
+    const before = transport.calls.length
+    await a.pull()
+    expect(checkpointOf(transport.calls[before], 'march')).not.toBeNull()
+    expect((await streamRows(name))['notes|march'].gen).toBe(gen)
+    // march, still active in A, reports x gone itself.
+    expect(ids(await a.collections.notes.find({}).fetchAsync())).toEqual(['y'])
+    expect(ids(await a.collections.notes.find({ scope: 'march' }).fetchAsync())).toEqual(['y'])
+    await a.close()
+    await b.close()
+  })
+
+  it('a later upsert by the live stream clears the doubt, so the doc survives that stream lapsing', async () => {
+    const { notes, transport, tab } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march,december', n: 1 })
+    const a = tab(name)
+    const b = tab(name)
+    a.scopes('notes').set(['march'])
+    await a.pull()
+    b.scopes('notes').set(['december'])
+    await b.pull()
+    const { gen } = (await streamRows(name))['notes|march']
+
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 2 }) // moved out of december into march only
+    await b.pull() // december drops x; march (live in A) keeps it, in doubt
+    await a.pull() // march delivers x again: the doubt is gone
+    await a.close()
+    await b.pull()
+    expect(await b.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'march', n: 2 }])
+    const march = (await streamRows(name))['notes|march']
+    expect(march.dirty).toBeFalsy()
+    expect(march.gen).toBe(gen)
+
+    b.scopes('notes').set(['march', 'december'])
+    const before = transport.calls.length
+    await b.pull()
+    expect(checkpointOf(transport.calls[before], 'march')).not.toBeNull()
+    await b.close()
+  })
+
+  it('stamps the lease before the request, even when the transport rejects', async () => {
+    const { transport, clock, tab } = setup()
+    const name = uniqueName()
+    const sync = tab(name)
+    sync.scopes('notes').set(['march'])
+    transport.failAlways(true)
+    await expect(sync.pull()).rejects.toThrow('network')
+    const rows = await streamRows(name)
+    expect(Object.values(rows['notes|march'].leases ?? {})).toEqual([clock.now])
+    expect(Object.values(rows['tasks|'].leases ?? {})).toEqual([clock.now])
+    await sync.close()
+    expect((await streamRows(name))['notes|march'].leases).toEqual({})
+  })
+
+  it('rejects a scope lease that is not positive or not longer than the poll interval', () => {
+    const { transport } = setup()
+    const base = { name: uniqueName(), collections, transport, engine: mingoEngine(), autoStart: false }
+    for (const bad of [{ scopeLease: 0 }, { scopeLease: -5 }, { scopeLease: 60_000 }, { pollInterval: 1_000, scopeLease: 500 }]) {
+      expect(() => createSync({ ...base, ...bad })).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request' }))
+    }
   })
 
   it('a transport that never answers times out the round and releases the lock', async () => {

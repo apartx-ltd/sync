@@ -1,5 +1,5 @@
 import type Dexie from 'dexie'
-import { clientId as readClientId, openDatabase } from './db'
+import { clientId as readClientId, openDatabase, randomId } from './db'
 import type { CollectionDef } from './define'
 import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
@@ -7,7 +7,7 @@ import type { QueryEngine } from './query/engine'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { createScheduler } from './replication/scheduler'
-import { markDormant, readStreams } from './replication/store'
+import { readStreams, releaseLeases } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
 
@@ -27,6 +27,13 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
   reconcileAfter?: number
   /** Every pull and digest request fails with `internal` after this many ms. Default 60_000. */
   requestTimeout?: number
+  /**
+   * How long a scope stays live after a tab last synced it (ms): while live, its docs are kept even when
+   * another scope reports them gone. Must exceed `pollInterval`. Default 900_000 (15 minutes).
+   */
+  scopeLease?: number
+  /** The clock for scope leases. Default `Date.now`. */
+  now?(): number
   /** Default true. */
   autoStart?: boolean
 }
@@ -72,6 +79,11 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
   const pullLimit = positive('pullLimit', options.pullLimit, 200)
   const maxStreamsPerRequest = positive('maxStreamsPerRequest', options.maxStreamsPerRequest, 100)
   const requestTimeout = positive('requestTimeout', options.requestTimeout, 60_000, false)
+  const pollInterval = options.pollInterval ?? 60_000
+  const scopeLease = positive('scopeLease', options.scopeLease, 900_000, false)
+  if (scopeLease <= pollInterval) throw new SyncError('bad_request', 'scopeLease must be greater than pollInterval')
+  const now = options.now ?? Date.now
+  const tabId = randomId()
   const status = createStatus(initiallyOnline())
   const activeScopes = new Map<string, string[]>()
   let closed = false
@@ -108,21 +120,21 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     })
   }
 
-  // Scopes dropped from the active list are marked dormant under the round lock, before the next round.
-  let dormancy: Promise<void> = Promise.resolve()
+  // Scopes dropped from the active list give up this tab's lease under the round lock, before the next round.
+  let releasing: Promise<void> = Promise.resolve()
 
-  function retire(collection: string, scopes: string[]): void {
+  function release(collection: string, scopes: string[]): void {
     const keys = scopes.map((scope) => ({ collection, scope }))
-    dormancy = dormancy.then(async () => {
+    releasing = releasing.then(async () => {
       try {
         const db = await database
         await withLock(`apartx-sync:${db.name}:round`, async () => {
-          if (!closed) await markDormant(db, keys)
+          if (!closed) await releaseLeases(db, tabId, keys)
         })
       } catch (error) {
         if (closed) return
         const message = error instanceof Error ? error.message : String(error)
-        console.warn(`@apartx/sync: could not mark scopes of "${collection}" inactive: ${message}`)
+        console.warn(`@apartx/sync: could not release scopes of "${collection}": ${message}`)
       }
     })
   }
@@ -132,7 +144,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     try {
       const db = await database
       const clientId = await id
-      await dormancy
+      await releasing
       if (closed) return
       status.set({ syncing: true })
       const { errors, reset } = await runRound(
@@ -141,6 +153,9 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
           defs,
           transport: options.transport,
           clientId,
+          tabId,
+          scopeLease,
+          now,
           limit: pullLimit,
           maxStreamsPerRequest,
           isClosed: () => closed,
@@ -192,7 +207,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
 
   const scheduler = createScheduler({
     run: pull,
-    pollInterval: options.pollInterval ?? 60_000,
+    pollInterval,
     onOnline: (online) => status.set({ online }),
   })
 
@@ -241,7 +256,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       for (const state of await readStreams(db, keys)) {
         if (closed) return
         if (state.lastPulledAt === null) continue
-        await reconcileQuietly({ db, transport: options.transport, requestTimeout }, { collection: state.collection, scope: state.scope }, 'immediate')
+        await reconcileQuietly({ db, transport: options.transport, requestTimeout, now, scopeLease }, { collection: state.collection, scope: state.scope }, 'immediate')
       }
     })
     await pull()
@@ -260,7 +275,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
         const next = [...new Set(list)]
         activeScopes.set(collection, next)
         const removed = previous.filter((s) => !next.includes(s))
-        if (!closed && removed.length > 0) retire(collection, removed)
+        if (!closed && removed.length > 0) release(collection, removed)
         if (closed || next.every((s) => previous.includes(s))) return
         scheduler.kick()
       },
@@ -280,11 +295,15 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       unsubscribeSignal?.()
       closed = true
       status.set({ syncing: false })
+      let db: Dexie
       try {
-        ;(await database).close()
+        db = await database
       } catch {
-        // The database never opened; nothing to close.
+        return // The database never opened; nothing to close.
       }
+      // Best effort: the scopes of this tab stop pinning docs at once rather than when the leases lapse.
+      await releaseLeases(db, tabId).catch(() => {})
+      db.close()
     },
     ready,
   }

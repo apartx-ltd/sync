@@ -4,6 +4,8 @@ import { defineCollection, type CollectionDef } from '../src/define'
 import { clientId, dexieIndex, openDatabase, storesFor } from '../src/db'
 import { withLock } from '../src/lock'
 import { applyResponse, readStreams } from '../src/replication/store'
+
+const clock = { now: Date.now(), lease: 60_000 }
 import { SyncError } from '../src/protocol'
 
 let counter = 0
@@ -161,14 +163,17 @@ describe('openDatabase', () => {
     const key = { collection: 'notes', scope: 's1' }
     const db = await openDatabase(name, [defineCollection({ name: 'notes', scope: true })])
     const doc = (id: string) => ({ id, doc: { _id: id } })
-    await applyResponse(db, [{ key, gen: 0, response: { changes: [doc('a')], checkpoint: 3, hasMore: false } }], [defineCollection({ name: 'notes', scope: true })])
+    await applyResponse(db, [{ key, gen: 0, response: { changes: [doc('a')], checkpoint: 3, hasMore: false } }], [defineCollection({ name: 'notes', scope: true })], clock)
     const [{ gen }] = await readStreams(db, [key])
+    await db.table('_streams').update('notes|s1', { leases: { tab: 1 }, dirty: true, doubts: true })
 
     const v2 = [defineCollection({ name: 'notes', scope: true, version: 2 })]
     const again = await openDatabase(name, v2)
-    await applyResponse(db, [{ key, gen, response: { changes: [doc('stale')], checkpoint: 9, hasMore: false } }], v2)
+    await applyResponse(db, [{ key, gen, response: { changes: [doc('stale')], checkpoint: 9, hasMore: false } }], v2, clock)
     expect(await again.table('notes').count()).toBe(0)
-    expect(await readStreams(again, [key])).toMatchObject([{ checkpoint: null, gen: gen + 1 }])
+    const [cleared] = await readStreams(again, [key])
+    expect(cleared).toMatchObject({ checkpoint: null, gen: gen + 1 })
+    expect([cleared.leases, cleared.dirty, cleared.doubts]).toEqual([undefined, undefined, undefined])
     db.close()
     again.close()
   })

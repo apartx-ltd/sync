@@ -38,8 +38,10 @@ export function mongoRemovals(
   db: Db,
   o: { collectionName?: string; ttlDays?: number; now?(): number } = {},
 ): Removals {
-  const coll = db.collection<RemovalDoc>(o.collectionName ?? 'sync-removals')
   const ttlDays = o.ttlDays ?? 30
+  // A source resets a stream whose checkpoint is older than ttlDays - 1 days: below 2, every pull would.
+  if (!(ttlDays >= 2)) throw new SyncError('bad_request', 'ttlDays must be at least 2: a stream whose checkpoint is older than ttlDays - 1 days is reset')
+  const coll = db.collection<RemovalDoc>(o.collectionName ?? 'sync-removals')
   const ttlSeconds = ttlDays * 86400
   const now = o.now ?? Date.now
 
