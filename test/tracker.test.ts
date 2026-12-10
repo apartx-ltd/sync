@@ -6,7 +6,7 @@ import { mingoEngine } from '../src/engine-mingo'
 import { Collection, Cursor } from '../src/query/collection'
 import type { QueryEngine } from '../src/query/engine'
 import { SyncError } from '../src/protocol'
-import { trackerReactivity } from '../src/tracker'
+import { retainedQueries, trackerReactivity } from '../src/tracker'
 import { createSync } from '../src/create-sync'
 import { createSyncServer } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
@@ -280,6 +280,65 @@ describe('trackerReactivity', () => {
     toggle.changed()
     await tick()
     expect(stats.live).toBe(0)
+  })
+
+  it('a late sync read does not flicker when its run sleeps through invalidations', async () => {
+    const stats = trackObserves()
+    const { Tracker, notes } = await setup()
+    const ext = new Tracker.Dependency()
+    const gates: (() => void)[] = []
+    const runs: number[] = []
+    autorun(Tracker, async (comp) => {
+      ext.depend()
+      await notes.find({ projectId: 'p2' }).fetchAsync()
+      await new Promise<void>((resolve) => gates.push(resolve))
+      runs.push(Tracker.withComputation(comp, () => notes.find({ projectId: 'p1' }).count()))
+    })
+    const open = async (i: number) => {
+      await vi.waitFor(() => expect(gates.length).toBeGreaterThan(i))
+      gates[i]()
+      await tick()
+    }
+    await open(0)
+    await open(1)
+    expect(runs).toEqual([0, 2])
+    ext.changed() // run 2 waits at its gate
+    await vi.waitFor(() => expect(gates).toHaveLength(3))
+    ext.changed() // runs 3 and 4 start while run 2 has not read yet
+    await vi.waitFor(() => expect(gates).toHaveLength(4))
+    ext.changed()
+    await vi.waitFor(() => expect(gates).toHaveLength(5))
+    for (let i = 2; i < gates.length; i++) await open(i)
+    await tick()
+    expect(runs.length).toBeGreaterThanOrEqual(5)
+    expect(runs.slice(1).every((n) => n === 2)).toBe(true)
+    expect(stats.live).toBeLessThanOrEqual(2)
+  })
+
+  it('keeps the last docs of at most 32 swept late queries, and none after stop()', async () => {
+    const { Tracker, db, notes } = await setup()
+    await db.table('notes').bulkPut(Array.from({ length: 33 }, (_, i) => ({ _id: `q${i}`, projectId: 'p9' })))
+    const ext = new Tracker.Dependency()
+    let reading = true
+    let found = 0
+    const c = autorun(Tracker, async (comp) => {
+      ext.depend()
+      await Promise.resolve()
+      if (!reading) return
+      found = Tracker.withComputation(comp, () =>
+        Array.from({ length: 33 }, (_, i) => notes.findOne(`q${i}`)).filter(Boolean).length,
+      )
+    })
+    await vi.waitFor(() => expect(found).toBe(33))
+    await tick()
+    reading = false
+    ext.changed()
+    await tick()
+    ext.changed()
+    await tick()
+    expect(retainedQueries(c)).toBe(32)
+    c.stop()
+    expect(retainedQueries(c)).toBe(0)
   })
 
   it('a failed subscription is replaced on the next read and stays reactive', async () => {

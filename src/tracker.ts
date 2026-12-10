@@ -36,12 +36,23 @@ interface Entry {
   late: boolean
   /** Replaces a failed entry: failing again before any data does not rerun the computation. */
   retry: boolean
+  /** Started from earlier docs (a failed entry's or a retired late query's): its first data is compared to them. */
+  inherited: boolean
   errored: boolean
   dead: boolean
 }
 
+const retiredByComputation = new WeakMap<object, Map<string, Doc[]>>()
+
+/** @internal For tests: how many swept late queries a computation keeps the last docs of. */
+export function retainedQueries(computation: object): number {
+  return retiredByComputation.get(computation)?.size ?? 0
+}
+
 interface State {
   entries: Map<string, Entry>
+  /** Last docs of swept late queries, least recently retired first; at most 32 of them. */
+  retired: Map<string, Doc[]>
   /** Bumped on every invalidation: one generation per run. */
   gen: number
   /** The generation whose flush already ran, so the run's synchronous part is over. */
@@ -79,7 +90,9 @@ function isPlain(value: unknown): value is Record<string, unknown> {
  * - One subscription per computation and query, kept across reruns; a rerun that no longer asks for a
  *   query drops it after the flush, and stopping the computation drops all of them. A query asked for
  *   after the flush (after an `await`, through `withComputation`) cannot be judged then: it is dropped at
- *   the next invalidation if the whole run before it did not ask for it.
+ *   the next invalidation if the whole run before it did not ask for it. Its last docs are kept (up to 32
+ *   such queries per computation, until it stops), so a run still in flight that asks again reads them
+ *   at once, ready, and reruns only if the new subscription's first data differ.
  * - Reads made for a stopped computation (an async run still in flight after `stop()`) subscribe to
  *   nothing; sync reads then return `[]`, not ready.
  * - The first result of a new subscription is read separately from the async read that created it. When
@@ -103,8 +116,16 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
       state.watching = false
       const ended = state.gen++
       const gen = state.gen
-      // Late queries are dropped once a whole run went by without asking for them.
-      for (const [key, entry] of state.entries) if (entry.late && entry.gen < ended) drop(state, key, entry)
+      // Late queries are dropped once a whole run went by without asking for them. A run still in flight
+      // may yet ask (Tracker does not say when an async rerun settles), so their last docs are kept.
+      for (const [key, entry] of state.entries) {
+        if (!entry.late || entry.gen >= ended) continue
+        drop(state, key, entry)
+        if (entry.errored || entry.deliveries === 0) continue
+        state.retired.delete(key)
+        state.retired.set(key, entry.docs)
+        if (state.retired.size > 32) state.retired.delete(state.retired.keys().next().value!)
+      }
       // After the rerun's synchronous part, drop the other queries it no longer asked for.
       Tracker.afterFlush(() => {
         if (state.gen !== gen || computation.stopped) return
@@ -120,11 +141,19 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
     let state = states.get(computation)
     if (!state) {
       // Created after the first run's synchronous part: every read now is late.
-      const created: State = { entries: new Map(), gen: 0, flushed: computation.firstRun ? -1 : 0, watching: false }
+      const created: State = {
+        entries: new Map(),
+        retired: new Map(),
+        gen: 0,
+        flushed: computation.firstRun ? -1 : 0,
+        watching: false,
+      }
       state = created
       states.set(computation, created)
+      retiredByComputation.set(computation, created.retired)
       computation.onStop(() => {
         for (const [key, entry] of created.entries) drop(created, key, entry)
+        created.retired.clear()
       })
       // The first run may not be inside a flush; its synchronous part ends before the next microtask.
       queueMicrotask(() => {
@@ -141,17 +170,22 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
   }
 
   function subscribe(computation: Computation, state: State, cursor: Cursor<any>, failed?: Entry): Entry {
+    const retired = state.retired.get(cursor.key)
+    state.retired.delete(cursor.key)
+    const earlier = failed && failed.deliveries > 0 ? failed.docs : retired
     const entry: Entry = {
       dependency: failed?.dependency ?? new Tracker.Dependency(),
       handle: { stop() {} },
       gen: state.gen,
       createdGen: state.gen,
-      docs: failed?.docs ?? [],
-      deliveries: failed && failed.deliveries > 0 ? 1 : 0,
+      docs: earlier ?? [],
+      deliveries: earlier ? 1 : 0,
       own: 0,
       snapshotEmpty: false,
-      late: failed?.late ?? false,
+      // A retired query was late; asked for again, it still is.
+      late: (failed?.late ?? false) || retired !== undefined,
       retry: failed !== undefined,
+      inherited: earlier !== undefined,
       errored: false,
       dead: false,
     }
@@ -164,8 +198,8 @@ export function trackerReactivity(Tracker: TrackerLike): ReactivityHooks {
         entry.deliveries++
         entry.own++
         if (entry.own > 1 || entry.snapshotEmpty || entry.readDocs === null) return changed(computation, entry)
-        // What the computation saw: its own async read, or (for a replacement) the failed entry's docs.
-        const seen = entry.readDocs ?? (entry.retry && entry.deliveries > 1 ? previous : undefined)
+        // What the computation saw: its own async read, or the docs the entry started from.
+        const seen = entry.readDocs ?? (entry.inherited ? previous : undefined)
         entry.readDocs = undefined
         if (seen && !same(seen, docs)) changed(computation, entry)
       },
