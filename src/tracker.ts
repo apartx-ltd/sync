@@ -1,5 +1,6 @@
 import { SyncError, type Doc } from './protocol'
 import type { Cursor, ReactivityHooks } from './query/collection'
+import { retiredByComputation } from './tracker-internal'
 
 export interface TrackerLike {
   active: boolean
@@ -40,13 +41,6 @@ interface Entry {
   inherited: boolean
   errored: boolean
   dead: boolean
-}
-
-const retiredByComputation = new WeakMap<object, Map<string, Doc[]>>()
-
-/** @internal For tests: how many swept late queries a computation keeps the last docs of. */
-export function retainedQueries(computation: object): number {
-  return retiredByComputation.get(computation)?.size ?? 0
 }
 
 interface State {

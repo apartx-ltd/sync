@@ -1,2 +1,2 @@
-export { live } from './live.svelte'
-export type { Live } from './live.svelte'
+export { live } from './live.svelte.js'
+export type { Live } from './live.svelte.js'

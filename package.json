@@ -44,14 +44,14 @@
     }
   },
   "scripts": {
-    "build": "tsup",
+    "build": "sh scripts/build.sh",
     "check": "sh scripts/check-runes.sh && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "test": "vitest run"
   },
   "peerDependencies": {
     "dexie": "^4",
     "mingo": "^6",
-    "mongodb": "^6",
+    "mongodb": "^6 || ^7",
     "svelte": "^5"
   },
   "peerDependenciesMeta": {
@@ -75,7 +75,7 @@
     "mongodb-memory-server": "^12.0.0",
     "svelte": "^5.60.2",
     "tsup": "^9.0.0",
-    "typescript": "^7.0.2",
+    "typescript": "~6.0.3",
     "vitest": "^5.1.2"
   }
 }

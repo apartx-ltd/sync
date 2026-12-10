@@ -12,6 +12,8 @@ import {
 export { memorySource } from './memory-source'
 export { fetchHandler } from './fetch-handler'
 export type { FetchHandlerOptions } from './fetch-handler'
+// Server entries' declarations refer to Doc; without a public re-export it stays in a private chunk.
+export type { Doc } from '../protocol'
 
 /** Where one collection's data comes from. Must never reveal ids the caller cannot see. */
 export interface Source<Ctx> {

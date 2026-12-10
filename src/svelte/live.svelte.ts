@@ -1,7 +1,7 @@
 /// <reference types="svelte" />
 import { untrack } from 'svelte'
-import type { Doc } from '../protocol'
-import type { Cursor } from '../query/collection'
+// Types come through the root entry, so the shipped declarations resolve to `dist/index.d.ts`.
+import type { Cursor, Doc } from '../index.js'
 
 export interface Live<T> {
   readonly current: T[]
