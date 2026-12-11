@@ -384,7 +384,8 @@ neither stored nor sent. It rejects:
 - `closed` — `sync.close()` was called, or the tab went away. Its row is cancelled by the next push of any tab;
 - `result_too_large` — the mutation **ran**, but its result was longer than the server's `limits.result` (16 384
   characters of the encoded value by default) or could not be encoded, so it was not stored and not sent.
-  Do not retry blindly: read the data after the next round. A repeat of that `seq` gets the same answer.
+  Do not retry blindly: read the data after the next round. A repeat of that `seq` gets the same answer while
+  the journal still keeps its outcome (`keep`); an evicted outcome answers a bare `{ ok: true }`.
 
 ### The queue
 
@@ -444,9 +445,12 @@ const server = createSyncServer<Ctx>({
   `` `${clientId}:${seq}` `` is an idempotency key to pass to an external service (a payment, an email). What
   the handler returns is the mutation's result: for an online push the server stores it, encoded, in the
   journal outcome and answers it, and a repeat of the `seq` answers the recorded result without running the
-  handler. For a queued push nothing is stored. `limits.result` caps the encoded result (default 16 384
+  handler while the journal still keeps its outcome (`keep`); an evicted outcome answers a bare `{ ok: true }`.
+  For a queued push nothing is stored. `limits.result` caps the encoded result (default 16 384
   characters); a longer or unencodable one is not stored, the mutation still counts as run, the answer is
-  `{ ok: true, tooLarge: true }`, and `onError` is called.
+  `{ ok: true, tooLarge: true }`, and `onError` is called. `limits.result × keep` (× up to 3 bytes per
+  character) must fit the journal's storage — for `mongoJournal` a 16 MB document; a result the journal fails
+  to store is recorded and answered as `tooLarge` too.
 - **The journal** records, per client, which `seq`s have run and how they ended, so a mutation repeated
   after a lost answer gets its recorded answer instead of running again. `mutations` require one.
   `mongoJournal(collection, { keep?, runTimeout?, ttlDays? })` keeps one document per client; create
@@ -638,13 +642,18 @@ next round, seconds apart:
 ## Upgrading from 0.2
 
 - The promise of an **online** `mutate` now resolves with `{ seq, result }` instead of the bare `seq`; read
-  `.seq` where you used the number. A queued `mutate` still resolves with the `seq`.
+  `.seq` where you used the number. A queued `mutate` still resolves with the `seq`. A def typed `MutationDef`
+  (whose `online` is not known at compile time) gives a `mutate` typed `Promise<number | { seq, result }>`:
+  pass the literal to `defineMutation` so the compiler knows which one it is.
 - `SyncErrorCode` gained `result_too_large`: an exhaustive `switch` over it must handle it.
 - `PushResponse` (`{ ok: true, result?, tooLarge? }`) and the journal's `Outcome` gained fields. A journal of
   your own must store and return an `ok` outcome's `result` and `tooLarge`; a custom transport must pass the
   `online` flag of a push request and the extra answer fields through.
 - A server handler receives a third argument, `{ clientId, seq }`. Existing two-argument handlers keep
-  working, and what they return is now the result of an online mutation (it used to be ignored).
+  working, and what they return is now the result of an online mutation (it used to be ignored). An existing
+  handler that returns a value (for example the result of a driver call) now sends it to its online caller:
+  return `undefined` from handlers whose value is not meant for the caller, or the caller may get
+  `result_too_large`.
 - `createSyncServer` has a new `limits.result`.
 
 ## Upgrading from 0.1
