@@ -46,7 +46,8 @@
   "scripts": {
     "build": "sh scripts/build.sh",
     "check": "sh scripts/check-runes.sh && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:sim": "SIM_SEEDS=${SIM_SEEDS:-200} vitest run test/sim.test.ts"
   },
   "peerDependencies": {
     "dexie": "^4",
