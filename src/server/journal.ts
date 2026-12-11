@@ -24,6 +24,9 @@ export interface Journal {
    * Claims `seq` for execution. `run`: the caller owns the claim and must `finish` or `release` it.
    * `done`: already finished (`outcome` is null once evicted). `busy`: a live claim exists.
    * `foreign`: the client belongs to another owner.
+   * Another live claim on a different `seq` of the same client is treated differently: `memoryJournal` grants
+   * it (`run`, claims are kept per `seq`), `mongoJournal` answers `busy` (one claim per client). The server
+   * itself is safe either way, as a client pushes one `seq` at a time.
    */
   begin(clientId: string, owner: string, seq: number): Promise<Begin>
   /** Records the outcome, sets `lastSeq = seq` and drops the claim. */

@@ -257,6 +257,11 @@ The client relies on these; every source must keep them.
   leaves the caller's access values, so `access` must be the visibility boundary. A narrowing `filter` will
   reveal the ids (not the contents) of docs removed within the same access value, and sibling scopes receive
   harmless `deleted` events for ids they never had.
+- **`ackCap` when paging on.** A source that continues from a position read in an earlier request (a
+  checkpoint it handed out before) returns `ackCap`: the `ackedThrough` read before that earlier request (see
+  `Source.pull`). Without it the stream can drain with an ack newer than its position: a write that finished
+  later may sit before the position, unread, and the client stops replaying that mutation over a doc that
+  lacks its effect, so the effect is missing until the doc is delivered again.
 - **Current state.** A source sends a doc as it is now, never an older version of it. The write path relies
   on this: a doc delivered after a mutation was confirmed is taken to hold that mutation's effect already.
 
@@ -316,7 +321,8 @@ transaction, and if it throws nothing is written and `mutate` rejects with that 
 - **Depend only on `args` and what `tx` reads.** `apply` is replayed over fresh server data on every round
   while the mutation is queued; put ids, timestamps and random values into the arguments, not into `apply`.
 - An `apply` that fails on replay (the doc it needs is gone on the server, say) is skipped with a console
-  warning; the mutation stays queued and is still sent.
+  warning, once per `seq`, and only while the mutation is unsent; once it is sent, a failing replay is skipped
+  silently. The mutation stays queued and is still sent.
 - A mutation without `apply` has no local effect; it is only sent.
 
 ### Built-in CRUD
@@ -362,7 +368,8 @@ wrote arrives with the round that follows. It rejects:
 
 - `offline` — offline when called, or the network went away before its turn (it was never sent);
 - `SyncRejected` — the server rejected it (`error.reason`);
-- `outcome_unknown` — sending stopped at it (network loss, a timeout, a server error). It is then **cancelled**:
+- `outcome_unknown` — sending stopped at it (network loss, a timeout, an `unauthorized` answer, `busy` because
+  the same `seq` is still running, or a server error). It is then **cancelled**:
   the client sends a cancel for that `seq`, and the server either records it as cancelled, so the handler
   never runs for it, or, if it had already run, keeps its outcome. Which of the two happened is not reported
   back; look at the data after the next round;
@@ -520,19 +527,6 @@ const notes = mongoSource<Ctx, Note>({
 - Writes: a live stream that keeps failing keeps confirmed mutations in the outbox (still shown, correctly)
   until it recovers or its scope lease lapses (`scopeLease`, 15 minutes by default).
 
-### Short-lived display effects
-
-The tables are "server truth plus the queue". A few cases show a confirmed mutation's effect twice, or
-computed from data that already holds it, until the stream involved drains — usually within the same or the
-next round, seconds apart:
-
-- A doc moved by the server from a stream that has caught up into one that has not: until the second stream
-  drains, a confirmed mutation can show its effect on that doc twice (an `$inc` counted twice, say).
-- A confirmed `apply` that reads one doc and writes another computes the second from the first's server
-  version, which already holds the effect, until it leaves the queue.
-- A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
-- Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
-  until the refetch drains, their effects can show twice.
 - Indexed fields must hold scalars, not arrays. Queries served from that index can miss a doc that holds an
   array there; the client warns once per collection and field.
 - `mongoSource`: `updatedAt` (or the field named by the `updatedAt` option) must be a `Date` on every synced
@@ -548,6 +542,25 @@ next round, seconds apart:
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
 - Types are tested with `moduleResolution: bundler`.
+
+### Short-lived display effects
+
+The tables are "server truth plus the queue". A few cases show a confirmed mutation's effect twice, or
+computed from data that already holds it, until the stream involved drains — usually within the same or the
+next round, seconds apart:
+
+- A doc moved by the server from a stream that has caught up into one that has not: until the second stream
+  drains, a confirmed mutation can show its effect on that doc twice (an `$inc` counted twice, say).
+- A confirmed `apply` that reads one doc and writes another computes the second from the first's server
+  version, which already holds the effect, until it leaves the queue.
+- A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
+- Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
+  until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.1
+
+`SyncErrorCode` gained `retry`, `busy`, `offline` and `outcome_unknown`: an exhaustive `switch` over it must
+handle them. Everything else in the write path is additive.
 
 ## How it is tested
 
