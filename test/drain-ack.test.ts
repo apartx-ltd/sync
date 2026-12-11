@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createSyncServer, memoryJournal, memorySource } from '../src/server/index'
+import { createSyncServer, memoryJournal, memorySource, type Journal } from '../src/server/index'
 import { createSync } from '../src/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
@@ -73,6 +73,61 @@ describe('a stream is acknowledged by the page that drains it', () => {
     source.put({ _id: 'y', n: 0 })
     transport.failAt(4)
     await sync.pull().catch(() => {})
+    expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(1)
+    await sync.close()
+  })
+
+  it('a pull while a mutation of the client wrote but is not finished applies nothing: the effect shows once', async () => {
+    const source = memorySource<{ user: string }, Note>({ visible: () => true, modify: (d, m) => engine.modify(d, m) as Note })
+    source.put({ _id: 'x', n: 0 })
+    const inner = memoryJournal()
+    let open!: () => void
+    const finishing = new Promise<void>((r) => (open = r))
+    let gated = true
+    // The first finish waits: the handler has written, the journal does not know yet.
+    const journal: Journal = {
+      ...inner,
+      lastSeq: (c, o) => inner.lastSeq(c, o),
+      running: (c, o) => inner.running(c, o),
+      begin: (c, o, seq) => inner.begin(c, o, seq),
+      release: (c, seq) => inner.release(c, seq),
+      finish: async (c, seq, outcome) => {
+        if (gated) {
+          gated = false
+          await finishing
+        }
+        return inner.finish(c, seq, outcome)
+      },
+    }
+    const server = createSyncServer<{ user: string }>({ identify: (c) => c.user, sources: { notes: source }, journal, onError: () => {} })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const realPush = transport.push.bind(transport)
+    let loseNext = false
+    // The push answer is lost: the request runs on, the client sees a network error.
+    transport.push = async (req) => {
+      if (!loseNext) return realPush(req)
+      loseNext = false
+      realPush(req).catch(() => {})
+      await tick()
+      throw new Error('network')
+    }
+    const sync = createSync({
+      name: `finish-window-${Math.random().toString(36).slice(2)}`,
+      collections: { notes: defineCollection<Note>({ name: 'notes', writes: 'crud' }) },
+      transport,
+      engine,
+      autoStart: false,
+    })
+    await sync.pull()
+    await sync.collections.notes.updateAsync('x', { $inc: { n: 1 } })
+    loseNext = true
+    await sync.pull().catch(() => {})
+    expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(1)
+    open()
+    await tick()
+    await sync.push()
+    expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(1)
+    await sync.pull()
     expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(1)
     await sync.close()
   })

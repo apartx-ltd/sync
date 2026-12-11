@@ -16,6 +16,11 @@ export interface Journal {
   /** Highest finished `seq`; 0 for an unknown client and for one owned by someone else. */
   lastSeq(clientId: string, owner: string): Promise<number>
   /**
+   * The `seq` of a live claim of the client (begun, neither finished nor released, younger than
+   * `runTimeout`); undefined when there is none, for an unknown client and for one owned by someone else.
+   */
+  running(clientId: string, owner: string): Promise<number | undefined>
+  /**
    * Claims `seq` for execution. `run`: the caller owns the claim and must `finish` or `release` it.
    * `done`: already finished (`outcome` is null once evicted). `busy`: a live claim exists.
    * `foreign`: the client belongs to another owner.
@@ -46,6 +51,13 @@ export function memoryJournal(o: { keep?: number; runTimeout?: number; now?(): n
     async lastSeq(clientId, owner) {
       const c = clients.get(clientId)
       return c && c.owner === owner ? c.lastSeq : 0
+    },
+
+    async running(clientId, owner) {
+      const c = clients.get(clientId)
+      if (!c || c.owner !== owner) return undefined
+      const live = [...c.claims].filter(([, at]) => now() - at < runTimeout).map(([seq]) => seq)
+      return live.length > 0 ? Math.min(...live) : undefined
     },
 
     async begin(clientId, owner, seq) {

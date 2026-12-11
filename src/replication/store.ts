@@ -76,8 +76,10 @@ export async function memberIds(db: Dexie, key: StreamKey): Promise<string[]> {
 }
 
 /**
- * `ack`: the `ackedThrough` of the page that last delivered the doc to this stream. Page acks are exact, so
- * that version of the doc holds the effect of every mutation up to it, and the server never undoes one.
+ * `ack`: the `ackedThrough` of the page that last delivered the doc to this stream. The server answers a page
+ * only when no mutation of this client runs or finished during its read, so the doc version it carries holds
+ * the effect of every mutation up to that ack (the server never undoes one). A mutation whose handler outlives
+ * the journal's `runTimeout` is not covered.
  */
 type MemberRow = { collection: string; scope: string; id: string; gen?: number; doubt?: boolean; ack?: number }
 
@@ -382,18 +384,9 @@ export async function applyResponse(
         seen.add(change.doc._id)
       }
       await db.table(key.collection).bulkPut(docs)
-      // A fresh membership row: an upsert by the stream lifts any doubt on it. Without a page ack it keeps its own.
-      const scope = memberScope(key)
-      const kept =
-        clock.ackedThrough === undefined
-          ? ((await db.table('_members').bulkGet(docs.map((d) => [key.collection, scope, d._id]))) as (MemberRow | undefined)[])
-          : []
-      await db.table('_members').bulkPut(
-        docs.map((d, i) => {
-          const ack = clock.ackedThrough ?? kept[i]?.ack
-          return { collection: key.collection, scope, id: d._id, gen: row.gen, ...(ack === undefined ? {} : { ack }) }
-        }),
-      )
+      // A fresh membership row: an upsert by the stream lifts any doubt on it.
+      const ack = clock.ackedThrough === undefined ? {} : { ack: clock.ackedThrough }
+      await db.table('_members').bulkPut(docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen, ...ack })))
     }
 
     for (const { key, response } of active) {

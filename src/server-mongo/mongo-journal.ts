@@ -45,6 +45,11 @@ export function mongoJournal(
       return (await docs.findOne({ _id: clientId, owner }, { projection: { lastSeq: 1 } }))?.lastSeq ?? 0
     },
 
+    async running(clientId, owner) {
+      const doc = await docs.findOne({ _id: clientId, owner }, { projection: { running: 1 } })
+      return doc?.running && doc.running.at >= now() - runTimeout ? doc.running.seq : undefined
+    },
+
     async begin(clientId, owner, seq): Promise<Begin> {
       // A lost race can leave a document that is claimable again by the time it is read: retry.
       for (let attempt = 0; attempt < 5; attempt++) {

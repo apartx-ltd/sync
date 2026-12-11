@@ -105,6 +105,30 @@ export function describeJournalContract(
       expect(await j.begin('c', 'o', 1)).toEqual({ state: 'run' })
     })
 
+    it('reports a live claim as running until it is finished or released', async () => {
+      const j = await make()
+      expect(await j.running('c', 'o')).toBeUndefined()
+      await j.begin('c', 'o', 1)
+      expect(await j.running('c', 'o')).toBe(1)
+      expect(await j.running('c', 'other')).toBeUndefined()
+      expect(await j.running('unknown', 'o')).toBeUndefined()
+      await j.finish('c', 1, { ok: true })
+      expect(await j.running('c', 'o')).toBeUndefined()
+      await j.begin('c', 'o', 2)
+      expect(await j.running('c', 'o')).toBe(2)
+      await j.release('c', 2)
+      expect(await j.running('c', 'o')).toBeUndefined()
+    })
+
+    it('does not report a claim older than runTimeout as running', async () => {
+      const j = await make()
+      await j.begin('c', 'o', 1)
+      j.advance(RUN_TIMEOUT - 1)
+      expect(await j.running('c', 'o')).toBe(1)
+      j.advance(2)
+      expect(await j.running('c', 'o')).toBeUndefined()
+    })
+
     it('lets exactly one of two parallel begins of one seq run', async () => {
       const j = await make()
       const states = (await Promise.all([j.begin('c', 'o', 1), j.begin('c', 'o', 1)])).map((b) => b.state).sort()

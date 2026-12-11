@@ -94,8 +94,9 @@ export function runRound(
           throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
         }
         answered = true
-        // A stream that drains on this page holds every effect up to this page's ack (exact: the server
-        // checked that no mutation of this client finished while it read the pages).
+        // The page holds the effect of every mutation of this client up to its ack and of none above it: the
+        // server answers `busy` while one runs and re-reads when one finished during the query. A stream that
+        // drains here holds them all, up to `ackCap` when it paged on from an earlier read (a lagged source).
         await applyResponse(
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),

@@ -414,6 +414,7 @@ class Simulation {
   buildServer(): void {
     const journal: Journal = {
       lastSeq: (c, owner) => this.inner.lastSeq(c, owner),
+      running: (c, owner) => this.inner.running(c, owner),
       begin: (c, owner, seq) => this.inner.begin(c, owner, seq),
       release: (c, seq) => this.inner.release(c, seq),
       finish: async (clientId, seq, outcome) => {

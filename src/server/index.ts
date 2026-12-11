@@ -212,12 +212,22 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         return streams
       }
       if (!journal) return { ackedThrough: 0, streams: await read(0) }
-      // The ack is exact for the pages: `lastSeq` before and after the sources agree, so no mutation of this
-      // client finished while they ran. A stream that drains on this page then holds every effect up to it.
+      // A handler writes before its finish is recorded: while a mutation of this client runs, its effect may
+      // be in the pages but not in the ack, so the client waits (a claim begun during the query counts too).
+      const idle = async () => {
+        if ((await journal.running(req.clientId, owner)) !== undefined) {
+          throw new SyncError('busy', 'a mutation of this client is still running')
+        }
+      }
+      // The ack covers the pages: no claim before or after the sources, and `lastSeq` before and after them
+      // agrees, so no mutation of this client finished while they ran, and none of a later seq wrote. The pages
+      // hold the effect of every mutation up to the ack, as of their read (for a lagged source, see `ackCap`).
+      await idle()
       let ackedThrough = await journal.lastSeq(req.clientId, owner)
       for (let attempt = 0; ; attempt++) {
         const streams = await read(ackedThrough)
         const after = await journal.lastSeq(req.clientId, owner)
+        await idle()
         if (after === ackedThrough) return { ackedThrough, streams }
         // Still moving after three re-runs: the pages go out, but no stream drains on them.
         if (attempt === 3) return { ackedThrough, streams: streams.map((s) => (s.error ? s : { ...s, hasMore: true })) }

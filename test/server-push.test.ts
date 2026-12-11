@@ -270,6 +270,34 @@ describe('pull ackedThrough', () => {
     expect(await acked(server)).toBe(2)
   })
 
+  it('answers busy while a mutation of the client runs, also one begun while the sources are queried', async () => {
+    const gate = deferred()
+    const { server } = setup({ mutations: { add: () => gate.promise } })
+    const running = server.push(u1, req(1))
+    await new Promise((r) => setTimeout(r, 0))
+    await expect(server.pull(u1, { clientId: 'c1', limit: 10, streams: [] })).rejects.toMatchObject({ code: 'busy' })
+    // Another client of the same owner is not held up.
+    expect((await server.pull(u1, { clientId: 'c2', limit: 10, streams: [] })).ackedThrough).toBe(0)
+    gate.resolve()
+    await running
+    expect(await acked(server)).toBe(1)
+
+    // A claim begun during the query, still running when the sources are done.
+    const late = deferred()
+    let server2!: ReturnType<typeof setup>['server']
+    const source: Source<Ctx> = {
+      async pull(ctx) {
+        void server2.push(ctx, req(2))
+        await new Promise((r) => setTimeout(r, 0))
+        return { changes: [], checkpoint: 1, hasMore: false }
+      },
+    }
+    ;({ server: server2 } = setup({ sources: { notes: source }, mutations: { add: () => late.promise } }))
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    await expect(server2.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })).rejects.toMatchObject({ code: 'busy' })
+    late.resolve()
+  })
+
   it('re-runs the sources when a mutation of the client finishes during their query, and acks the stable value', async () => {
     let server!: ReturnType<typeof setup>['server']
     let runs = 0

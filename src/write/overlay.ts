@@ -174,8 +174,9 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
 /**
  * Whether the server version of a doc already contains the effect of the sent mutation `seq`: some
  * membership of the doc was delivered on a page whose ack covers it (`ack`), or some stream holding the
- * doc drained since the server acknowledged it (a later delivery by any stream is newer still). A doc no stream holds is caught up once every live stream has drained since then
- * (`o.limit`): had the mutation left it on the server, a stream would have delivered it.
+ * doc drained since the server acknowledged it (a later delivery by any stream is newer still). A doc
+ * no stream holds is caught up once every live stream has drained since then (`o.limit`): had the
+ * mutation left it on the server, a stream would have delivered it.
  * Dexie reads only, results cached for one replay.
  */
 function caughtUpCheck(db: Dexie, o: RebaseOptions): (seq: number, collection: string, id: string) => Promise<boolean> {
