@@ -25,7 +25,8 @@ export type StreamState = StreamKey & {
 /**
  * The time and the lease duration that decide which streams are live; `tabId` names the instance that
  * applies a change, whose own fresh leases need no doubt. `ackedThrough` (that response's) is recorded
- * as `acked` on every stream the change drains, and as `ack` on every membership row it writes.
+ * as `ack` on every membership row it writes, and as `acked` on every stream the change drains, where
+ * acked = min(the draining page's ack, its `ackCap` when it paged on from an earlier read).
  */
 export type Clock = { now: number; lease: number; tabId?: string; ackedThrough?: number }
 
@@ -78,8 +79,8 @@ export async function memberIds(db: Dexie, key: StreamKey): Promise<string[]> {
 /**
  * `ack`: the `ackedThrough` of the page that last delivered the doc to this stream. The server answers a page
  * only when no mutation of this client runs or finished during its read, so the doc version it carries holds
- * the effect of every mutation up to that ack (the server never undoes one). A mutation whose handler outlives
- * the journal's `runTimeout` is not covered.
+ * the effect of every mutation up to that ack (the server never undoes one; when the lastSeq never settles it
+ * answers busy instead of a page). A mutation whose handler outlives the journal's `runTimeout` is not covered.
  */
 type MemberRow = { collection: string; scope: string; id: string; gen?: number; doubt?: boolean; ack?: number }
 

@@ -95,7 +95,7 @@ export function runRound(
         }
         answered = true
         // The page holds the effect of every mutation of this client up to its ack and of none above it: the
-        // server answers `busy` while one runs and re-reads when one finished during the query. A stream that
+        // server answers `busy` while one runs (or keeps finishing) and re-reads when one finished during the query. A stream that
         // drains here holds them all, up to `ackCap` when it paged on from an earlier read (a lagged source).
         await applyResponse(
           ctx.db,

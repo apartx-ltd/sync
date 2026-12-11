@@ -357,7 +357,7 @@ describe('pull ackedThrough', () => {
     expect(res.streams).toEqual([{ changes: [{ id: 'run2', doc: { _id: 'run2' } }], checkpoint: 2, hasMore: false }])
   })
 
-  it('after three unstable re-runs answers the last pages with the ack read before them and drains no stream', async () => {
+  it('after three unstable re-runs answers busy: no page goes out with an ack that does not cover it', async () => {
     let server!: ReturnType<typeof setup>['server']
     let runs = 0
     const source: Source<Ctx> = {
@@ -370,10 +370,8 @@ describe('pull ackedThrough', () => {
     ;({ server } = setup({ sources: { notes: source } }))
     await server.push(u1, req(1))
     const stream = (collection: string) => ({ collection, scope: null, checkpoint: null })
-    const res = await server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream('notes')] })
+    await expect(server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream('notes')] })).rejects.toMatchObject({ code: 'busy' })
     expect(runs).toBe(4) // the first query and three re-runs
-    expect(res.ackedThrough).toBe(4) // read before the last run, which finished seq 5
-    expect(res.streams).toEqual([{ changes: [], checkpoint: 4, hasMore: true }])
     expect(await acked(server)).toBe(5)
   })
 

@@ -231,8 +231,8 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         await idle()
         const after = await journal.lastSeq(req.clientId, owner)
         if (after === ackedThrough) return { ackedThrough, streams }
-        // Still moving after three re-runs: the pages go out, but no stream drains on them.
-        if (attempt === 3) return { ackedThrough, streams: streams.map((s) => (s.error ? s : { ...s, hasMore: true })) }
+        // Still moving after three re-runs: no page is stamped with an ack that does not cover it, so none goes out.
+        if (attempt === 3) throw new SyncError('busy', 'a mutation of this client keeps finishing during the read')
         ackedThrough = after
       }
     },

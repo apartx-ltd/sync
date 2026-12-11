@@ -131,4 +131,39 @@ describe('a stream is acknowledged by the page that drains it', () => {
     expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(1)
     await sync.close()
   })
+
+  it('a pull whose lastSeq never settles ends quiet: sent effects are not replayed over a page that holds them', async () => {
+    const source = memorySource<{ user: string }, Note>({ visible: () => true, modify: (d, m) => engine.modify(d, m) as Note })
+    source.put({ _id: 'x', n: 0 })
+    const inner = memoryJournal()
+    let reads = -1
+    // While `reads >= 0`, every lastSeq read answers the next number: 0, 1, 2, 3, 4.
+    const journal: Journal = { ...inner, lastSeq: (c, o) => (reads >= 0 ? Promise.resolve(reads++) : inner.lastSeq(c, o)) }
+    const server = createSyncServer<{ user: string }>({ identify: (c) => c.user, sources: { notes: source }, journal, onError: () => {} })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = createSync({
+      name: `unstable-${Math.random().toString(36).slice(2)}`,
+      collections: { notes: defineCollection<Note>({ name: 'notes', writes: 'crud' }) },
+      transport,
+      engine,
+      autoStart: false,
+      pullLimit: 1,
+    })
+    await sync.pull()
+    for (let i = 0; i < 4; i++) await sync.collections.notes.updateAsync('x', { $inc: { n: 1 } })
+    await sync.push()
+    expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(4)
+    source.put({ _id: 'y', n: 0 })
+    const realPull = transport.pull.bind(transport)
+    let pulls = 0
+    transport.pull = async (r) => {
+      if (++pulls > 1) throw new Error('network')
+      return realPull(r)
+    }
+    reads = 0
+    await sync.pull().catch(() => {})
+    reads = -1
+    expect((await sync.collections.notes.findOneAsync('x'))?.n).toBe(4)
+    await sync.close()
+  })
 })
