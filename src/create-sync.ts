@@ -3,17 +3,17 @@ import type Dexie from 'dexie'
 import { clientId as readClientId, openDatabase, randomId } from './db'
 import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef } from './define'
-import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
+import { SyncError, SyncRejected, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { BACKOFF_CAP, createScheduler } from './replication/scheduler'
 import { readStreams, releaseLeases } from './replication/store'
-import { withLock } from './lock'
+import { holdLock, withLock } from './lock'
 import { createStatus, type Status } from './status'
-import { enqueue, hasWrites, rebase, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
-import { pushQueue, type PushResult, type RowOutcome } from './write/pusher'
+import { enqueue, hasWrites, rebase, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
+import { claimOrphans, isUnsent, pushQueue, tabLock, type PushResult } from './write/pusher'
 
 type Mutations = Record<string, MutationDef<any>>
 
@@ -145,6 +145,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   }
   const now = options.now ?? Date.now
   const tabId = randomId()
+  // Held for this instance's lifetime: while it is held, the outcomes of its online rows are kept for it.
+  const releaseTab = writes ? holdLock(tabLock(options.name, tabId)) : () => {}
   const status = createStatus(initiallyOnline())
   const activeScopes = new Map<string, string[]>()
   let closed = false
@@ -152,10 +154,14 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   /** Callers of online mutations waiting for their outcome, by `seq`. */
   const waiters = new Map<number, { resolve(seq: number): void; reject(error: unknown): void }>()
 
-  /** Rejects every waiting online mutation; its row is cancelled at the next open. */
+  /**
+   * Rejects every waiting online mutation and gives up the tab lock: the rows stay, and the next push
+   * or open (in any tab) cancels or deletes them.
+   */
   function abandonWaiters(): void {
     for (const waiter of waiters.values()) waiter.reject(closedError)
     waiters.clear()
+    releaseTab()
   }
 
   const database: Promise<Dexie> = openDatabase(options.name, defs, {
@@ -172,13 +178,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   // One write instance for every caller: replay warnings are deduplicated per instance.
   const opened: Promise<WriteDeps> = database.then(async (db) => {
     const write: WriteDeps = { db, defs, engine: options.engine, mutations: byName, now }
-    // An online mutation left unsent by a closed or reloaded instance has nobody waiting: cancel it.
-    if (writes) {
-      await db
-        .table('_outbox')
-        .filter((row: OutboxRow) => row.online === true && !row.sent && !row.cancel)
-        .modify({ cancel: true })
-    }
+    // Online mutations of a closed or reloaded instance have nobody waiting: cancel or delete them.
+    if (writes) await claimOrphans(db)
     // A collection cleared by a version change lost the local effects of the queue: replay them.
     if (writes && (await db.table('_outbox').count()) > 0) await rebase(write)
     return write
@@ -223,8 +224,16 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   }
 
   if (writes) {
+    // Another tab may send this instance's online rows: their outcomes arrive through the table.
     live(
-      (db) => db.table('_outbox').filter((row: OutboxRow) => !row.sent).count(),
+      (db) => db.table('_outbox').filter((row: OutboxRow) => row.tab === tabId && row.outcome !== undefined && !row.settled).toArray(),
+      (rows) => {
+        if (closed || rows.length === 0) return
+        opened.then((write) => settleRows(write.db, rows)).catch(() => {})
+      },
+    )
+    live(
+      (db) => db.table('_outbox').filter(isUnsent).count(),
       (pending) => {
         if (!closed) status.set({ pending })
       },
@@ -324,26 +333,63 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     const write = await opened
     const clientId = await id
     if (closed) return { sent: 0 }
-    return pushQueue({
-      write,
-      transport: options.transport,
-      clientId,
-      requestTimeout,
-      attempts: pushAttempts,
-      isClosed: () => closed,
-      settled,
-    })
+    try {
+      return await pushQueue({
+        write,
+        transport: options.transport,
+        clientId,
+        requestTimeout,
+        attempts: pushAttempts,
+        isClosed: () => closed,
+      })
+    } finally {
+      // Whichever tab sent them, the outcomes of this instance's online rows are on the rows by now.
+      await settleWaiting(write.db).catch(() => {})
+    }
   }
 
-  /** Settles the caller waiting for an online row, if it is waiting in this instance. */
-  function settled(seq: number, outcome: RowOutcome): void {
-    const waiter = waiters.get(seq)
-    if (!waiter) return
-    waiters.delete(seq)
+  /** The error or value an online mutation's caller gets for its outcome. */
+  function tell(waiter: { resolve(seq: number): void; reject(error: unknown): void }, seq: number, outcome: OnlineOutcome): void {
     if ('ok' in outcome) return waiter.resolve(seq)
-    if ('rejected' in outcome) return waiter.reject(outcome.rejected)
-    const message = outcome.unknown instanceof Error ? outcome.unknown.message : String(outcome.unknown)
-    waiter.reject(new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown: ${message}`))
+    if ('rejected' in outcome) return waiter.reject(new SyncRejected(outcome.rejected))
+    if ('offline' in outcome) return waiter.reject(new SyncError('offline', `mutation #${seq} was not sent: the network went away`))
+    waiter.reject(new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown; it is being cancelled`))
+  }
+
+  /**
+   * Tells the callers of this instance's online rows that have an outcome, then lets the rows go: deleted,
+   * or marked settled while a cancel is still to be sent (the pusher deletes them once it is answered).
+   */
+  async function settleRows(db: Dexie, rows: OutboxRow[]): Promise<void> {
+    for (const row of rows) {
+      if (row.tab !== tabId || row.outcome === undefined || row.settled) continue
+      const waiter = waiters.get(row.seq)
+      waiters.delete(row.seq)
+      if (waiter) tell(waiter, row.seq, row.outcome)
+      await db
+        .table('_outbox')
+        .where('seq')
+        .equals(row.seq)
+        .modify((r: OutboxRow, ref: { value?: OutboxRow }) => {
+          if (r.cancel) r.settled = true
+          else delete ref.value
+        })
+    }
+  }
+
+  /** Settles the waiting online mutations from their rows; a row that is gone has an unknown outcome. */
+  async function settleWaiting(db: Dexie): Promise<void> {
+    if (waiters.size === 0) return
+    const seqs = [...waiters.keys()]
+    const rows = (await db.table('_outbox').where('seq').anyOf(seqs).toArray()) as OutboxRow[]
+    await settleRows(db, rows)
+    const present = new Set(rows.map((row) => row.seq))
+    for (const seq of seqs) {
+      const waiter = waiters.get(seq)
+      if (!waiter || present.has(seq)) continue
+      waiters.delete(seq)
+      tell(waiter, seq, { unknown: true })
+    }
   }
 
   /** The queue first, then the read round, which runs even when the queue is stuck. */
@@ -485,7 +531,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     if (closed) throw closedError
     if (!status.current.online) throw new SyncError('offline', `"${name}" needs the network`)
     const write = await writeDeps()
-    const seq = await enqueue(write, name, args, { online: true })
+    const seq = await enqueue(write, name, args, { online: true, tab: tabId })
     if (closed) throw closedError
     // Registered in the same microtask run as the commit: no push can have answered for the row yet.
     const outcome = new Promise<number>((resolve, reject) => waiters.set(seq, { resolve, reject }))
@@ -493,18 +539,20 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       () => {
         if (!waiters.has(seq)) scheduler.kick()
       },
-      async (error: unknown) => {
-        // The push failed outside a request: whatever happens to the row now, nobody learns it here.
+      async () => {
+        // The push failed outside a request: the row becomes a cancel and its caller learns nothing more.
         if (!waiters.has(seq)) return
         await write.db
           .table('_outbox')
           .where('seq')
           .equals(seq)
           .modify((row: OutboxRow) => {
-            if (!row.sent) row.cancel = true
+            if (row.sent || row.outcome !== undefined) return
+            row.cancel = true
+            row.outcome = { unknown: true }
           })
           .catch(() => {})
-        settled(seq, { unknown: error })
+        await settleWaiting(write.db).catch(() => {})
       },
     )
     return outcome

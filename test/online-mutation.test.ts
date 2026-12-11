@@ -5,6 +5,7 @@ import { mingoEngine } from '../src/engine-mingo'
 import { SyncError, SyncRejected, type Transport } from '../src/protocol'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
+import { holdLock, isHeld } from '../src/lock'
 import { inProcessTransport } from './support/in-process-transport'
 
 type Note = { _id: string; title: string }
@@ -87,7 +88,7 @@ describe('online mutations', () => {
     const sync = make()
     expect(await sync.mutate.pay({ amount: 5 })).toBe(1)
     expect(paid).toEqual([{ amount: 5 }])
-    expect(await sync.outbox.list()).toMatchObject([{ seq: 1, online: true, sent: true }])
+    expect(await sync.outbox.list()).toEqual([])
     expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([])
     await sync.close()
   })
@@ -205,17 +206,105 @@ describe('online mutations', () => {
     await second.close()
   })
 
-  it('a sent online row is not cancelled on open', async () => {
-    const { make, paid } = setup()
-    const name = uniqueName()
-    const first = make(name)
-    expect(await first.mutate.pay({ amount: 5 })).toBe(1)
-    await first.close()
-    const second = make(name)
-    await second.ready
-    expect(await second.outbox.list()).toMatchObject([{ seq: 1, sent: true }])
-    expect((await second.outbox.list())[0].cancel).toBeUndefined()
-    expect(paid).toHaveLength(1)
-    await second.close()
+  it('the network goes away at an earlier row: rejects with offline, the row is never sent', async () => {
+    const { make, transport, paid } = setup()
+    const sync = make()
+    await sync.mutate.add({ id: 'a', title: 'A' })
+    transport.failAlways(true)
+    const err = await sync.mutate.pay({ amount: 5 }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'offline' })
+    transport.failAlways(false)
+    await sync.push()
+    expect(transport.pushCalls.filter((c) => c.seq === 2)).toEqual([])
+    expect(paid).toEqual([])
+    expect(await sync.outbox.list()).toMatchObject([{ seq: 1, sent: true }])
+    await sync.close()
+  })
+
+  describe('two instances on one database', () => {
+    /** B is mid-push (holding the push lock, its first request parked) when A queues an online mutation. */
+    async function busyB(amount: number) {
+      const { make, server, transport, paid } = setup()
+      const name = uniqueName()
+      const bTransport = inProcessTransport(server, { user: 'u1' })
+      const a = make(name)
+      const b = make(name, bTransport)
+      await Promise.all([a.ready, b.ready])
+      await b.mutate.add({ id: 'b', title: 'B' })
+      bTransport.hold()
+      const bPush = b.push()
+      await vi.waitFor(() => expect(bTransport.pending()).toHaveLength(1))
+      const paying = a.mutate.pay({ amount })
+      const outcome = paying.catch((e: unknown) => e)
+      await vi.waitFor(async () => expect((await a.outbox.list()).map((r) => r.seq)).toEqual([1, 2]))
+      /** B delivers its parked request and then A's row, which it finds at the head. */
+      const runB = async () => {
+        await bTransport.release(bTransport.pending()[0].id, 'deliver')
+        await vi.waitFor(() => expect(bTransport.pending()).toHaveLength(1))
+        expect(bTransport.pushCalls.at(-1)).toMatchObject({ seq: 2, name: 'notes/pay' })
+        await bTransport.release(bTransport.pending()[0].id, 'deliver')
+        await bPush
+      }
+      return { make, name, a, b, transport, paid, paying, outcome, runB }
+    }
+
+    it('the other tab sends the online row: the owner resolves with its seq', async () => {
+      const { a, b, transport, paid, paying, runB } = await busyB(5)
+      await runB()
+      expect(await paying).toBe(2)
+      expect(paid).toEqual([{ amount: 5 }])
+      expect(transport.pushCalls.some((c) => c.seq === 2)).toBe(false)
+      await vi.waitFor(async () => expect((await a.outbox.list()).filter((r) => r.seq === 2)).toEqual([]))
+      await Promise.all([a.close(), b.close()])
+    })
+
+    it('the other tab gets the rejection: the owner rejects with its reason', async () => {
+      const { a, b, outcome, runB } = await busyB(-1)
+      await runB()
+      const err = await outcome
+      expect(err).toBeInstanceOf(SyncRejected)
+      expect((err as SyncRejected).reason).toEqual({ code: 'declined', message: 'amount must be positive' })
+      expect(await a.rejected.list()).toEqual([])
+      await Promise.all([a.close(), b.close()])
+    })
+
+    it('a third instance opening meanwhile does not cancel a row whose owner is alive', async () => {
+      const { make, name, a, b, paid, paying, runB } = await busyB(5)
+      const c = make(name)
+      await c.ready
+      expect((await c.outbox.list()).find((r) => r.seq === 2)).toMatchObject({ online: true })
+      expect((await c.outbox.list()).find((r) => r.seq === 2)?.cancel).toBeUndefined()
+      await runB()
+      expect(await paying).toBe(2)
+      expect(paid).toEqual([{ amount: 5 }])
+      await Promise.all([a.close(), b.close(), c.close()])
+    })
+  })
+})
+
+describe('holdLock', () => {
+  it('holds a name in this process until released', async () => {
+    const release = holdLock('hold-test')
+    expect(await isHeld('hold-test')).toBe(true)
+    release()
+    expect(await isHeld('hold-test')).toBe(false)
+  })
+
+  it('requests the lock through navigator.locks and asks query() for names held elsewhere', async () => {
+    let granted: Promise<unknown> | undefined
+    const request = vi.fn((_name: string, fn: () => Promise<unknown>) => (granted = fn()))
+    const query = vi.fn(async () => ({ held: [{ name: 'other-tab' }], pending: [] }))
+    vi.stubGlobal('navigator', { locks: { request, query } })
+    const release = holdLock('web-lock')
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith('web-lock', expect.any(Function)))
+    expect(await isHeld('other-tab')).toBe(true)
+    expect(await isHeld('nobody')).toBe(false)
+    let done = false
+    void granted!.then(() => (done = true))
+    await Promise.resolve()
+    expect(done).toBe(false)
+    release()
+    await vi.waitFor(() => expect(done).toBe(true))
   })
 })

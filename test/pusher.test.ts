@@ -7,7 +7,8 @@ import { SyncError, SyncRejected, type PushRequest, type PushResponse, type Tran
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
 import { enqueue, type WriteDeps } from '../src/write/overlay'
-import { pushQueue, type PushContext, type RowOutcome } from '../src/write/pusher'
+import { holdLock } from '../src/lock'
+import { pushQueue, tabLock } from '../src/write/pusher'
 import { inProcessTransport } from './support/in-process-transport'
 
 type Ctx = { user: string }
@@ -53,18 +54,13 @@ async function setup(name = dbName()): Promise<WriteDeps> {
   return { db, defs, engine: mingoEngine(), mutations, now: () => 1 }
 }
 
-const ctxFor = (
-  write: WriteDeps,
-  transport: Transport,
-  extra: { attempts?: number; closed?: () => boolean; settled?: PushContext['settled'] } = {},
-) => ({
+const ctxFor = (write: WriteDeps, transport: Transport, extra: { attempts?: number; closed?: () => boolean } = {}) => ({
   write,
   transport,
   clientId: 'c1',
   requestTimeout: 1_000,
   attempts: extra.attempts ?? 5,
   isClosed: extra.closed ?? (() => false),
-  ...(extra.settled ? { settled: extra.settled } : {}),
 })
 
 const outbox = (db: Dexie) => db.table('_outbox').toArray()
@@ -268,71 +264,82 @@ describe('pushQueue', () => {
   })
 
   describe('online rows', () => {
-    const recorder = () => {
-      const outcomes: [number, RowOutcome][] = []
-      return { outcomes, settled: (seq: number, outcome: RowOutcome) => void outcomes.push([seq, outcome]) }
-    }
+    /** Queues an online row owned by a live tab `t1` (its lock is held). */
+    const pay = (write: WriteDeps, amount = 5) => enqueue(write, 'pay', { amount }, { tab: 't1' })
+    const live = (write: WriteDeps) => holdLock(tabLock(write.db.name, 't1'))
+    const row = async (db: Dexie, seq: number) => db.table('_outbox').get(seq)
 
-    it('ok is reported and the row is marked sent', async () => {
+    it('ok is written onto the row; the row is skipped afterwards and does not count as unsent', async () => {
       const write = await setup()
+      const release = live(write)
       const transport = scripted(async () => ({ ok: true }))
       await enqueue(write, 'add', { id: 'a', title: 'A' })
-      await enqueue(write, 'pay', { amount: 5 })
-      const { outcomes, settled } = recorder()
-      expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 2 })
-      expect(outcomes).toEqual([[2, { ok: true }]])
-      expect((await outbox(write.db)).map((r) => [r.seq, r.sent])).toEqual([[1, true], [2, true]])
+      await pay(write)
+      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 2 })
+      expect(await row(write.db, 2)).toMatchObject({ online: true, tab: 't1', outcome: { ok: true } })
+      expect((await row(write.db, 2)).sent).toBeUndefined()
+      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 0 })
+      expect(transport.pushCalls.map((c) => c.seq)).toEqual([1, 2])
+      release()
     })
 
-    it('a rejected online row is deleted and reported, not moved to _rejected; the rest go', async () => {
+    it('a rejected online row keeps its reason as outcome, not in _rejected; the rest go', async () => {
       const write = await setup()
+      const release = live(write)
       const reason = { code: 'declined', message: 'card declined' }
       const transport = scripted(async (req) => {
         if (req.name === 'pay') throw new SyncRejected(reason)
         return { ok: true }
       })
-      await enqueue(write, 'pay', { amount: 5 })
+      await pay(write)
       await enqueue(write, 'add', { id: 'a', title: 'A' })
-      const { outcomes, settled } = recorder()
-      expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 1 })
-      expect(outcomes).toHaveLength(1)
-      expect(outcomes[0][0]).toBe(1)
-      expect((outcomes[0][1] as { rejected: SyncRejected }).rejected.reason).toEqual(reason)
+      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
+      expect((await row(write.db, 1)).outcome).toEqual({ rejected: reason })
       expect(await rejected(write.db)).toEqual([])
-      expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+      release()
     })
 
-    it('any stop at an online head marks it cancel and reports the outcome unknown', async () => {
+    it('any stop at an online head makes it a cancel with an unknown outcome', async () => {
       for (const error of [new TypeError('fetch failed'), new SyncError('busy'), new SyncError('unauthorized'), new SyncError('retry')]) {
         const write = await setup()
+        const release = live(write)
         const transport = scripted(async () => {
           throw error
         })
-        await enqueue(write, 'pay', { amount: 5 })
-        const { outcomes, settled } = recorder()
-        const result = await pushQueue(ctxFor(write, transport, { settled, attempts: 1 }))
+        await pay(write)
+        const result = await pushQueue(ctxFor(write, transport, { attempts: 1 }))
         expect(result.sent).toBe(0)
         expect(result.blocked).toBeDefined()
-        expect(outcomes).toEqual([[1, { unknown: error }]])
-        expect((await outbox(write.db)).map((r) => [r.seq, r.cancel])).toEqual([[1, true]])
+        expect(await row(write.db, 1)).toMatchObject({ cancel: true, outcome: { unknown: true } })
         expect(await rejected(write.db)).toEqual([])
+        release()
       }
     })
 
-    it('a stop at a regular head leaves a later online row alone', async () => {
-      const write = await setup()
-      const transport = scripted(async () => {
-        throw new TypeError('fetch failed')
-      })
-      await enqueue(write, 'add', { id: 'a', title: 'A' })
-      await enqueue(write, 'pay', { amount: 5 })
-      const { outcomes, settled } = recorder()
-      expect(await pushQueue(ctxFor(write, transport, { settled }))).toMatchObject({ blocked: 'network' })
-      expect(outcomes).toEqual([])
-      expect((await outbox(write.db)).every((r) => !r.cancel)).toBe(true)
+    it('a network or unauthorized stop marks the unsent online rows behind it offline; a retry stop does not', async () => {
+      for (const [error, offline] of [
+        [new TypeError('fetch failed'), true],
+        [new SyncError('unauthorized'), true],
+        [new SyncError('retry'), false],
+      ] as const) {
+        const write = await setup()
+        const release = live(write)
+        const transport = scripted(async () => {
+          throw error
+        })
+        await enqueue(write, 'add', { id: 'a', title: 'A' })
+        await pay(write)
+        await enqueue(write, 'add', { id: 'b', title: 'B' })
+        expect((await pushQueue(ctxFor(write, transport))).blocked).toBeDefined()
+        expect(await row(write.db, 2)).toMatchObject(offline ? { outcome: { offline: true } } : {})
+        if (!offline) expect((await row(write.db, 2)).outcome).toBeUndefined()
+        expect((await row(write.db, 2)).cancel).toBeUndefined()
+        expect((await row(write.db, 3)).outcome).toBeUndefined()
+        release()
+      }
     })
 
-    it('a cancel row goes with cancel: true and is deleted on cancelled, ok or rejected, reporting nothing', async () => {
+    it('a cancel row goes with cancel: true; any answer takes the cancel off, a settled row goes', async () => {
       const answers: (() => Promise<PushResponse>)[] = [
         async () => ({ cancelled: true }),
         async () => ({ ok: true }),
@@ -340,56 +347,94 @@ describe('pushQueue', () => {
           throw new SyncRejected({ code: 'declined', message: 'no' })
         },
       ]
-      for (const answer of answers) {
-        const write = await setup()
-        const transport = scripted((req) => (req.cancel ? answer() : Promise.resolve({ ok: true as const })))
-        await enqueue(write, 'pay', { amount: 5 })
-        await write.db.table('_outbox').update(1, { cancel: true })
-        await enqueue(write, 'add', { id: 'a', title: 'A' })
-        const { outcomes, settled } = recorder()
-        expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 1 })
-        expect(transport.pushCalls[0]).toMatchObject({ seq: 1, name: 'pay', cancel: true })
-        expect(transport.pushCalls[1].cancel).toBeUndefined()
-        expect(outcomes).toEqual([])
-        expect(await rejected(write.db)).toEqual([])
-        expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+      for (const settled of [false, true]) {
+        for (const answer of answers) {
+          const write = await setup()
+          const release = live(write)
+          const transport = scripted((req) => (req.cancel ? answer() : Promise.resolve({ ok: true as const })))
+          await pay(write)
+          await write.db.table('_outbox').update(1, { cancel: true, outcome: { unknown: true }, ...(settled ? { settled: true } : {}) })
+          await enqueue(write, 'add', { id: 'a', title: 'A' })
+          expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
+          expect(transport.pushCalls[0]).toMatchObject({ seq: 1, name: 'pay', cancel: true })
+          expect(transport.pushCalls[1].cancel).toBeUndefined()
+          expect(await rejected(write.db)).toEqual([])
+          if (settled) expect(await row(write.db, 1)).toBeUndefined()
+          else expect(await row(write.db, 1)).toEqual({ seq: 1, name: 'pay', args: { amount: 5 }, at: 1, online: true, tab: 't1', outcome: { unknown: true } })
+          release()
+        }
       }
     })
 
-    it('a cancel row that keeps failing on the server is dropped at the limit, not rejected', async () => {
+    it('a cancel row is retried past the attempt limit', async () => {
       const write = await setup()
+      const release = live(write)
       const transport = scripted(async () => {
         throw new SyncError('retry')
       })
-      await enqueue(write, 'pay', { amount: 5 })
-      await write.db.table('_outbox').update(1, { cancel: true })
-      expect(await pushQueue(ctxFor(write, transport, { attempts: 2 }))).toMatchObject({ blocked: 'retry' })
-      expect((await outbox(write.db))[0]).toMatchObject({ cancel: true, attempts: 1 })
-      expect(await pushQueue(ctxFor(write, transport, { attempts: 2 }))).toEqual({ sent: 0 })
-      expect(await outbox(write.db)).toEqual([])
+      await pay(write)
+      await write.db.table('_outbox').update(1, { cancel: true, outcome: { unknown: true } })
+      for (let n = 1; n <= 3; n++) {
+        expect(await pushQueue(ctxFor(write, transport, { attempts: 2 }))).toMatchObject({ blocked: 'retry' })
+        expect(await row(write.db, 1)).toMatchObject({ cancel: true, attempts: n })
+      }
       expect(await rejected(write.db)).toEqual([])
-    })
-
-    it('a regular row answered cancelled leaves the queue with its local effect', async () => {
-      const write = await setup()
-      const transport = scripted(async (req) => (req.seq === 1 ? { cancelled: true } : { ok: true }))
-      await enqueue(write, 'add', { id: 'a', title: 'A' })
-      await enqueue(write, 'add', { id: 'b', title: 'B' })
-      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
-      expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
-      expect(await ids(write.db)).toEqual(['b'])
-      expect(await rejected(write.db)).toEqual([])
+      release()
     })
 
     it('a network failure leaves a cancel row as it is', async () => {
       const write = await setup()
+      const release = live(write)
       const transport = scripted(async () => {
         throw new TypeError('fetch failed')
       })
-      await enqueue(write, 'pay', { amount: 5 })
-      await write.db.table('_outbox').update(1, { cancel: true })
+      await pay(write)
+      await write.db.table('_outbox').update(1, { cancel: true, outcome: { unknown: true } })
       expect(await pushQueue(ctxFor(write, transport))).toMatchObject({ blocked: 'network' })
-      expect(await outbox(write.db)).toEqual([{ seq: 1, name: 'pay', args: { amount: 5 }, at: 1, online: true, cancel: true }])
+      expect(await row(write.db, 1)).toEqual({
+        seq: 1,
+        name: 'pay',
+        args: { amount: 5 },
+        at: 1,
+        online: true,
+        tab: 't1',
+        cancel: true,
+        outcome: { unknown: true },
+      })
+      release()
     })
+
+    it('orphans (tab lock free) are claimed first: unsent → cancel, with an outcome → deleted, settled → deleted', async () => {
+      const write = await setup()
+      const transport = scripted(async (req) => {
+        if (req.cancel) return { cancelled: true }
+        return { ok: true }
+      })
+      await enqueue(write, 'pay', { amount: 1 }, { tab: 'gone' }) // 1: unsent, owner gone
+      await enqueue(write, 'pay', { amount: 2 }, { tab: 'gone' }) // 2: has an outcome, owner gone
+      await write.db.table('_outbox').update(2, { outcome: { ok: true } })
+      await pay(write) // 3: owner alive, settled with nothing to send
+      await write.db.table('_outbox').update(3, { outcome: { ok: true }, settled: true })
+      const release = live(write)
+      await pay(write) // 4: owner alive, unsent
+      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
+      expect(transport.pushCalls.map((c) => [c.seq, c.cancel])).toEqual([
+        [1, true],
+        [4, undefined],
+      ])
+      expect((await outbox(write.db)).map((r) => [r.seq, r.outcome])).toEqual([[4, { ok: true }]])
+      release()
+    })
+  })
+
+  it('a regular row answered cancelled is rejected as cancelled with its local effect gone', async () => {
+    const write = await setup()
+    const transport = scripted(async (req) => (req.seq === 1 ? { cancelled: true } : { ok: true }))
+    await enqueue(write, 'add', { id: 'a', title: 'A' })
+    await enqueue(write, 'add', { id: 'b', title: 'B' })
+    expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
+    expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+    expect(await ids(write.db)).toEqual(['b'])
+    expect((await rejected(write.db)).map((r) => [r.seq, r.reason])).toEqual([[1, { code: 'cancelled', message: 'cancelled by server' }]])
   })
 })

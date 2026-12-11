@@ -13,7 +13,19 @@ export type OutboxRow = {
   online?: true
   cancel?: true
   attempts?: number
+  /** Online rows: the instance (tab) that queued the row and waits for its outcome. */
+  tab?: string
+  /** Online rows: how the row ended, kept until its owner has told the caller. */
+  outcome?: OnlineOutcome
+  /** Online rows: the owner has told the caller; the row goes once its cancel is answered. */
+  settled?: true
 }
+
+/**
+ * How an online row ended: run, rejected for good, unknown (the push stopped at it; a cancel follows),
+ * or not sent because the network went away before its turn.
+ */
+export type OnlineOutcome = { ok: true } | { rejected: Reason } | { unknown: true } | { offline: true }
 export type RejectedRow = OutboxRow & { reason: Reason; rejectedAt: number }
 
 export type WriteDeps = {
@@ -34,7 +46,7 @@ export async function enqueue(
   deps: WriteDeps,
   name: string,
   args: unknown,
-  flags: { online?: true; applied?(value: unknown): void } = {},
+  flags: { online?: true; tab?: string; applied?(value: unknown): void } = {},
 ): Promise<number> {
   const def = Object.hasOwn(deps.mutations, name) ? deps.mutations[name] : undefined
   if (!def) throw new SyncError('bad_request', `Unknown mutation "${name}"`)
@@ -64,6 +76,7 @@ export async function enqueue(
 
     const row: OutboxRow = { seq, name, args: stored, at: deps.now() }
     if (online) row.online = true
+    if (online && flags.tab !== undefined) row.tab = flags.tab
     await db.table('_outbox').add(row)
     return seq
   })

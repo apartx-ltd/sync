@@ -1,7 +1,8 @@
-import { withLock } from '../lock'
+import type Dexie from 'dexie'
+import { isHeld, withLock } from '../lock'
 import { SyncError, SyncRejected, type PushResponse, type Reason, type Transport } from '../protocol'
 import { timed } from '../replication/reconcile'
-import { withTruth, type OutboxRow, type RejectedRow, type WriteDeps } from './overlay'
+import { withTruth, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './overlay'
 
 export type PushContext = {
   write: WriteDeps
@@ -12,15 +13,7 @@ export type PushContext = {
   /** Server errors a row may get before it is rejected as `server_error`. */
   attempts: number
   isClosed(): boolean
-  /** Receives the outcome of an online row that is not a cancel. */
-  settled?(seq: number, outcome: RowOutcome): void
 }
-
-/**
- * How an online row ended: run by the server, rejected for good, or unknown (the push stopped at it,
- * so the row became a cancel).
- */
-export type RowOutcome = { ok: true } | { rejected: SyncRejected } | { unknown: unknown }
 
 export type PushResult = {
   sent: number
@@ -58,11 +51,60 @@ async function reject(write: WriteDeps, seq: number, reason: Reason): Promise<vo
   )
 }
 
-/** Takes a row off the queue. Online and cancel rows have no local effect; any other is rebased away. */
-async function drop(write: WriteDeps, row: OutboxRow): Promise<void> {
-  const { db } = write
-  if (row.online || row.cancel) return db.table('_outbox').delete(row.seq)
-  await withTruth(db, write, ['_outbox'], async () => {}, { drop: [row.seq] })
+/** The lock an instance holds for its lifetime; an online row's owner is alive while it is held. */
+export function tabLock(dbName: string, tab: string): string {
+  return `apartx-sync:${dbName}:tab:${tab}`
+}
+
+/** Whether a row still waits for the server: unsent and either without an outcome or with a cancel to send. */
+export function isUnsent(row: OutboxRow): boolean {
+  return !row.sent && (row.cancel === true || row.outcome === undefined)
+}
+
+/**
+ * Online rows whose owner is gone (its tab lock is free) have nobody to tell: an unsent one without an
+ * outcome is cancelled; one with an outcome is deleted, or, while its cancel is still to be sent, marked
+ * settled so it goes once the cancel is answered. Settled rows without a cancel to send are deleted.
+ */
+export async function claimOrphans(db: Dexie): Promise<void> {
+  const rows = (await db.table('_outbox').filter((r: OutboxRow) => r.online === true).toArray()) as OutboxRow[]
+  const orphans = new Set<number>()
+  for (const row of rows) {
+    if (row.settled && !row.cancel) orphans.add(row.seq)
+    else if (row.tab === undefined || !(await isHeld(tabLock(db.name, row.tab)))) orphans.add(row.seq)
+  }
+  if (orphans.size === 0) return
+  await db
+    .table('_outbox')
+    .where('seq')
+    .anyOf([...orphans])
+    .modify((row: OutboxRow, ref: { value?: OutboxRow }) => {
+      if (row.settled && !row.cancel) return void delete ref.value
+      if (row.sent) return
+      if (row.outcome === undefined) {
+        row.cancel = true
+        row.outcome = { unknown: true }
+      }
+      if (row.cancel) row.settled = true
+      else delete ref.value
+    })
+}
+
+/** Writes the outcome of an online row; a stop makes it a cancel. */
+function record(write: WriteDeps, row: OutboxRow, outcome: OnlineOutcome, patch: Partial<OutboxRow> = {}): Promise<unknown> {
+  return write.db.table('_outbox').update(row.seq, { ...patch, outcome })
+}
+
+/** A cancel was answered: the row goes if its owner already settled it; otherwise only the cancel goes. */
+function cancelDone(write: WriteDeps, seq: number): Promise<unknown> {
+  return write.db
+    .table('_outbox')
+    .where('seq')
+    .equals(seq)
+    .modify((row: OutboxRow, ref: { value?: OutboxRow }) => {
+      if (row.settled) delete ref.value
+      else delete row.cancel
+    })
 }
 
 /**
@@ -71,10 +113,11 @@ async function drop(write: WriteDeps, row: OutboxRow): Promise<void> {
  * sent it. Rejected rows move to `_rejected` with their local effect removed; a row that gets `attempts`
  * server errors is rejected as `server_error`. Network failures and `unauthorized` leave the row as it is.
  *
- * Online rows never reach `_rejected`: a rejection deletes the row, and any stop at an online head marks
- * it `cancel` (its outcome is unknown); each end goes to `settled`. A cancel row goes with `cancel: true`
- * and is deleted on any answer: a cancellation, the earlier outcome or a rejection. A cancel row that
- * keeps failing on the server is deleted at the attempt limit.
+ * Online rows never reach `_rejected` and are never settled here: their end is written onto the row as
+ * `outcome` for the owning instance to read, whichever tab sent them. A stop at an online head makes it a
+ * cancel with an unknown outcome; a `network` or `unauthorized` stop marks the online rows behind it
+ * `offline` (they were never sent). A cancel row goes with `cancel: true`, is retried without a limit and
+ * loses its cancel on any answer. Orphaned online rows are claimed first (see `claimOrphans`).
  */
 export async function pushQueue(ctx: PushContext): Promise<PushResult> {
   const { write, transport } = ctx
@@ -83,9 +126,11 @@ export async function pushQueue(ctx: PushContext): Promise<PushResult> {
   const push = transport.push.bind(transport)
   return withLock(`apartx-sync:${db.name}:push`, async () => {
     let sent = 0
+    if (ctx.isClosed()) return { sent }
+    await claimOrphans(db)
     for (;;) {
       if (ctx.isClosed()) return { sent }
-      const row: OutboxRow | undefined = await db.table('_outbox').filter((r: OutboxRow) => !r.sent).first()
+      const row: OutboxRow | undefined = await db.table('_outbox').filter(isUnsent).first()
       if (!row) return { sent }
       if (ctx.isClosed()) return { sent }
       let answer: PushResponse
@@ -98,36 +143,55 @@ export async function pushQueue(ctx: PushContext): Promise<PushResult> {
         if (ctx.isClosed()) return { sent }
         const waiting = row.online === true && !row.cancel
         if (error instanceof SyncRejected) {
-          if (row.online || row.cancel) await drop(write, row)
+          if (row.cancel) await cancelDone(write, row.seq)
+          else if (waiting) await record(write, row, { rejected: error.reason })
           else await reject(write, row.seq, error.reason)
-          if (waiting) ctx.settled?.(row.seq, { rejected: error })
           continue
         }
         const network = isNetwork(error)
         const unauthorized = !network && (error as SyncError).code === 'unauthorized'
         const attempts = network || unauthorized ? row.attempts : (row.attempts ?? 0) + 1
-        if (waiting) {
-          await db.table('_outbox').update(row.seq, attempts === undefined ? { cancel: true } : { cancel: true, attempts })
-          ctx.settled?.(row.seq, { unknown: error })
+        if (waiting) await record(write, row, { unknown: true }, attempts === undefined ? { cancel: true } : { cancel: true, attempts })
+        if (network || unauthorized) {
+          await markOffline(write, row.seq)
+          return { sent, blocked: network ? 'network' : 'unauthorized', error }
         }
-        if (network) return { sent, blocked: 'network', error }
-        if (unauthorized) return { sent, blocked: 'unauthorized', error }
-        if (!waiting && attempts! >= ctx.attempts) {
-          if (row.cancel) await drop(write, row)
-          else await reject(write, row.seq, { code: 'server_error', message: (error as SyncError).message })
+        if (!waiting && !row.cancel && attempts! >= ctx.attempts) {
+          await reject(write, row.seq, { code: 'server_error', message: (error as SyncError).message })
           continue
         }
         if (!waiting) await db.table('_outbox').update(row.seq, { attempts })
         return { sent, blocked: 'retry', error }
       }
       if (ctx.isClosed()) return { sent }
-      if (row.cancel || 'cancelled' in answer) {
-        await drop(write, row)
+      if (row.cancel) {
+        await cancelDone(write, row.seq)
+        continue
+      }
+      if ('cancelled' in answer) {
+        const reason = { code: 'cancelled', message: 'cancelled by server' }
+        if (row.online) await record(write, row, { rejected: reason })
+        else await reject(write, row.seq, reason)
+        continue
+      }
+      if (row.online) {
+        await record(write, row, { ok: true })
+        sent++
         continue
       }
       await db.table('_outbox').update(row.seq, { sent: true })
       sent++
-      if (row.online) ctx.settled?.(row.seq, { ok: true })
     }
   })
+}
+
+/** Online rows behind a stopped head were never sent: they end as `offline`. */
+async function markOffline(write: WriteDeps, head: number): Promise<void> {
+  await write.db
+    .table('_outbox')
+    .where('seq')
+    .above(head)
+    .modify((row: OutboxRow) => {
+      if (row.online && !row.sent && !row.cancel && row.outcome === undefined) row.outcome = { offline: true }
+    })
 }

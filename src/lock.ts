@@ -18,3 +18,37 @@ export function withLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   })
   return run
 }
+
+type LockQuery = { query?(): Promise<{ held?: { name?: string }[]; pending?: { name?: string }[] }> }
+
+/** Names held by `holdLock` in this process. */
+const held = new Set<string>()
+
+/**
+ * Holds the lock `name` until the returned function is called: across tabs via `navigator.locks`
+ * (a request whose callback waits for the release), and always in this process.
+ */
+export function holdLock(name: string): () => void {
+  held.add(name)
+  const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks
+  let release = () => {}
+  if (locks) {
+    const until = new Promise<void>((resolve) => (release = resolve))
+    Promise.resolve()
+      .then(() => locks.request(name, () => until))
+      .catch(() => {})
+  }
+  return () => {
+    held.delete(name)
+    release()
+  }
+}
+
+/** Whether some holder (this process, or any tab via `navigator.locks.query`) holds or awaits `name`. */
+export async function isHeld(name: string): Promise<boolean> {
+  if (held.has(name)) return true
+  const locks = (globalThis as { navigator?: { locks?: LockQuery } }).navigator?.locks
+  if (!locks?.query) return false
+  const state = await locks.query()
+  return [...(state.held ?? []), ...(state.pending ?? [])].some((lock) => lock.name === name)
+}
