@@ -4,7 +4,7 @@ import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
 import { rebase, type WriteDeps } from '../write/overlay'
-import { ackedLimit, applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
+import { ackedLimit, applyResponse, claimStreams, liveAcked, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
   db: Dexie
@@ -114,7 +114,11 @@ export function runRound(
     if (ctx.write && ackedThrough !== undefined) {
       const acked = ackedThrough
       const clock = { now: ctx.now(), lease: ctx.scopeLease }
-      await rebase(ctx.write, { ackedThrough: () => ackedLimit(ctx.db, acked, clock) })
+      await ctx.db.table('_meta').put({ key: 'acked', value: acked })
+      await rebase(ctx.write, {
+        ackedThrough: () => ackedLimit(ctx.db, acked, clock),
+        limit: () => liveAcked(ctx.db, clock),
+      })
     }
     if (ctx.reconcileAfter === undefined) return { errors }
     const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)

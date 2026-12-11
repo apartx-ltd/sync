@@ -31,6 +31,12 @@ const mutations: Record<string, MutationDef<any>> = {
       await tx.notes.removeAsync(args.id)
     },
   }),
+  bump: defineMutation<{ id: string }>({
+    name: 'bump',
+    async apply(tx, args) {
+      await tx.notes.updateAsync(args.id, { $inc: { n: 1 } })
+    },
+  }),
   strict: defineMutation<{ id: string }>({
     name: 'strict',
     async apply(tx, args) {
@@ -281,7 +287,8 @@ describe('rebase in a round', () => {
     await enqueue(deps, 'rename', { id: 'a', title: 'new' })
     await markSent(deps.db, 1)
     const failed = resp([], { checkpoint: null, error: { code: 'invalid_scope', message: 'bad' } })
-    const result = await round(deps, [{ ackedThrough: 1, streams: [failed, resp([])] }], [s2, s1])
+    // s1 drains past the ack, so it redelivers a with the rename (a real server would).
+    const result = await round(deps, [{ ackedThrough: 1, streams: [failed, resp([doc('a', { title: 'new' })])] }], [s2, s1])
     expect(result.errors).toHaveLength(1)
     expect(await queued(deps.db)).toEqual([1])
     expect(await notes(deps.db)).toEqual([{ _id: 'a', title: 'new' }])
@@ -311,6 +318,75 @@ describe('rebase in a round', () => {
       { _id: 'a', title: 'A' },
       { _id: 'b', title: 'new', n: 1 },
     ])
+    deps.db.close()
+  })
+
+  /** Doc a (n = 1) in s1 and in s2, which another tab keeps live and has not drained since the ack. */
+  async function sharedDoc(deps: WriteDeps): Promise<void> {
+    await claimStreams(deps.db, [s2], 'other', clock)
+    await applyResponse(
+      deps.db,
+      [
+        { key: s1, gen: 0, response: resp([doc('a', { n: 1 })]) },
+        { key: s2, gen: 0, response: resp([doc('a', { n: 1 })]) },
+      ],
+      defs,
+      { ...clock, ackedThrough: 0 },
+      deps,
+    )
+  }
+
+  it('a sent bump is not replayed onto a doc a drained stream already delivered with it', async () => {
+    const deps = await setup()
+    await sharedDoc(deps)
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('a', { n: 2 })])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 2 }])
+    expect(await queued(deps.db)).toEqual([1])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s2])
+    expect(await queued(deps.db)).toEqual([])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 2 }])
+    deps.db.close()
+  })
+
+  it('an unsent bump after a confirmed one is replayed once: n + 1 over the server, never n + 2', async () => {
+    const deps = await setup()
+    await sharedDoc(deps)
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await enqueue(deps, 'bump', { id: 'a' })
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 3 }])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('a', { n: 2 })])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 3 }])
+    expect(await queued(deps.db)).toEqual([1, 2])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s2])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 3 }])
+    expect(await queued(deps.db)).toEqual([2])
+    deps.db.close()
+  })
+
+  it('a confirmed local insert no stream delivered stays shown until every live stream drained', async () => {
+    const deps = await setup()
+    await claimStreams(deps.db, [s2], 'other', clock)
+    await applyResponse(deps.db, [{ key: s2, gen: 0, response: resp([]) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    await enqueue(deps, 'add', { id: 'x', title: 'X' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'x', title: 'X' }])
+    expect(await queued(deps.db)).toEqual([1])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s2])
+    expect(await queued(deps.db)).toEqual([])
+    expect(await notes(deps.db)).toEqual([])
+    deps.db.close()
+  })
+
+  it('a reset in a response clears the stream acked', async () => {
+    const deps = await setup()
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([]) }], defs, { ...clock, ackedThrough: 3 }, deps)
+    expect((await readStreams(deps.db, [s1]))[0].acked).toBe(3)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([], { reset: true, hasMore: true }) }], defs, clock, deps)
+    expect((await readStreams(deps.db, [s1]))[0].acked).toBeUndefined()
     deps.db.close()
   })
 

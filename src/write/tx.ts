@@ -13,16 +13,19 @@ function clone<T>(value: T): T {
   }
 }
 
+/** Decides whether `flush` writes a buffered doc; may only await Dexie reads. */
+export type Keep = (collection: string, id: string) => boolean | Promise<boolean>
+
 /**
  * A mutation's view of the local tables: reads see the table plus the writes buffered so far, writes
- * stay in the buffer until `flush`. Must be created and flushed inside an open `rw` Dexie transaction
- * that covers every table.
+ * stay in the buffer until `flush`, which writes only the docs `keep` accepts (all without it). Must be
+ * created and flushed inside an open `rw` Dexie transaction that covers every table.
  */
 export function createTx(
   db: Dexie,
   defs: CollectionDef[],
   engine: QueryEngine,
-): { tx: MutationTx; flush(): Promise<Touched[]> } {
+): { tx: MutationTx; flush(keep?: Keep): Promise<Touched[]> } {
   /** collection → id → buffered doc, `null` for a removal. */
   const buffer = new Map<string, Map<string, Doc | null>>()
   const touched: Touched[] = []
@@ -106,8 +109,11 @@ export function createTx(
   const tx: MutationTx = Object.create(null)
   for (const def of defs) tx[def.name] = collectionTx(def.name)
 
-  async function flush(): Promise<Touched[]> {
+  async function flush(keep?: Keep): Promise<Touched[]> {
+    const flushed: Touched[] = []
     for (const { collection, id } of touched) {
+      if (keep && !(await keep(collection, id))) continue
+      flushed.push({ collection, id })
       const table = db.table(collection)
       const base = db.table('_base')
       if (!(await base.get([collection, id]))) {
@@ -117,7 +123,7 @@ export function createTx(
       if (doc) await table.put(doc)
       else await table.delete(id)
     }
-    return touched.map((t) => ({ ...t }))
+    return flushed
   }
 
   return { tx, flush }

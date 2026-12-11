@@ -165,7 +165,7 @@ export async function dropMembers(
     const rows = new StreamRows(db)
     for (const id of ids) await dropMember(db, rows, key, id, clock)
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }
 
 async function sweep(db: Dexie, rows: StreamRows, key: StreamKey, gen: number, clock: Clock): Promise<void> {
@@ -201,6 +201,19 @@ export async function ackedLimit(db: Dexie, ackedThrough: number, clock: Clock):
     .filter((row) => isLive(row, clock) && !row.dirty)
     .reduce((limit, row) => Math.min(limit, row.acked ?? 0), ackedThrough)
 }
+
+/**
+ * The `seq` every live, clean stream has drained past (a stream never drained counts as 0); with no
+ * live stream, the first `ackedThrough` of the last drained round (`_meta` `acked`). A sent mutation up
+ * to it left no doc on the server that no stream delivered.
+ */
+export async function liveAcked(db: Dexie, clock: Clock): Promise<number> {
+  const rows = ((await db.table('_streams').toArray()) as StreamRow[]).filter((row) => isLive(row, clock) && !row.dirty)
+  if (rows.length > 0) return Math.min(...rows.map((row) => row.acked ?? 0))
+  return ((await db.table('_meta').get('acked'))?.value as number | undefined) ?? 0
+}
+
+const truthOptions = (db: Dexie, clock: Clock) => ({ limit: () => liveAcked(db, clock) })
 
 export function markReset(db: Dexie, key: StreamKey): Promise<void> {
   return updateRow(db, key, resetRow)
@@ -257,7 +270,7 @@ export async function sweepLapsed(db: Dexie, clock: Clock, deps?: WriteDeps): Pr
       delete row.doubts
     }
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }
 
 async function settle(db: Dexie, rows: StreamRows, doubted: MemberRow, clock: Clock): Promise<void> {
@@ -342,6 +355,7 @@ export async function applyResponse(
       if (!entry.response.reset) continue
       row.gen += 1
       row.sweepPending = true
+      delete row.acked
     }
 
     const upserted = new Map<string, Set<string>>()
@@ -392,5 +406,5 @@ export async function applyResponse(
       row.sweepPending = false
     }
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }

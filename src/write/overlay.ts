@@ -78,6 +78,12 @@ export type RebaseOptions = {
   ackedThrough?: number | (() => Promise<number>)
   /** Further `seq`s to take off the queue. */
   drop?: number[]
+  /**
+   * The `seq` up to which a doc no stream holds counts as caught up with a sent mutation: the lowest
+   * `acked` of the live streams (see `liveAcked` in the store). Called inside the transaction, only when
+   * needed. Without it, the `_meta` value `acked` (the last drained round's first `ackedThrough`) is used.
+   */
+  limit?: () => Promise<number>
 }
 
 /** Seqs whose failed replay was already reported, per write instance. */
@@ -127,6 +133,7 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
   const gone = new Set(rows.filter((row) => drop.has(row.seq) || (row.sent === true && row.seq <= acked)).map((row) => row.seq))
   if (gone.size > 0) await outbox.bulkDelete([...gone])
 
+  const caughtUp = caughtUpCheck(deps.db, o)
   // `_outbox` is keyed by seq, so `toArray` is already in seq order.
   for (const row of rows) {
     if (gone.has(row.seq) || row.online || row.cancel) continue
@@ -139,7 +146,36 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
       warnReplay(deps, row, error)
       continue
     }
-    await flush()
+    // A sent mutation still queued is not replayed onto docs whose server version already holds its effect.
+    await flush(row.sent ? async (collection, id) => !(await caughtUp(row.seq, collection, id)) : undefined)
+  }
+}
+
+/**
+ * Whether the server version of a doc already contains the effect of the sent mutation `seq`: some
+ * stream holding the doc drained since the server acknowledged it (a later delivery by any stream is
+ * newer still). A doc no stream holds is caught up once every live stream has drained since then
+ * (`o.limit`): had the mutation left it on the server, a stream would have delivered it.
+ * Dexie reads only, results cached for one replay.
+ */
+function caughtUpCheck(db: Dexie, o: RebaseOptions): (seq: number, collection: string, id: string) => Promise<boolean> {
+  const acked = new Map<string, number | undefined>()
+  let limit: number | undefined
+  return async (seq, collection, id) => {
+    const members = (await db.table('_members').where('[collection+id]').equals([collection, id]).toArray()) as {
+      scope: string
+    }[]
+    if (members.length > 0) {
+      for (const { scope } of members) {
+        // The stream row key, as `streamId` in the store builds it (membership rows store '' for no scope).
+        const key = `${collection}|${scope}`
+        if (!acked.has(key)) acked.set(key, (await db.table('_streams').get(key))?.acked)
+        if ((acked.get(key) ?? 0) >= seq) return true
+      }
+      return false
+    }
+    limit ??= o.limit ? await o.limit() : (((await db.table('_meta').get('acked'))?.value as number | undefined) ?? 0)
+    return seq <= limit
   }
 }
 
