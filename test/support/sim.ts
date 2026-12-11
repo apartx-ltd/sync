@@ -11,7 +11,7 @@
 import { appendFileSync } from 'node:fs'
 import Dexie from 'dexie'
 import { createSync, type Sync } from '../../src/create-sync'
-import { SyncError, SyncRejected, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
+import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
 import { createSyncServer, memoryJournal, type Journal, type Outcome, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
@@ -108,7 +108,7 @@ class Violation extends Error {}
 // The simulation
 
 type Gated = ReturnType<typeof inProcessTransport<Ctx>>
-type Parked = { transport: Gated; id: number; op: string; stamp: number; client: number; label: string; seq?: number }
+type Parked = { transport: Gated; id: number; op: string; stamp: number; client: number; tab: string; label: string; seq?: number }
 type AnySync = Sync<{ notes: typeof notesDef }, typeof clientMutations>
 
 type Tab = {
@@ -137,8 +137,6 @@ type Client = {
   last: Snapshot | null
   /** The R6b limits (value → where it comes from) the library may have last rebased with; see `checkStep`. */
   candidates: Map<number, string> | null
-  /** The limits as of the previous check. */
-  lastLimits: Map<number, string> | null
 }
 
 type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number }
@@ -172,6 +170,9 @@ export async function runSim(o: SimOptions): Promise<SimResult> {
   }
 }
 
+/** The doc ids a mutation's args name. */
+const idsOf = (a: Args): string[] => [a?.id, a?.doc?._id].filter((id): id is string => typeof id === 'string')
+
 class Simulation {
   rand: () => number
   clients: Client[] = []
@@ -185,6 +186,8 @@ class Simulation {
   lostResponses = new Set<string>()
   /** Client databases whose `_base` was written since the last check (from Dexie's `storagemutated`). */
   rebased = new Set<string>()
+  /** `client|meta` and `client|live@tab`: which rebases the current step can have run (see `limitsOf`). */
+  rebaseKinds = new Set<string>()
   /** The step only queued mutations locally (mutate, retry): its `_base` writes are no rebase. */
   localOnly = false
   onMutated = (parts: Record<string, unknown>) => {
@@ -356,7 +359,7 @@ class Simulation {
 
   // ---- clients and tabs ----
 
-  makeTransport(client: Client): Gated {
+  makeTransport(client: Client, tab: Tab): Gated {
     const t = inProcessTransport<Ctx>(this.simServer, { owner: client.owner })
     t.hold()
     const track = <T>(op: string, label: string, call: () => Promise<T>, seq?: number): Promise<T> => {
@@ -364,7 +367,7 @@ class Simulation {
       const promise = call()
       for (const p of t.pending()) {
         if (before.has(p.id)) continue
-        this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, label, seq })
+        this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, tab: tab.label, label, seq })
       }
       return promise
     }
@@ -398,12 +401,14 @@ class Simulation {
     }
     t.push = (req: PushRequest): Promise<PushResponse> =>
       track('push', `push #${req.seq} ${req.name}${req.cancel ? ' cancel' : ''}`, () => push(req), req.seq)
+    const digest = t.digest!.bind(t)
+    t.digest = (req: DigestRequest): Promise<DigestResponse> => track('digest', `digest ${req.scope}`, () => digest(req))
     return t
   }
 
   openTab(client: Client, tab: Tab): void {
     tab.instance++
-    tab.transport = this.makeTransport(client)
+    tab.transport = this.makeTransport(client, tab)
     const sync = createSync({
       name: client.name,
       collections: { notes: notesDef },
@@ -420,7 +425,10 @@ class Simulation {
     // Opening takes the round lock, which a parked round of another instance may hold for a while.
     sync.ready.then(
       () => {
-        if (tab.sync === sync) tab.ready = true
+        if (tab.sync !== sync) return
+        tab.ready = true
+        // Opening rebases a non-empty queue with `_meta` `acked`.
+        this.rebaseKinds.add(`${client.name}|meta`)
       },
       () => {},
     )
@@ -450,7 +458,6 @@ class Simulation {
         online: [],
         last: null,
         candidates: null,
-        lastLimits: null,
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -509,37 +516,61 @@ class Simulation {
 
   // ---- invariants after every step ----
 
-  /** The R6b limits a rebase would use now: `_meta` `acked` (pusher writes, open) and `liveAcked` at each tab's clock. */
-  limitsOf(client: Client, s: Snapshot): Map<number, string> {
+  /**
+   * The R6b limits the rebases of the step just checked may have used, from the state after it: `_meta` `acked`
+   * for pusher writes and opening, `liveAcked` at the clock of the tab whose round got an answer, and for a
+   * reconciliation's answer `liveAcked` from the state before the step (see `release`). A round start sweeps lapsed doubts with `liveAcked` too, so a stream in doubt before the step
+   * admits `liveAcked` at every tab's clock.
+   */
+  limitsOf(client: Client, s: Snapshot, before: Snapshot | null): Map<number, string> {
     const limits = new Map<number, string>()
-    limits.set((s.meta.get('acked') as number | undefined) ?? 0, 'meta')
+    const add = (limit: number, from: string) => limits.has(limit) || limits.set(limit, from)
+    if (this.rebaseKinds.has(`${client.name}|meta`)) add((s.meta.get('acked') as number | undefined) ?? 0, 'meta')
+    const sweep = before?.streams.some((r) => r.doubts) ?? false
     for (const tab of client.tabs) {
-      const limit = liveAckedAt(s, tab.clock.t)
-      if (!limits.has(limit)) limits.set(limit, `liveAcked@${tab.label}`)
+      if (sweep || this.rebaseKinds.has(`${client.name}|live@${tab.label}`)) add(liveAckedAt(s, tab.clock.t), `liveAcked@${tab.label}`)
+      if (before && this.rebaseKinds.has(`${client.name}|before@${tab.label}`)) {
+        add(liveAckedAt(before, tab.clock.t), `liveAcked-before@${tab.label}`)
+      }
     }
     return limits
   }
 
   /**
-   * The limit for docs no stream holds depends on the state when the library last rebased, and clocks and
-   * leases move without a rebase. So the candidates are re-taken only after a step in which the client's
-   * `_base` was rewritten (every rebase clears it), from the states just before and after that step. A local
-   * mutate also writes `_base` but rebases nothing, so mutate and retry steps keep the candidates.
+   * The limit for docs no stream holds is the one the library last rebased with, and clocks and leases move
+   * without a rebase. So the candidates change only after a step in which the client's `_base` was rewritten
+   * (every rebase clears it), and are then the limits of the rebases that step can have run (`limitsOf`). A local mutate also writes `_base` but rebases nothing, so mutate and retry steps keep
+   * the candidates.
    */
   async checkStep(): Promise<void> {
     for (const client of this.clients) {
+      const before = client.last
       const s = await this.snapshot(client)
+      for (const r of s.streams) {
+        const was = before?.streams.find((b) => b.key === r.key)
+        if (!was || (r.gen ?? 0) <= (was.gen ?? 0)) continue
+        this.count('streamReset')
+        // `resetRow` forgets `acked` without a rebase: a sent row the stream had drained, on a doc it still holds.
+        const scope = r.key.slice('notes|'.length)
+        const held = new Set(s.members.filter((m) => m.scope === scope).map((m) => m.id))
+        const drained = s.outbox.filter((o) => o.sent && o.seq <= (was.acked ?? 0) && idsOf(o.args as Args).some((id) => held.has(id)))
+        if (drained.length > 0) this.count('resetWithDrainedHeld')
+      }
       client.last = s
       if (!client.clientId) client.clientId = (s.meta.get('clientId') as string | undefined) ?? null
-      const limits = this.limitsOf(client, s)
-      if (!client.candidates) client.candidates = limits
-      else if (this.rebased.has(client.name) && !this.localOnly) client.candidates = new Map([...client.lastLimits!, ...limits])
-      client.lastLimits = limits
+      if (!client.candidates) {
+        client.candidates = new Map([[(s.meta.get('acked') as number | undefined) ?? 0, 'meta']])
+      } else if (this.rebased.has(client.name) && !this.localOnly) {
+        const limits = this.limitsOf(client, s, before)
+        if (limits.size === 0) throw new Violation(`I1 ${client.name}: a rebase in a step that runs none (${this.steps.at(-1)})`)
+        client.candidates = limits
+      }
       await this.checkI1(client, s)
       this.checkI2(client, s)
       this.checkI3(client, s)
     }
     this.rebased.clear()
+    this.rebaseKinds.clear()
     this.localOnly = false
   }
 
@@ -572,6 +603,7 @@ class Simulation {
       `  members: ${canon(s.members.filter((m) => m.id === id))}`,
       `  streams: ${canon(s.streams.map((r) => ({ key: r.key, acked: r.acked, checkpoint: r.checkpoint, leases: r.leases, dirty: r.dirty })))}`,
       `  meta acked: ${String(s.meta.get('acked'))}`,
+      `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
     ].join('\n')
   }
 
@@ -630,6 +662,7 @@ class Simulation {
       [4, () => this.stepScopes()],
       [3, () => this.stepCloseOrOpen()],
       [3, () => this.stepClock()],
+      [3, () => this.stepResync()],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
@@ -815,6 +848,12 @@ class Simulation {
       if (how === 'drop-response') this.lostResponses.add(key)
       else if (how === 'deliver' && this.lostResponses.has(key)) this.count('repeatAfterLostResponse')
     }
+    // Which limit a rebase in this step may use: a push answer rebases in the pusher (`_meta` `acked`), a pull
+    // answer in the round of that tab (`liveAcked` at its clock, with the drain it applies). A digest answer
+    // drops ghosts in the reconciliation, which runs before the round it precedes claims its leases: that
+    // rebase sees the stream rows as they were before the step.
+    const name = this.clients[p.client].name
+    if (how === 'deliver') this.rebaseKinds.add(p.op === 'push' ? `${name}|meta` : `${name}|${p.op === 'digest' ? 'before' : 'live'}@${p.tab}`)
     this.serverClock.t += 10
     await p.transport.release(p.id, how)
     this.failNextHandler = false
@@ -844,6 +883,37 @@ class Simulation {
     }
     this.openTab(client, tab)
     this.note(`${tab.label} open (instance ${tab.instance})`)
+  }
+
+  /**
+   * `resync()` on a tab, half of the time after local storage lost a doc one of its active streams holds (doc and
+   * memberships gone, as after an eviction): the digest then misses an id and the stream is reset at once.
+   */
+  async stepResync(): Promise<void> {
+    const picked = this.randomTab(true)
+    if (!picked) return
+    const { client, tab } = picked
+    let lost = ''
+    if (this.chance(0.5) && client.last) {
+      const s = client.last
+      // Never a doc a queued mutation touches: its loss would change what R6b replays, not just the stored data.
+      const based = new Set([
+        ...s.base.map((b) => b.id),
+        ...s.outbox.flatMap((r) => idsOf(r.args as Args)),
+      ])
+      const held = s.members.filter((m) => tab.scopes.includes(m.scope) && !based.has(m.id)).map((m) => m.id)
+      if (held.length > 0) {
+        lost = this.pick([...new Set(held)].sort())
+        const db = client.inspector!
+        await db.transaction('rw', ['notes', '_members'], async () => {
+          await db.table('notes').delete(lost)
+          await db.table('_members').where('[collection+id]').equals(['notes', lost]).delete()
+        })
+        this.count('lostLocally')
+      }
+    }
+    tab.sync!.resync('notes').catch(() => {})
+    this.note(`${tab.label} resync${lost ? ` after losing ${lost} locally` : ''}`)
   }
 
   async stepClock(): Promise<void> {
@@ -895,6 +965,8 @@ class Simulation {
       }
       const oldest = [...this.parked].sort((a, b) => a.stamp - b.stamp)[0]
       await this.release(oldest, 'deliver')
+      await settle()
+      await this.checkStep()
     }
     throw new Violation('quiescence: too many requests')
   }
@@ -923,9 +995,18 @@ class Simulation {
     this.note('--- quiescence ---')
     for (const client of this.clients) for (const tab of client.tabs) if (!tab.sync) this.openTab(client, tab)
     await this.drive(Promise.all(this.clients.flatMap((c) => c.tabs.map((t) => t.sync!.ready))))
+    await this.checkStep()
     // Every lease stamped so far lapses: only the tabs that pull from now on hold streams.
     const t = Math.max(...this.clients.flatMap((c) => c.tabs.map((tab) => tab.clock.t))) + LEASE + 1
     for (const client of this.clients) for (const tab of client.tabs) tab.clock.t = t
+    await this.checkStep()
+    // Local losses (see `stepResync`) are repaired only by reconciliation, which the steps may have cut short.
+    for (const client of this.clients) {
+      for (const tab of client.tabs) {
+        await this.drive(tab.sync!.resync('notes').catch(() => {}))
+        await this.checkStep()
+      }
+    }
     let previous = ''
     let stable = 0
     for (let round = 0; round < 40 && stable < 2; round++) {
