@@ -1,0 +1,91 @@
+import { isDeepStrictEqual } from 'node:util'
+import { SyncError, type Doc } from '../protocol'
+import type { TrackedTarget } from './tracked'
+
+/** The rules of `tracked()` as steps an application's own write layer calls around its driver calls. */
+export interface WriteHooks {
+  /** Fields an update or delete must read before writing: `_id`, the access field, the membership fields. */
+  readonly projection: Record<string, 1>
+  /** The doc to insert, with `updatedAt` stamped (a caller's value is overwritten). Throws `bad_request` on a non-string `_id`. */
+  insert(doc: Doc): Doc
+  /** The modifier with `updatedAt` added to `$set`. Throws on a replacement or pipeline update. */
+  update(modifier: Record<string, unknown>): Record<string, unknown>
+  /** After an insert: signals the doc's access key. */
+  inserted(doc: Doc): void
+  /** After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access key or a membership, signals every key touched. */
+  updated(before: Doc[], after: Doc[]): Promise<void>
+  /** After a delete: logs removals, signals. */
+  removed(docs: Doc[]): Promise<void>
+}
+
+export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
+  const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
+  const projection: Record<string, 1> = { _id: 1 }
+  for (const f of [accessField, ...membershipFields]) if (f) projection[f] = 1
+
+  const keyOf = (doc: Record<string, unknown> | null | undefined): string | undefined => {
+    const v = accessField ? doc?.[accessField] : undefined
+    return v === undefined || v === null ? undefined : String(v)
+  }
+
+  const emit = (docs: Record<string, unknown>[]) => {
+    if (!o.signal) return
+    const keys = [...new Set(docs.map(keyOf).filter((k): k is string => k !== undefined))]
+    if (keys.length > 0) o.signal(keys)
+  }
+
+  const log = async (entries: { id: string; access: string }[]) => {
+    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries)
+  }
+
+  return {
+    projection,
+
+    insert(doc) {
+      if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
+      return { ...doc, [updatedAt]: new Date(now()) }
+    },
+
+    update(modifier) {
+      if (Array.isArray(modifier)) throw new Error('operator update required')
+      const keys = Object.keys(modifier)
+      if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
+      const set = modifier.$set as Record<string, unknown> | undefined
+      return { ...modifier, $set: { ...set, [updatedAt]: new Date(now()) } }
+    },
+
+    inserted(doc) {
+      emit([doc])
+    },
+
+    async updated(before, after) {
+      if (!accessField) return
+      const byId = new Map(after.map((d) => [d._id, d]))
+      const moved: { id: string; access: string }[] = []
+      const touched: Doc[] = []
+      for (const b of before) {
+        const a = byId.get(b._id)
+        touched.push(b)
+        if (a) touched.push(a)
+        const access = keyOf(b)
+        if (access === undefined || !a) continue
+        if ([accessField, ...membershipFields].some((f) => !isDeepStrictEqual(b[f], a[f]))) {
+          moved.push({ id: String(b._id), access })
+        }
+      }
+      await log(moved)
+      emit(touched)
+    },
+
+    async removed(docs) {
+      if (!accessField) return
+      await log(
+        docs.flatMap((d) => {
+          const access = keyOf(d)
+          return access === undefined ? [] : [{ id: String(d._id), access }]
+        }),
+      )
+      emit(docs)
+    },
+  }
+}
