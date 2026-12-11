@@ -109,6 +109,16 @@ export function serverEffect(docs: Map<string, Note>, owner: string, name: strin
   }
 }
 
+/**
+ * What an online mutation's handler answers, from the docs as its effect left them: depends on the `seq`, on the
+ * doc and on the server clock, so running the handler again would answer differently. `undefined`: no result.
+ */
+export function serverResult(docs: Map<string, Note>, owner: string, name: string, a: Args, at: { seq: number; now: number }): unknown {
+  if (name !== 'claim') return undefined
+  const d = docs.get(a.id)
+  return { seq: at.seq, owner, n: d && d.owner === owner ? d.n : null, at: new Date(at.now) }
+}
+
 /** memorySource's CRUD rules, as a model: what an `ok` CRUD outcome must have done. */
 export function serverCrud(docs: Map<string, Note>, owner: string, name: string, a: Args): void {
   const forbidden = () => new SyncRejected({ code: 'forbidden', message: 'forbidden' })

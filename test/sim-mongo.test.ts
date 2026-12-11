@@ -59,7 +59,7 @@ describe('sync simulator on MongoDB', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler']
+    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite']
     // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
     if (scale > 0) floors.push('ackCapped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)

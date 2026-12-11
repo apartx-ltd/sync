@@ -40,6 +40,11 @@ describe('sync simulator', () => {
     it('an ack one short shows an effect twice and fails the table check', async () => {
       await expect(runSim({ ...o, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
     }, timeout)
+
+    it('Q6 catches a result that is not the recorded one', async () => {
+      // Needs an online mutation that ends ok, which seed 7 does not meet.
+      await expect(runSim({ ...o, seed: 12, breakage: 'fresh-result' })).rejects.toThrow(/Q6/)
+    }, timeout)
   })
 
   it('is deterministic for a seed', async () => {
