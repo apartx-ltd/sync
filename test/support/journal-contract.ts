@@ -2,11 +2,14 @@ import { describe, it, expect } from 'vitest'
 import type { Journal } from '../../src/server/index'
 
 export type JournalHarness = Journal & { advance(ms: number): void }
-/** `keep` and `runTimeout` are the defaults of the journal under test: 100 and 60_000. */
-export const KEEP = 100
-export const RUN_TIMEOUT = 60_000
+/** `keep` and `runTimeout` must be the values the journal under test was built with. */
+export type JournalSettings = { keep: number; runTimeout: number }
 
-export function describeJournalContract(name: string, make: () => Promise<JournalHarness>): void {
+export function describeJournalContract(
+  name: string,
+  make: () => Promise<JournalHarness>,
+  { keep: KEEP, runTimeout: RUN_TIMEOUT }: JournalSettings,
+): void {
   describe(`journal contract: ${name}`, () => {
     it('claims a new seq, reports busy until finished, then done', async () => {
       const j = await make()
@@ -48,14 +51,39 @@ export function describeJournalContract(name: string, make: () => Promise<Journa
       expect(await j.begin('c', 'o', 1)).toEqual({ state: 'done', outcome: { cancelled: true } })
     })
 
-    it('evicts an outcome after keep + 1 later mutations, answering done with null', async () => {
+    it('keeps the newest keep outcomes: the first is evicted after keep + 1 finishes, the second stays', async () => {
       const j = await make()
-      for (let seq = 1; seq <= KEEP + 2; seq++) {
+      for (let seq = 1; seq <= KEEP + 1; seq++) {
         expect(await j.begin('c', 'o', seq)).toEqual({ state: 'run' })
-        await j.finish('c', seq, { ok: true })
+        await j.finish('c', seq, seq === 2 ? { cancelled: true } : { ok: true })
       }
       expect(await j.begin('c', 'o', 1)).toEqual({ state: 'done', outcome: null })
-      expect(await j.begin('c', 'o', 3)).toEqual({ state: 'done', outcome: { ok: true } })
+      expect(await j.begin('c', 'o', 2)).toEqual({ state: 'done', outcome: { cancelled: true } })
+      expect(await j.lastSeq('c', 'o')).toBe(KEEP + 1)
+    })
+
+    it('ignores finish for an unknown client', async () => {
+      const j = await make()
+      await j.finish('ghost', 1, { ok: true })
+      expect(await j.lastSeq('ghost', 'o')).toBe(0)
+      expect(await j.begin('ghost', 'o', 1)).toEqual({ state: 'run' })
+    })
+
+    it('keeps the first outcome of a seq finished twice', async () => {
+      const j = await make()
+      await j.begin('c', 'o', 1)
+      await j.finish('c', 1, { ok: true })
+      await j.finish('c', 1, { cancelled: true })
+      expect(await j.begin('c', 'o', 1)).toEqual({ state: 'done', outcome: { ok: true } })
+    })
+
+    it('never moves lastSeq backwards', async () => {
+      const j = await make()
+      await j.begin('c', 'o', 5)
+      await j.finish('c', 5, { ok: true })
+      await j.finish('c', 3, { ok: true })
+      expect(await j.lastSeq('c', 'o')).toBe(5)
+      expect(await j.begin('c', 'o', 5)).toEqual({ state: 'done', outcome: { ok: true } })
     })
 
     it('release frees the claim and keeps lastSeq', async () => {

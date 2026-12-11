@@ -65,9 +65,14 @@ export function memoryJournal(o: { keep?: number; runTimeout?: number; now?(): n
     async finish(clientId, seq, outcome) {
       const c = clients.get(clientId)
       if (!c) return
+      if (seq <= c.lastSeq) {
+        // Already finished: the first outcome stays and lastSeq never moves backwards.
+        c.claims.delete(seq)
+        return
+      }
       c.outcomes.set(seq, outcome)
       c.claims.delete(seq)
-      c.lastSeq = Math.max(c.lastSeq, seq)
+      c.lastSeq = seq
       // Keys are inserted in finish order, so the first ones are the oldest.
       while (c.outcomes.size > keep) c.outcomes.delete(c.outcomes.keys().next().value as number)
     },
