@@ -1,6 +1,6 @@
 import type { Reason } from '../protocol'
 
-/** `result` is the handler's value as an `encode` string (opaque to a journal); `tooLarge`: it exceeded `limits.result`. */
+/** `result` is the handler's value as an `encode` string (opaque to a journal); `tooLarge`: the result was not stored: longer than `limits.result` or not encodable. */
 export type Outcome = { ok: true; result?: string; tooLarge?: true } | { rejected: Reason } | { cancelled: true }
 
 export type Begin =

@@ -320,9 +320,18 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       // Only an online push has a caller waiting for the value; `undefined` means no result.
       let outcome: Outcome = { ok: true }
       if (req.online === true && value !== undefined) {
-        const encoded = encode(value)
-        if (encoded.length > maxResult) {
+        let encoded: unknown
+        let failure: unknown
+        try {
+          encoded = encode(value)
+        } catch (err) {
+          failure = err
+        }
+        if (typeof encoded !== 'string') {
           // The effect stands: record it as done and tell the caller the value is missing.
+          outcome = { ok: true, tooLarge: true }
+          onError(new Error(`result of ${name} could not be encoded`, { cause: failure }), {})
+        } else if (encoded.length > maxResult) {
           outcome = { ok: true, tooLarge: true }
           onError(new Error(`result of ${name} is longer than ${maxResult}`), {})
         } else {

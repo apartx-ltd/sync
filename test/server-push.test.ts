@@ -575,6 +575,19 @@ describe('inProcessTransport push and gates', () => {
       expect(run).toHaveBeenCalledTimes(1)
     })
 
+    it.each([
+      ['a BigInt', () => 1n],
+      ['a cyclic object', () => { const o: Record<string, unknown> = {}; o.self = o; return o }],
+      ['a function', () => () => 1],
+    ])('records an unencodable result (%s) as ok with tooLarge', async (_label, value) => {
+      const onError = vi.fn()
+      const { server, run } = withHandler(value, { onError })
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+
     it('keeps a result of exactly limits.result characters', async () => {
       const { server } = withHandler(() => 'abc', { limits: { result: 5 } })
       expect(await server.push(u1, r(1))).toEqual({ ok: true, result: 'abc' })
