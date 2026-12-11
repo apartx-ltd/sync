@@ -1,0 +1,262 @@
+import { describe, expect, it } from 'vitest'
+import { mongoRemovals, type RemovalCursor } from '../src/server-mongo/removals'
+import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
+import { useMongo } from './support/mongo'
+
+const freshDb = useMongo()
+
+function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 }) {
+  const db = freshDb()
+  const removals = mongoRemovals(db, { now: () => t.now })
+  const collection = db.collection('notes')
+  const target: TrackedTarget = {
+    options: {
+      collection,
+      accessField: 'scope',
+      updatedAt: 'updatedAt',
+      membershipFields: ['archived'],
+      removals,
+      now: () => t.now,
+      ...over,
+    },
+  }
+  return { db, removals, collection, target, t }
+}
+
+describe('mongoRemovals', () => {
+  const read = (r: ReturnType<typeof mongoRemovals>, access: string[], after: RemovalCursor | null, untilMs = 10_000, limit = 10) =>
+    r.read('notes', access, { after, untilMs, limit })
+
+  it('rejects ttlDays below 2, since a source resets streams older than ttlDays - 1 days', () => {
+    const db = freshDb()
+    for (const ttlDays of [1, 1.5, 0, -1]) {
+      expect(() => mongoRemovals(db, { ttlDays })).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request' }))
+    }
+    expect(mongoRemovals(db, { ttlDays: 2 }).ttlDays).toBe(2)
+  })
+
+  it('record + read returns ids for matching access after the cursor, oldest first', async () => {
+    const t = { now: 1_000 }
+    const { removals } = setup({}, t)
+    await removals.record('notes', [{ id: 'a', access: 'p1' }])
+    t.now = 2_000
+    await removals.record('notes', [{ id: 'b', access: 'p1' }, { id: 'a', access: 'p1' }])
+    const all = await read(removals, ['p1'], null)
+    expect(all.ids).toEqual(['a', 'b'])
+    expect(all.more).toBe(false)
+    expect(all.next).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
+    const some = await read(removals, ['p1'], null, 10_000, 1)
+    expect(some).toMatchObject({ ids: ['a'], more: true })
+    expect(some.next?.at).toBe(1_000)
+    expect((await read(removals, ['p1'], some.next)).ids).toEqual(['b', 'a'])
+  })
+
+  it('read never returns events of another access value or collection', async () => {
+    const { removals } = setup()
+    await removals.record('notes', [{ id: 'a', access: 'p1' }, { id: 'b', access: 'p2' }])
+    await removals.record('tasks', [{ id: 'c', access: 'p1' }])
+    expect((await read(removals, ['p1'], null)).ids).toEqual(['a'])
+    expect((await read(removals, ['p1', 'p2'], null)).ids.sort()).toEqual(['a', 'b'])
+    expect((await read(removals, [], null)).ids).toEqual([])
+  })
+
+  it('drains more than limit events sharing one timestamp without repeats or looping', async () => {
+    const { removals } = setup()
+    await removals.record('notes', [{ id: 'a', access: 'p' }, { id: 'b', access: 'p' }, { id: 'c', access: 'p' }])
+    const seen: string[] = []
+    let after: RemovalCursor | null = null
+    for (let i = 0; i < 5; i++) {
+      const r = await read(removals, ['p'], after, 10_000, 1)
+      seen.push(...r.ids)
+      after = r.next
+      if (!r.more) break
+    }
+    expect(seen).toEqual(['a', 'b', 'c'])
+    expect(after).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
+  })
+
+  it('does not return events newer than untilMs, a later read with a larger untilMs does', async () => {
+    const t = { now: 1_000 }
+    const { removals } = setup({}, t)
+    await removals.record('notes', [{ id: 'a', access: 'p' }])
+    t.now = 5_000
+    await removals.record('notes', [{ id: 'b', access: 'p' }])
+    const first = await read(removals, ['p'], null, 2_000)
+    expect(first.ids).toEqual(['a'])
+    expect(first.next?.at).toBe(2_000)
+    expect((await read(removals, ['p'], first.next, 6_000)).ids).toEqual(['b'])
+  })
+
+  it('an empty read keeps next when it is already ahead, advances it otherwise', async () => {
+    const { removals } = setup()
+    const ahead = { at: 9_000, id: 'ffffffffffffffffffffffff' }
+    expect((await read(removals, ['p'], ahead, 5_000)).next).toEqual(ahead)
+    expect((await read(removals, ['p'], null, 5_000)).next).toEqual({ at: 5_000, id: 'ffffffffffffffffffffffff' })
+  })
+
+  it('rejects a limit below 1 or non-integer', async () => {
+    const { removals } = setup()
+    await expect(read(removals, ['p'], null, 1, 0)).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(read(removals, ['p'], null, 1, 1.5)).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('rejects a malformed cursor or untilMs', async () => {
+    const { removals } = setup()
+    const id = 'ffffffffffffffffffffffff'
+    for (const after of [{ at: NaN, id }, { at: Infinity, id }, { at: 1, id: 'nope' }, { at: 1, id: 7 }] as RemovalCursor[]) {
+      await expect(read(removals, ['p'], after)).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    await expect(read(removals, ['p'], null, NaN)).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(read(removals, ['p'], null, Infinity)).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('ensureIndexes creates the lookup index and the TTL index', async () => {
+    const { db, removals } = setup()
+    await removals.ensureIndexes()
+    const idx = await db.collection('sync-removals').indexes()
+    expect(idx.find((i) => i.name === 'collection_1_access_1_at_1__id_1')).toBeTruthy()
+    expect(idx.find((i) => i.name === 'at_1')?.expireAfterSeconds).toBe(30 * 86400)
+  })
+})
+
+describe('tracked', () => {
+  const log = (db: ReturnType<typeof freshDb>) => db.collection('sync-removals').find().toArray()
+
+  it('deleteMany logs every removed doc with its access value', async () => {
+    const { db, collection, target } = setup()
+    await collection.insertMany([
+      { _id: 'a' as any, scope: 'p1' },
+      { _id: 'b' as any, scope: 'p2' },
+      { _id: 'c' as any, scope: 'p3' },
+    ])
+    const w = tracked(target)
+    expect(await w.deleteMany({ scope: { $in: ['p1', 'p2'] } })).toBe(2)
+    expect(await collection.countDocuments()).toBe(1)
+    const entries = (await log(db)).map((d) => [d.id, d.access, d.collection]).sort()
+    expect(entries).toEqual([['a', 'p1', 'notes'], ['b', 'p2', 'notes']])
+    expect(await w.deleteOne({ _id: 'c' as any })).toBe(1)
+    expect(await w.deleteOne({ _id: 'zzz' as any })).toBe(0)
+    expect(await log(db)).toHaveLength(3)
+  })
+
+  it('updateOne bumps updatedAt and logs only when access or a membership field changed', async () => {
+    const t = { now: 5_000 }
+    const { db, collection, target } = setup({}, t)
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', title: 'x', archived: false })
+    const w = tracked(target)
+    expect(await w.updateOne({ _id: 'a' as any }, { $set: { title: 'y' } })).toBe(1)
+    expect((await collection.findOne({ _id: 'a' as any }))?.updatedAt).toEqual(new Date(5_000))
+    expect(await log(db)).toHaveLength(0)
+
+    t.now = 6_000
+    await w.updateOne({ _id: 'a' as any }, { $set: { scope: 'p2' } })
+    expect((await collection.findOne({ _id: 'a' as any }))?.updatedAt).toEqual(new Date(6_000))
+    const entries = await log(db)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ id: 'a', access: 'p1', collection: 'notes' })
+
+    await w.updateOne({ _id: 'a' as any }, { $set: { archived: true } })
+    expect((await log(db)).map((d) => d.access)).toEqual(['p1', 'p2'])
+    expect(await w.updateOne({ _id: 'nope' as any }, { $set: { title: 'z' } })).toBe(0)
+  })
+
+  it('deleteMany logs only the docs actually deleted when one changed concurrently', async () => {
+    const { db, collection, target } = setup()
+    await collection.insertMany([
+      { _id: 'a' as any, scope: 'p1', kind: 'k' },
+      { _id: 'b' as any, scope: 'p1', kind: 'k' },
+    ])
+    // A concurrent writer changes b between tracked's read and its delete, so b no longer matches.
+    const racing = new Proxy(collection, {
+      get(c, key) {
+        if (key !== 'deleteMany') return Reflect.get(c, key)
+        return async (filter: object) => {
+          await c.updateOne({ _id: 'b' as any }, { $set: { kind: 'other' } })
+          return c.deleteMany(filter)
+        }
+      },
+    })
+    const w = tracked({ options: { ...target.options, collection: racing } })
+    expect(await w.deleteMany({ kind: 'k' })).toBe(1)
+    expect((await log(db)).map((d) => d.id)).toEqual(['a'])
+    expect((await collection.find().toArray()).map((d) => d._id)).toEqual(['b'])
+  })
+
+  it('detects a change of a Date-valued membership field, not an equal new Date', async () => {
+    const t = { now: 5_000 }
+    const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    const w = tracked(target)
+    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
+    expect(await log(db)).toHaveLength(0)
+    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(2_000) } })
+    expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+  })
+
+  it('updateMany handles a mix of changed and unchanged docs', async () => {
+    const { db, collection, target } = setup()
+    await collection.insertMany([
+      { _id: 'a' as any, scope: 'p1', kind: 'k', archived: false },
+      { _id: 'b' as any, scope: 'p2', kind: 'k', archived: true },
+      { _id: 'c' as any, scope: 'p1', kind: 'other', archived: false },
+    ])
+    const w = tracked(target)
+    expect(await w.updateMany({ kind: 'k' }, { $set: { archived: true } })).toBe(2)
+    const entries = await log(db)
+    expect(entries.map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+    expect((await collection.findOne({ _id: 'c' as any }))?.updatedAt).toBeUndefined()
+    expect((await collection.findOne({ _id: 'b' as any }))?.updatedAt).toBeInstanceOf(Date)
+  })
+
+  it('rejects pipeline and replacement updates', async () => {
+    const { collection, target } = setup()
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1' })
+    const w = tracked(target)
+    await expect(w.updateOne({}, [{ $set: { a: 1 } }] as any)).rejects.toThrow('operator update required')
+    await expect(w.updateMany({}, { scope: 'p2' } as any)).rejects.toThrow('operator update required')
+  })
+
+  it('signals the affected access keys once per call', async () => {
+    const { collection, target } = setup()
+    await collection.insertMany([
+      { _id: 'a' as any, scope: 'p1' },
+      { _id: 'b' as any, scope: 'p1' },
+      { _id: 'c' as any, scope: 'p2' },
+    ])
+    const calls: string[][] = []
+    const w = tracked(target, { signal: (k) => calls.push([...k].sort()) })
+    await w.updateMany({}, { $set: { scope: 'p3' } })
+    expect(calls).toEqual([['p1', 'p2', 'p3']])
+    await w.insertOne({ _id: 'd' as any, scope: 'p4' })
+    await w.deleteMany({ scope: 'p3' })
+    expect(calls).toEqual([['p1', 'p2', 'p3'], ['p4'], ['p3']])
+    await w.updateOne({ _id: 'nope' as any }, { $set: { x: 1 } })
+    await w.deleteMany({ _id: 'nope' as any })
+    expect(calls).toHaveLength(3)
+  })
+
+  it('applies the caller filter atomically and rejects a non-string _id', async () => {
+    const { collection, target } = setup()
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', n: 1 })
+    const w = tracked(target)
+    expect(await w.updateOne({ scope: 'p9' }, { $set: { n: 2 } })).toBe(0)
+    expect(await w.deleteOne({ scope: 'p9' })).toBe(0)
+    expect(await collection.countDocuments()).toBe(1)
+    await expect(w.insertOne({ scope: 'p1' })).rejects.toMatchObject({ code: 'bad_request' })
+  })
+
+  it('stamps updatedAt but writes no log without removals or accessField', async () => {
+    const a = setup({ removals: undefined })
+    await a.collection.insertOne({ _id: 'a' as any, scope: 'p1' })
+    await tracked(a.target).updateOne({}, { $set: { scope: 'p2' } })
+    await tracked(a.target).deleteOne({})
+    expect(await a.db.collection('sync-removals').countDocuments()).toBe(0)
+
+    const b = setup({ accessField: undefined })
+    await tracked(b.target).insertOne({ _id: 'a' as any, scope: 'p1' })
+    await tracked(b.target).updateMany({}, { $set: { scope: 'p2' } })
+    expect((await b.collection.findOne({}))?.updatedAt).toBeInstanceOf(Date)
+    await tracked(b.target).deleteMany({})
+    expect(await b.db.collection('sync-removals').countDocuments()).toBe(0)
+  })
+})
