@@ -216,7 +216,7 @@ describe('server.push', () => {
       },
     })
     await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'retry' })
-    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledTimes(2) // the classify failure and the handler error
     expect(await journal.running('c1', 'u1')).toBeUndefined()
     expect(await acked(server)).toBe(0)
   })
