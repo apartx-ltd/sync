@@ -1,8 +1,6 @@
 import { checkModifier, isPlainObject } from '../crud'
 import { SyncRejected } from '../protocol'
-import type { Source } from './index'
-
-type Handler<Ctx> = (ctx: Ctx, args: unknown) => Promise<void>
+import type { MutationHandler, Source } from './index'
 
 const badRequest = (message: string) => new SyncRejected({ code: 'bad_request', message })
 
@@ -19,8 +17,8 @@ const idOf = (args: unknown): string => {
 export function crudHandlers<Ctx>(
   sources: Record<string, Source<Ctx>>,
   changed: (collection: string, keys?: string[]) => void,
-): Record<string, Handler<Ctx>> {
-  const handlers: Record<string, Handler<Ctx>> = {}
+): Record<string, MutationHandler<Ctx>> {
+  const handlers: Record<string, MutationHandler<Ctx>> = {}
   for (const [collection, source] of Object.entries(sources)) {
     const write = source.write
     if (!write) continue

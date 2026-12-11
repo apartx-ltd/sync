@@ -18,7 +18,7 @@ export function canon(value: unknown): string {
 // The domain: notes owned by a user, each in one scope
 
 export type Note = Doc & { owner: string; scope: string; title: string; n: number }
-export type Ctx = { owner: string; god?: true; clientId?: string; seq?: number }
+export type Ctx = { owner: string; god?: true }
 
 export const SCOPES = ['a', 'b', 'c']
 export const LEASE = 400_000

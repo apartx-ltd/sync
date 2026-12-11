@@ -133,6 +133,39 @@ describe('server.push', () => {
     expect(add).toHaveBeenCalledTimes(1)
   })
 
+  it('passes { clientId, seq } of the push to the handler', async () => {
+    const seen: unknown[] = []
+    const { server } = setup({ mutations: { add: async (_ctx, _args, info) => void seen.push(info) } })
+    await server.push(u1, req(3))
+    expect(seen).toEqual([{ clientId: 'c1', seq: 3 }])
+  })
+
+  it('passes the same info to a repeat after a retry', async () => {
+    const seen: unknown[] = []
+    let first = true
+    const { server } = setup({
+      mutations: {
+        add: async (_ctx, _args, info) => {
+          seen.push(info)
+          if (first) {
+            first = false
+            throw new Error('boom')
+          }
+        },
+      },
+    })
+    await expect(server.push(u1, req(3))).rejects.toMatchObject({ code: 'retry' })
+    await server.push(u1, req(3))
+    expect(seen).toEqual([{ clientId: 'c1', seq: 3 }, { clientId: 'c1', seq: 3 }])
+  })
+
+  it('does not pass info of a cancel', async () => {
+    const seen: unknown[] = []
+    const { server } = setup({ mutations: { add: async (_ctx, _args, info) => void seen.push(info) } })
+    await server.push(u1, req(3, { cancel: true }))
+    expect(seen).toEqual([])
+  })
+
   it('cancels a seq that has not run without calling the handler, and repeats the cancellation', async () => {
     const { server, add } = setup()
     expect(await server.push(u1, req(1, { cancel: true }))).toEqual({ cancelled: true })

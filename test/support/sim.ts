@@ -13,7 +13,7 @@ import Dexie from 'dexie'
 import type { Collection, Db, Filter } from 'mongodb'
 import { createSync, type Sync } from '../../src/create-sync'
 import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
-import { createSyncServer, memoryJournal, type Journal, type Outcome, type Source, type SyncServer } from '../../src/server/index'
+import { createSyncServer, memoryJournal, type Journal, type MutationHandler, type Outcome, type Source, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, type MongoSource } from '../../src/server-mongo/index'
@@ -355,7 +355,7 @@ class Simulation {
   requests = new Map<string, { owner: string; name: string; args: Args }>()
   calls = new Map<string, number>()
   successes = new Map<string, number>()
-  handlers: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {}
+  handlers: Record<string, MutationHandler<Ctx>> = {}
   server!: SyncServer<Ctx>
   simServer!: SyncServer<Ctx>
 
@@ -455,7 +455,7 @@ class Simulation {
       },
     }
     const crud = crudHandlers<Ctx>({ notes: this.source }, () => {})
-    const own: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {}
+    const own: Record<string, MutationHandler<Ctx>> = {}
     for (const name of ['rename', 'bump', 'add', 'drop', 'move', 'strict', 'claim']) {
       own[name] = async (ctx, args) => {
         const docs = await this.serverDocs()
@@ -467,8 +467,8 @@ class Simulation {
       }
     }
     for (const [name, handler] of Object.entries({ ...crud, ...own })) {
-      this.handlers[name] = async (ctx, args) => {
-        const key = `${ctx.clientId}:${ctx.seq}`
+      this.handlers[name] = async (ctx, args, info) => {
+        const key = `${info.clientId}:${info.seq}`
         this.calls.set(key, (this.calls.get(key) ?? 0) + 1)
         if (this.failNextHandler) {
           this.failNextHandler = false
@@ -484,7 +484,7 @@ class Simulation {
         if (skew) this.count('skewedHandler')
         this.serverClock.t -= skew
         try {
-          await handler(ctx, args)
+          await handler(ctx, args, info)
         } finally {
           this.serverClock.t += skew
           this.recordDiff(before, await this.serverDocs())
@@ -515,7 +515,6 @@ class Simulation {
       digest: (ctx, req) => real.digest(ctx, req),
       changed: real.changed,
       push: async (ctx, req) => {
-        const full: Ctx = { ...ctx, clientId: req.clientId, seq: req.seq }
         if (!req.cancel) this.requests.set(`${req.clientId}:${req.seq}`, { owner: ctx.owner, name: req.name, args: req.args as Args })
         if (this.o.breakage === 'skip-handler' && !req.cancel) {
           const begin = await journal.begin(req.clientId, ctx.owner, req.seq)
@@ -524,9 +523,9 @@ class Simulation {
             return { ok: true }
           }
         }
-        const answer = await real.push(full, req)
+        const answer = await real.push(ctx, req)
         if (this.o.breakage === 'duplicate-push' && !req.cancel && 'ok' in answer) {
-          await this.handlers[req.name]?.(full, req.args).catch(() => {})
+          await this.handlers[req.name]?.(ctx, req.args, { clientId: req.clientId, seq: req.seq }).catch(() => {})
         }
         return answer
       },

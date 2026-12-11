@@ -70,6 +70,12 @@ export interface WriteOptions {
   signal?(keys?: string[]): void
 }
 
+/** Identifies one push; stable across retries, so a handler may use it as an idempotency key. */
+export type PushInfo = { clientId: string; seq: number }
+
+/** A client mutation's handler. The resolved value is ignored for now. */
+export type MutationHandler<Ctx> = (ctx: Ctx, args: unknown, info: PushInfo) => Promise<unknown>
+
 export interface SyncServerOptions<Ctx> {
   /** The caller's identity, or null when unauthenticated (undefined is treated as null). */
   identify(ctx: Ctx): string | null | Promise<string | null>
@@ -80,7 +86,7 @@ export interface SyncServerOptions<Ctx> {
   /** Receives errors that are hidden from the client as `internal`. Default: `console.error`. */
   onError?(error: unknown, info: { collection?: string }): void
   /** Handlers of client mutations by name. A handler that writes through `tracked()` signals by itself. */
-  mutations?: Record<string, (ctx: Ctx, args: unknown) => Promise<void>>
+  mutations?: Record<string, MutationHandler<Ctx>>
   /** Record of executed mutations; required when `mutations` is given. Enables `ackedThrough` in pull. */
   journal?: Journal
   /** How a handler error ends: `reject` for good, or `retry` later. Default: `SyncRejected` rejects, anything else retries. */
@@ -146,7 +152,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   if (options.mutations && !journal) throw new Error('createSyncServer: mutations need a journal')
   const changed = (collection: string, keys?: string[]) => options.signal?.(keys ? { collection, keys } : { collection })
   // A user mutation named like a built-in CRUD one wins: it is spread last.
-  const mutations: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {
+  const mutations: Record<string, MutationHandler<Ctx>> = {
     ...crudHandlers(options.sources, changed),
     ...options.mutations,
   }
@@ -281,7 +287,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         throw new SyncRejected(reason)
       }
       try {
-        await handler(ctx, req.args)
+        await handler(ctx, req.args, { clientId, seq })
       } catch (err) {
         // A classify that throws is no verdict: the claim must not stay held, so it counts as a retry.
         let verdict: 'reject' | 'retry' = 'retry'
