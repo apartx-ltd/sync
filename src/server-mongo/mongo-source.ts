@@ -77,9 +77,19 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
  * The incremental checkpoint. (`t`, `id`) and `r` are durable: they never pass the horizon (`now - lagMs`),
  * so a write committed late with an older stamp is still read by the next round. Within one round the pages
  * go on past the horizon from the volatile keysets `v` (docs) and `vr` (removal events), which a page that
- * ends the stream never returns: the next round starts again from the durable position.
+ * ends the stream never returns: the next round starts again from the durable position. `va` is the ack
+ * read before the page that first set a volatile keyset; pages read from them answer it as `ackCap`, since a
+ * write finished after that read may carry a stamp before the keyset and is only read by the next round.
  */
-type Checkpoint = { t: number; id: string; r: RemovalCursor; a: string; v?: { t: number; id: string }; vr?: RemovalCursor }
+type Checkpoint = {
+  t: number
+  id: string
+  r: RemovalCursor
+  a: string
+  v?: { t: number; id: string }
+  vr?: RemovalCursor
+  va?: number
+}
 
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
@@ -126,6 +136,7 @@ function parseCheckpoint(v: unknown, fields: string[] | null): Checkpoint | Snap
     if (typeof v.id !== 'string') return 'invalid'
     if (v.v !== undefined && !(isObject(v.v) && isTime(v.v.t) && typeof v.v.id === 'string')) return 'invalid'
     if (v.vr !== undefined && !isRemovalCursor(v.vr)) return 'invalid'
+    if (v.va !== undefined && !(Number.isSafeInteger(v.va) && (v.va as number) >= 0)) return 'invalid'
     return v as Checkpoint
   }
   const keys = Object.keys(v)
@@ -402,7 +413,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       return snapshotKey ? [incremental, snapshotKey] : [incremental]
     },
 
-    async pull(ctx, { scope, checkpoint, limit, memo }) {
+    async pull(ctx, { scope, checkpoint, limit, memo, ackedThrough = 0 }) {
       const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
       const parsed = parseCheckpoint(checkpoint, snapshotFields)
       if (parsed === 'invalid') return reset
@@ -477,10 +488,15 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       }
       if (!hasMore && !(removals && accessField) && horizon > r.at) r = { at: horizon, id: MAX_ID }
 
+      // The ack before the first volatile read caps the stream's ack (a keyset from before `va` existed: 0).
+      const volatile = !!(cp?.v || cp?.vr)
+      const va = volatile ? (cp?.va ?? 0) : ackedThrough
+      const cap = volatile ? { ackCap: va } : {}
       // A page that ends the stream returns the durable position only: the next round reads again from it,
       // which catches a write committed late with a stamp before the horizon.
-      if (!hasMore) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
-      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a, ...(v ? { v } : {}), ...(vr ? { vr } : {}) }, hasMore }
+      if (!hasMore) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore, ...cap }
+      if (!v && !vr) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
+      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a, ...(v ? { v } : {}), ...(vr ? { vr } : {}), va }, hasMore, ...cap }
     },
 
     async *ids(ctx, { scope, memo }) {

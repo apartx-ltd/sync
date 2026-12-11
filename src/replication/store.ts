@@ -414,7 +414,7 @@ export async function applyResponse(
         clearSuspects(row)
       }
       row.lastPulledAt = Date.now()
-      if (clock.ackedThrough !== undefined) row.acked = clock.ackedThrough
+      if (clock.ackedThrough !== undefined) row.acked = Math.min(clock.ackedThrough, response.ackCap ?? Infinity)
       if (!row.sweepPending) continue
       await sweep(db, rows, key, row.gen, clock)
       row.sweepPending = false

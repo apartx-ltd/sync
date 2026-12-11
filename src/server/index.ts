@@ -33,7 +33,15 @@ export type { SyncErrorCode } from '../protocol'
  * per-request work such as the caller's access list. Absent when a source is called directly.
  */
 export interface Source<Ctx> {
-  pull(ctx: Ctx, req: { scope: string | null; checkpoint: unknown; limit: number; memo?: object }): Promise<StreamResponse>
+  /**
+   * `ackedThrough`: the client's last finished mutation as read before this query (0 without a journal).
+   * A source that pages on from a position read in an earlier request returns `ackCap`, the ack read
+   * before that earlier request: a write that finished later may sit before the position, unread.
+   */
+  pull(
+    ctx: Ctx,
+    req: { scope: string | null; checkpoint: unknown; limit: number; memo?: object; ackedThrough?: number },
+  ): Promise<StreamResponse>
   /** Ids visible to `ctx` in `scope` right now; enables reconciliation via `digest`. */
   ids?(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
   /** Enables the built-in CRUD mutations `<collection>/insert|update|remove` for this source. */
@@ -164,9 +172,9 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   }
 
   /** Fails this stream only, an unknown collection included. */
-  async function pullStream(ctx: Ctx, s: StreamRequest, limit: number, memo: object): Promise<StreamResponse> {
+  async function pullStream(ctx: Ctx, s: StreamRequest, limit: number, memo: object, ackedThrough: number): Promise<StreamResponse> {
     try {
-      return await sourceOf(s.collection).pull(ctx, { scope: s.scope, checkpoint: s.checkpoint, limit, memo })
+      return await sourceOf(s.collection).pull(ctx, { scope: s.scope, checkpoint: s.checkpoint, limit, memo, ackedThrough })
     } catch (err) {
       const { code, message } = exposed(err, s.collection)
       return { changes: [], checkpoint: s.checkpoint, hasMore: false, error: { code, message } }
@@ -187,7 +195,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         throw new SyncError('bad_request', 'clientId must be a non-empty string')
       }
       const limit = Math.min(req.limit, perStream)
-      const read = async (): Promise<StreamResponse[]> => {
+      const read = async (ackedThrough: number): Promise<StreamResponse[]> => {
         const memo = {}
         const streams: StreamResponse[] = []
         let delivered = 0
@@ -197,18 +205,18 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
             streams.push(...batch.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: true })))
             continue
           }
-          const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit, memo)))
+          const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit, memo, ackedThrough)))
           for (const r of results) delivered += r.changes.length
           streams.push(...results)
         }
         return streams
       }
-      if (!journal) return { ackedThrough: 0, streams: await read() }
+      if (!journal) return { ackedThrough: 0, streams: await read(0) }
       // The ack is exact for the pages: `lastSeq` before and after the sources agree, so no mutation of this
       // client finished while they ran. A stream that drains on this page then holds every effect up to it.
       let ackedThrough = await journal.lastSeq(req.clientId, owner)
       for (let attempt = 0; ; attempt++) {
-        const streams = await read()
+        const streams = await read(ackedThrough)
         const after = await journal.lastSeq(req.clientId, owner)
         if (after === ackedThrough) return { ackedThrough, streams }
         // Still moving after three re-runs: the pages go out, but no stream drains on them.

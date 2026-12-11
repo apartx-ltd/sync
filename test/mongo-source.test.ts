@@ -454,6 +454,33 @@ describe('mongoSource', () => {
     expect(seen.sort()).toEqual(['a', 'b', 'c', 'late'])
   })
 
+  it('caps the ack of pages read from the volatile keyset at the ack read before the page that set it', async () => {
+    const { source, put, clock } = await setup()
+    await put(note('a'))
+    await put(note('b'))
+    await put(note('c'))
+    clock.now += 1000
+    let cp: unknown = null
+    for (let i = 0; i < 5; i++) {
+      const res = await source.pull(ctx, { scope: 's1', checkpoint: cp, limit: 2, ackedThrough: 1 })
+      cp = res.checkpoint
+      if ((cp as { s?: unknown }).s === undefined) break
+    }
+    // Incremental phase: the first page sets `v` and records the ack it was read under.
+    const first = await source.pull(ctx, { scope: 's1', checkpoint: cp, limit: 2, ackedThrough: 3 })
+    expect(first.hasMore).toBe(true)
+    expect(first.checkpoint).toMatchObject({ v: { id: 'b' }, va: 3 })
+    expect(first).not.toHaveProperty('ackCap')
+    // A later page, read under a higher ack, answers the earlier one as its cap and drops the volatile part.
+    const second = await source.pull(ctx, { scope: 's1', checkpoint: first.checkpoint, limit: 2, ackedThrough: 7 })
+    expect(second.hasMore).toBe(false)
+    expect(second.ackCap).toBe(3)
+    expect(second.checkpoint).not.toHaveProperty('va')
+    // A forged `va` is not a number: the checkpoint is invalid.
+    const forged = await source.pull(ctx, { scope: 's1', checkpoint: { ...(first.checkpoint as object), va: 'x' }, limit: 2 })
+    expect(forged.reset).toBe(true)
+  })
+
   it('throws a plain Error naming the doc when updatedAt is not a Date; ids() is unaffected', async () => {
     const { source, collection } = await setup()
     await collection.insertOne({ ...note('old'), updatedAt: '2020-01-01' } as Document)

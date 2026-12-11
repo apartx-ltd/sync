@@ -7,6 +7,11 @@ export type StreamResponse = {
   changes: Change[]
   checkpoint: unknown
   hasMore: boolean
+  /**
+   * The highest ack this stream may take when it drains on this page, if lower than the response's
+   * `ackedThrough`: the page went on from a read whose ack was lower (see `ackedThrough` in a source pull).
+   */
+  ackCap?: number
   reset?: boolean
   error?: { code: string; message: string }
 }
