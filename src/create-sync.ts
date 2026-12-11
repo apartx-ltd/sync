@@ -13,7 +13,7 @@ import { readStreams, releaseLeases } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
 import { enqueue, hasWrites, rebase, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
-import { pushQueue, type PushResult } from './write/pusher'
+import { pushQueue, type PushResult, type RowOutcome } from './write/pusher'
 
 type Mutations = Record<string, MutationDef<any>>
 
@@ -58,7 +58,14 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   scopes(collection: keyof C & string): { set(scopes: string[]): void; get(): string[] }
   /** A new random id (a v4 UUID) for `insertAsync`. */
   id(): string
-  /** Queues a mutation, applies its local effect at once and resolves with its `seq`. */
+  /**
+   * Queues a mutation, applies its local effect at once and resolves with its `seq`. An online mutation
+   * (`online: true`) has no local effect and is never queued offline: it is sent at once, after the
+   * mutations queued before it, and resolves with its `seq` once the server ran it. It rejects with
+   * `offline` when offline at call time, with the server's `SyncRejected`, with `outcome_unknown` when
+   * the push stopped at it (it is then cancelled on the server, or answered with its earlier outcome),
+   * or with `closed`.
+   */
   mutate: { [K in keyof M]: (args: ArgsOf<M[K]>) => Promise<number> }
   /** Sends the queue until it is empty or a row cannot go now; rejects with the error that stopped it. */
   push(): Promise<void>
@@ -142,11 +149,20 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   const activeScopes = new Map<string, string[]>()
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
+  /** Callers of online mutations waiting for their outcome, by `seq`. */
+  const waiters = new Map<number, { resolve(seq: number): void; reject(error: unknown): void }>()
+
+  /** Rejects every waiting online mutation; its row is cancelled at the next open. */
+  function abandonWaiters(): void {
+    for (const waiter of waiters.values()) waiter.reject(closedError)
+    waiters.clear()
+  }
 
   const database: Promise<Dexie> = openDatabase(options.name, defs, {
     onStale() {
       closed = true
       closedError = new SyncError('closed', STALE_MESSAGE)
+      abandonWaiters()
       stop()
       unsubscribeSignal?.()
       unsubscribeAll()
@@ -156,6 +172,13 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   // One write instance for every caller: replay warnings are deduplicated per instance.
   const opened: Promise<WriteDeps> = database.then(async (db) => {
     const write: WriteDeps = { db, defs, engine: options.engine, mutations: byName, now }
+    // An online mutation left unsent by a closed or reloaded instance has nobody waiting: cancel it.
+    if (writes) {
+      await db
+        .table('_outbox')
+        .filter((row: OutboxRow) => row.online === true && !row.sent && !row.cancel)
+        .modify({ cancel: true })
+    }
     // A collection cleared by a version change lost the local effects of the queue: replay them.
     if (writes && (await db.table('_outbox').count()) > 0) await rebase(write)
     return write
@@ -308,7 +331,19 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       requestTimeout,
       attempts: pushAttempts,
       isClosed: () => closed,
+      settled,
     })
+  }
+
+  /** Settles the caller waiting for an online row, if it is waiting in this instance. */
+  function settled(seq: number, outcome: RowOutcome): void {
+    const waiter = waiters.get(seq)
+    if (!waiter) return
+    waiters.delete(seq)
+    if ('ok' in outcome) return waiter.resolve(seq)
+    if ('rejected' in outcome) return waiter.reject(outcome.rejected)
+    const message = outcome.unknown instanceof Error ? outcome.unknown.message : String(outcome.unknown)
+    waiter.reject(new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown: ${message}`))
   }
 
   /** The queue first, then the read round, which runs even when the queue is stuck. */
@@ -445,8 +480,40 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     return seq
   }
 
+  /** Queues an online mutation and sends the queue at once; resolves or rejects with its outcome. */
+  async function online(name: string, args: unknown): Promise<number> {
+    if (closed) throw closedError
+    if (!status.current.online) throw new SyncError('offline', `"${name}" needs the network`)
+    const write = await writeDeps()
+    const seq = await enqueue(write, name, args, { online: true })
+    if (closed) throw closedError
+    // Registered in the same microtask run as the commit: no push can have answered for the row yet.
+    const outcome = new Promise<number>((resolve, reject) => waiters.set(seq, { resolve, reject }))
+    sendQueue().then(
+      () => {
+        if (!waiters.has(seq)) scheduler.kick()
+      },
+      async (error: unknown) => {
+        // The push failed outside a request: whatever happens to the row now, nobody learns it here.
+        if (!waiters.has(seq)) return
+        await write.db
+          .table('_outbox')
+          .where('seq')
+          .equals(seq)
+          .modify((row: OutboxRow) => {
+            if (!row.sent) row.cancel = true
+          })
+          .catch(() => {})
+        settled(seq, { unknown: error })
+      },
+    )
+    return outcome
+  }
+
   const known: Record<string, (args: unknown) => Promise<number>> = {}
-  for (const [key, def] of Object.entries(mutationDefs)) known[key] = (args) => queue(def.name, args)
+  for (const [key, def] of Object.entries(mutationDefs)) {
+    known[key] = def.online ? (args) => online(def.name, args) : (args) => queue(def.name, args)
+  }
   // A key that is not a mutation (a JavaScript caller's typo) fails like a bad request, not as "not a function".
   const mutate = new Proxy(known, {
     get(target, key) {
@@ -519,6 +586,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       unsubscribeSignal?.()
       unsubscribeAll()
       closed = true
+      abandonWaiters()
       status.set({ syncing: false })
       let db: Dexie
       try {

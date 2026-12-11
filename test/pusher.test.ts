@@ -7,7 +7,7 @@ import { SyncError, SyncRejected, type PushRequest, type PushResponse, type Tran
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
 import { enqueue, type WriteDeps } from '../src/write/overlay'
-import { pushQueue } from '../src/write/pusher'
+import { pushQueue, type PushContext, type RowOutcome } from '../src/write/pusher'
 import { inProcessTransport } from './support/in-process-transport'
 
 type Ctx = { user: string }
@@ -24,6 +24,7 @@ const mutations: Record<string, MutationDef<any>> = {
       await tx.notes.insertAsync({ _id: args.id, title: args.title })
     },
   }),
+  pay: defineMutation<{ amount: number }>({ name: 'pay', online: true }),
 }
 
 function serverSetup() {
@@ -52,13 +53,18 @@ async function setup(name = dbName()): Promise<WriteDeps> {
   return { db, defs, engine: mingoEngine(), mutations, now: () => 1 }
 }
 
-const ctxFor = (write: WriteDeps, transport: Transport, extra: { attempts?: number; closed?: () => boolean } = {}) => ({
+const ctxFor = (
+  write: WriteDeps,
+  transport: Transport,
+  extra: { attempts?: number; closed?: () => boolean; settled?: PushContext['settled'] } = {},
+) => ({
   write,
   transport,
   clientId: 'c1',
   requestTimeout: 1_000,
   attempts: extra.attempts ?? 5,
   isClosed: extra.closed ?? (() => false),
+  ...(extra.settled ? { settled: extra.settled } : {}),
 })
 
 const outbox = (db: Dexie) => db.table('_outbox').toArray()
@@ -259,5 +265,131 @@ describe('pushQueue', () => {
     expect(await pushQueue(ctxFor(write, transport, { closed: () => closed }))).toEqual({ sent: 0 })
     expect(transport.pushCalls).toHaveLength(1)
     expect((await outbox(write.db)).every((r) => !r.sent)).toBe(true)
+  })
+
+  describe('online rows', () => {
+    const recorder = () => {
+      const outcomes: [number, RowOutcome][] = []
+      return { outcomes, settled: (seq: number, outcome: RowOutcome) => void outcomes.push([seq, outcome]) }
+    }
+
+    it('ok is reported and the row is marked sent', async () => {
+      const write = await setup()
+      const transport = scripted(async () => ({ ok: true }))
+      await enqueue(write, 'add', { id: 'a', title: 'A' })
+      await enqueue(write, 'pay', { amount: 5 })
+      const { outcomes, settled } = recorder()
+      expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 2 })
+      expect(outcomes).toEqual([[2, { ok: true }]])
+      expect((await outbox(write.db)).map((r) => [r.seq, r.sent])).toEqual([[1, true], [2, true]])
+    })
+
+    it('a rejected online row is deleted and reported, not moved to _rejected; the rest go', async () => {
+      const write = await setup()
+      const reason = { code: 'declined', message: 'card declined' }
+      const transport = scripted(async (req) => {
+        if (req.name === 'pay') throw new SyncRejected(reason)
+        return { ok: true }
+      })
+      await enqueue(write, 'pay', { amount: 5 })
+      await enqueue(write, 'add', { id: 'a', title: 'A' })
+      const { outcomes, settled } = recorder()
+      expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 1 })
+      expect(outcomes).toHaveLength(1)
+      expect(outcomes[0][0]).toBe(1)
+      expect((outcomes[0][1] as { rejected: SyncRejected }).rejected.reason).toEqual(reason)
+      expect(await rejected(write.db)).toEqual([])
+      expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+    })
+
+    it('any stop at an online head marks it cancel and reports the outcome unknown', async () => {
+      for (const error of [new TypeError('fetch failed'), new SyncError('busy'), new SyncError('unauthorized'), new SyncError('retry')]) {
+        const write = await setup()
+        const transport = scripted(async () => {
+          throw error
+        })
+        await enqueue(write, 'pay', { amount: 5 })
+        const { outcomes, settled } = recorder()
+        const result = await pushQueue(ctxFor(write, transport, { settled, attempts: 1 }))
+        expect(result.sent).toBe(0)
+        expect(result.blocked).toBeDefined()
+        expect(outcomes).toEqual([[1, { unknown: error }]])
+        expect((await outbox(write.db)).map((r) => [r.seq, r.cancel])).toEqual([[1, true]])
+        expect(await rejected(write.db)).toEqual([])
+      }
+    })
+
+    it('a stop at a regular head leaves a later online row alone', async () => {
+      const write = await setup()
+      const transport = scripted(async () => {
+        throw new TypeError('fetch failed')
+      })
+      await enqueue(write, 'add', { id: 'a', title: 'A' })
+      await enqueue(write, 'pay', { amount: 5 })
+      const { outcomes, settled } = recorder()
+      expect(await pushQueue(ctxFor(write, transport, { settled }))).toMatchObject({ blocked: 'network' })
+      expect(outcomes).toEqual([])
+      expect((await outbox(write.db)).every((r) => !r.cancel)).toBe(true)
+    })
+
+    it('a cancel row goes with cancel: true and is deleted on cancelled, ok or rejected, reporting nothing', async () => {
+      const answers: (() => Promise<PushResponse>)[] = [
+        async () => ({ cancelled: true }),
+        async () => ({ ok: true }),
+        async () => {
+          throw new SyncRejected({ code: 'declined', message: 'no' })
+        },
+      ]
+      for (const answer of answers) {
+        const write = await setup()
+        const transport = scripted((req) => (req.cancel ? answer() : Promise.resolve({ ok: true as const })))
+        await enqueue(write, 'pay', { amount: 5 })
+        await write.db.table('_outbox').update(1, { cancel: true })
+        await enqueue(write, 'add', { id: 'a', title: 'A' })
+        const { outcomes, settled } = recorder()
+        expect(await pushQueue(ctxFor(write, transport, { settled }))).toEqual({ sent: 1 })
+        expect(transport.pushCalls[0]).toMatchObject({ seq: 1, name: 'pay', cancel: true })
+        expect(transport.pushCalls[1].cancel).toBeUndefined()
+        expect(outcomes).toEqual([])
+        expect(await rejected(write.db)).toEqual([])
+        expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+      }
+    })
+
+    it('a cancel row that keeps failing on the server is dropped at the limit, not rejected', async () => {
+      const write = await setup()
+      const transport = scripted(async () => {
+        throw new SyncError('retry')
+      })
+      await enqueue(write, 'pay', { amount: 5 })
+      await write.db.table('_outbox').update(1, { cancel: true })
+      expect(await pushQueue(ctxFor(write, transport, { attempts: 2 }))).toMatchObject({ blocked: 'retry' })
+      expect((await outbox(write.db))[0]).toMatchObject({ cancel: true, attempts: 1 })
+      expect(await pushQueue(ctxFor(write, transport, { attempts: 2 }))).toEqual({ sent: 0 })
+      expect(await outbox(write.db)).toEqual([])
+      expect(await rejected(write.db)).toEqual([])
+    })
+
+    it('a regular row answered cancelled leaves the queue with its local effect', async () => {
+      const write = await setup()
+      const transport = scripted(async (req) => (req.seq === 1 ? { cancelled: true } : { ok: true }))
+      await enqueue(write, 'add', { id: 'a', title: 'A' })
+      await enqueue(write, 'add', { id: 'b', title: 'B' })
+      expect(await pushQueue(ctxFor(write, transport))).toEqual({ sent: 1 })
+      expect((await outbox(write.db)).map((r) => r.seq)).toEqual([2])
+      expect(await ids(write.db)).toEqual(['b'])
+      expect(await rejected(write.db)).toEqual([])
+    })
+
+    it('a network failure leaves a cancel row as it is', async () => {
+      const write = await setup()
+      const transport = scripted(async () => {
+        throw new TypeError('fetch failed')
+      })
+      await enqueue(write, 'pay', { amount: 5 })
+      await write.db.table('_outbox').update(1, { cancel: true })
+      expect(await pushQueue(ctxFor(write, transport))).toMatchObject({ blocked: 'network' })
+      expect(await outbox(write.db)).toEqual([{ seq: 1, name: 'pay', args: { amount: 5 }, at: 1, online: true, cancel: true }])
+    })
   })
 })

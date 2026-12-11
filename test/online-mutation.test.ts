@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createSync } from '../src/create-sync'
+import { defineCollection, defineMutation } from '../src/define'
+import { mingoEngine } from '../src/engine-mingo'
+import { SyncError, SyncRejected, type Transport } from '../src/protocol'
+import { createSyncServer, memoryJournal } from '../src/server/index'
+import { memorySource } from '../src/server/memory-source'
+import { inProcessTransport } from './support/in-process-transport'
+
+type Note = { _id: string; title: string }
+type Ctx = { user: string }
+
+let counter = 0
+const uniqueName = () => `online-mutation-${++counter}-${Math.random().toString(36).slice(2)}`
+
+const notes = defineCollection<Note>({ name: 'notes' })
+const mutations = {
+  add: defineMutation<{ id: string; title: string }>({
+    name: 'notes/add',
+    async apply(tx, args) {
+      await tx.notes.insertAsync({ _id: args.id, title: args.title })
+    },
+  }),
+  pay: defineMutation<{ amount: number }>({ name: 'notes/pay', online: true }),
+}
+
+function setup() {
+  const source = memorySource<Ctx, Note>({ visible: () => true })
+  const added: unknown[] = []
+  const paid: unknown[] = []
+  const server = createSyncServer<Ctx>({
+    identify: (ctx) => ctx.user,
+    sources: { notes: source },
+    journal: memoryJournal(),
+    onError: () => {},
+    mutations: {
+      async 'notes/add'(_ctx, args) {
+        added.push(args)
+        const { id, title } = args as { id: string; title: string }
+        source.put({ _id: id, title })
+      },
+      async 'notes/pay'(_ctx, args) {
+        paid.push(args)
+        if ((args as { amount: number }).amount < 0) throw new SyncRejected({ code: 'declined', message: 'amount must be positive' })
+      },
+    },
+  })
+  const transport = inProcessTransport(server, { user: 'u1' })
+  const make = (name = uniqueName(), t: Transport = transport) =>
+    createSync({ name, collections: { notes }, mutations, transport: t, engine: mingoEngine(), autoStart: false })
+  return { server, transport, make, added, paid }
+}
+
+/** Whether `promise` has settled by now (after the pending microtasks and IndexedDB callbacks ran). */
+async function settledYet(promise: Promise<unknown>): Promise<boolean> {
+  let done = false
+  promise.then(
+    () => (done = true),
+    () => (done = true),
+  )
+  await new Promise((r) => setTimeout(r, 20))
+  return done
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('online mutations', () => {
+  it('offline at call time: rejects with offline at once, nothing is queued', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    const { make, transport, paid } = setup()
+    const sync = make()
+    await sync.ready
+    const err = await sync.mutate.pay({ amount: 5 }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'offline' })
+    expect(await sync.outbox.list()).toEqual([])
+    expect(transport.pushCalls).toEqual([])
+    expect(paid).toEqual([])
+    await sync.close()
+  })
+
+  it('success: resolves with the seq once the server ran it, without a local effect', async () => {
+    const { make, paid } = setup()
+    const sync = make()
+    expect(await sync.mutate.pay({ amount: 5 })).toBe(1)
+    expect(paid).toEqual([{ amount: 5 }])
+    expect(await sync.outbox.list()).toMatchObject([{ seq: 1, online: true, sent: true }])
+    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([])
+    await sync.close()
+  })
+
+  it('a rejection rejects the promise with the SyncRejected and leaves no row anywhere', async () => {
+    const { make } = setup()
+    const sync = make()
+    const err = await sync.mutate.pay({ amount: -1 }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncRejected)
+    expect((err as SyncRejected).reason).toEqual({ code: 'declined', message: 'amount must be positive' })
+    expect(await sync.outbox.list()).toEqual([])
+    expect(await sync.rejected.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('drop-request: outcome_unknown; back online the server records the cancel without running it; the queue moves on', async () => {
+    const { make, transport, server, paid, added } = setup()
+    const sync = make()
+    transport.hold()
+    const paying = sync.mutate.pay({ amount: 5 })
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'drop-request')
+    await expect(paying).rejects.toMatchObject({ name: 'SyncError', code: 'outcome_unknown' })
+    expect(await sync.outbox.list()).toMatchObject([{ seq: 1, online: true, cancel: true }])
+
+    const pushing = sync.push()
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await pushing
+    expect(transport.pushCalls.at(-1)).toMatchObject({ seq: 1, name: 'notes/pay', cancel: true })
+    expect(await sync.outbox.list()).toEqual([])
+    expect(paid).toEqual([])
+    const { clientId } = transport.pushCalls[0]
+    expect(await server.push({ user: 'u1' }, { clientId, seq: 1, name: 'notes/pay', args: { amount: 5 } })).toEqual({
+      cancelled: true,
+    })
+    expect(paid).toEqual([])
+
+    await sync.mutate.add({ id: 'a', title: 'A' })
+    const next = sync.push()
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await next
+    expect(added).toEqual([{ id: 'a', title: 'A' }])
+    expect(await sync.rejected.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('drop-response: outcome_unknown; the server ran it once and answers the cancel with ok', async () => {
+    const { make, transport, paid } = setup()
+    const sync = make()
+    transport.hold()
+    const paying = sync.mutate.pay({ amount: 5 })
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'drop-response')
+    await expect(paying).rejects.toMatchObject({ code: 'outcome_unknown' })
+    expect(paid).toEqual([{ amount: 5 }])
+
+    const pushing = sync.push()
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await pushing
+    expect(transport.pushCalls.map((c) => [c.seq, c.cancel])).toEqual([
+      [1, undefined],
+      [1, true],
+    ])
+    expect(paid).toEqual([{ amount: 5 }])
+    expect(await sync.outbox.list()).toEqual([])
+    expect(await sync.rejected.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('waits until the queued mutations before it are sent', async () => {
+    const { make, transport } = setup()
+    const sync = make()
+    await sync.mutate.add({ id: 'a', title: 'A' })
+    await sync.mutate.add({ id: 'b', title: 'B' })
+    transport.hold()
+    const paying = sync.mutate.pay({ amount: 5 })
+    for (const seq of [1, 2]) {
+      await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+      expect(transport.pushCalls.at(-1)?.seq).toBe(seq)
+      expect(await settledYet(paying)).toBe(false)
+      await transport.release(transport.pending()[0].id, 'deliver')
+    }
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    expect(transport.pushCalls.at(-1)?.seq).toBe(3)
+    expect(await settledYet(paying)).toBe(false)
+    await transport.release(transport.pending()[0].id, 'deliver')
+    expect(await paying).toBe(3)
+    await sync.close()
+  })
+
+  it('closed while waiting: rejects with closed; the next open cancels the row before anything else goes', async () => {
+    const { make, transport, server, paid } = setup()
+    const name = uniqueName()
+    const first = make(name)
+    transport.hold()
+    const paying = first.mutate.pay({ amount: 5 })
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    const outcome = paying.catch((e: unknown) => e)
+    await first.close()
+    expect(await outcome).toMatchObject({ name: 'SyncError', code: 'closed' })
+    // The request never got through; the closed instance writes nothing more.
+    await transport.release(transport.pending()[0].id, 'drop-request')
+
+    const fresh = inProcessTransport(server, { user: 'u1' })
+    const second = make(name, fresh)
+    await second.ready
+    expect(await second.outbox.list()).toMatchObject([{ seq: 1, online: true, cancel: true }])
+    await second.push()
+    expect(fresh.pushCalls).toMatchObject([{ seq: 1, cancel: true }])
+    expect(paid).toEqual([])
+    expect(await second.outbox.list()).toEqual([])
+    await second.close()
+  })
+
+  it('a sent online row is not cancelled on open', async () => {
+    const { make, paid } = setup()
+    const name = uniqueName()
+    const first = make(name)
+    expect(await first.mutate.pay({ amount: 5 })).toBe(1)
+    await first.close()
+    const second = make(name)
+    await second.ready
+    expect(await second.outbox.list()).toMatchObject([{ seq: 1, sent: true }])
+    expect((await second.outbox.list())[0].cancel).toBeUndefined()
+    expect(paid).toHaveLength(1)
+    await second.close()
+  })
+})
