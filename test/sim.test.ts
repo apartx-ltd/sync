@@ -13,16 +13,8 @@ const cleanSeeds = scale > 0 ? Math.max(1, Math.round(scale / 4)) : 6
 const timeout = 120_000
 
 /** Seeds that once found a defect; each stays in every run. */
-const regressions: number[] = []
+const regressions: number[] = [2, 15, 54, 107]
 
-/**
- * Seeds that fail on a known library defect once its tolerance is off (see the task report). When the defect
- * is fixed, its test fails: move the seed to `regressions` and drop the tolerance in `sim.ts`.
- */
-const knownDefects: { defect: 'd1' | 'd2'; seed: number; pattern: RegExp }[] = [
-  { defect: 'd1', seed: 2, pattern: /I1 / },
-  { defect: 'd2', seed: 15, pattern: /Q1 / },
-]
 
 describe('sync simulator', () => {
   describe('self-check: a deliberate breakage is caught', () => {
@@ -52,12 +44,6 @@ describe('sync simulator', () => {
     expect(b.steps).toEqual(a.steps)
     expect(b.stats).toEqual(a.stats)
   }, timeout)
-
-  for (const { defect, seed, pattern } of knownDefects) {
-    it(`known defect ${defect.toUpperCase()} still shows on seed ${seed}`, async () => {
-      await expect(runSim({ ...base, seed, steps: 300, faults: faulty, strict: { [defect]: true } })).rejects.toThrow(pattern)
-    }, timeout)
-  }
 
   for (const seed of regressions) {
     it(`regression seed ${seed}`, async () => {

@@ -35,8 +35,6 @@ export type SimOptions = {
    * - `skip-handler`: the server records `ok` for a push without running its handler.
    */
   breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler'
-  /** Check without the tolerance for a known defect (D1, D2: see the constants below). Also `SIM_STRICT_D1=1` / `SIM_STRICT_D2=1`. */
-  strict?: { d1?: boolean; d2?: boolean }
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -105,18 +103,6 @@ type Note = Doc & { owner: string; scope: string; title: string; n: number }
 type Ctx = { owner: string; god?: true; clientId?: string; seq?: number }
 
 const SCOPES = ['a', 'b', 'c']
-/**
- * Defect D1 of the task report: the pusher marks a row `sent` without a rebase, so a doc a caught-up stream
- * holds keeps the row's replayed effect (on top of truth that already has it) until the next rebase. While
- * on, I1 also accepts the tables of "the last sent rows not yet rebased as sent". Turn off once fixed.
- */
-const TOLERATE_MARK_SENT = (o: SimOptions) => !o.strict?.d1 && process.env.SIM_STRICT_D1 !== '1'
-/**
- * Defect D2 of the task report: a round with no active stream sends no pull, so it never learns `ackedThrough`
- * and sent rows stay queued for as long as no tab of the client has a scope. While on, quiescence gives such
- * a client one scope before checking Q1. Turn off once fixed.
- */
-const TOLERATE_NO_STREAMS = (o: SimOptions) => !o.strict?.d2 && process.env.SIM_STRICT_D2 !== '1'
 const LEASE = 400_000
 const engine = mingoEngine()
 const notesDef = defineCollection<Note>({ name: 'notes', scope: true, writes: 'crud' })
@@ -302,7 +288,7 @@ type Snapshot = {
  * sent `seq`: the library takes that limit from the live streams or from `_meta` depending on which write
  * rebased last, so the caller runs the model under several limits.
  */
-async function replayModel(s: Snapshot, noHolder: (seq: number) => boolean, unsentFrom = Infinity): Promise<Map<string, Note>> {
+async function replayModel(s: Snapshot, noHolder: (seq: number) => boolean): Promise<Map<string, Note>> {
   const docs = new Map(s.table)
   for (const b of s.base) {
     if (b.collection !== 'notes') continue
@@ -326,7 +312,7 @@ async function replayModel(s: Snapshot, noHolder: (seq: number) => boolean, unse
       continue
     }
     for (const [id, doc] of buffer) {
-      if (row.sent && row.seq < unsentFrom && caughtUp(row.seq, id)) continue
+      if (row.sent && caughtUp(row.seq, id)) continue
       if (doc) docs.set(id, doc)
       else docs.delete(id)
     }
@@ -736,9 +722,6 @@ class Simulation {
     }
     const variants = await Promise.all(limits.map((limit) => replayModel(s, limit)))
     const [strictly, loosely] = variants
-    /** Known defect D1 (see the report): rows marked sent since the last rebase may still show as unsent. */
-    let tolerant: Map<string, Note>[] | undefined
-    const sentSeqs = s.outbox.filter((r) => r.sent).map((r) => r.seq)
     const ids = new Set<string>([...s.table.keys()])
     for (const v of variants) for (const id of v.keys()) ids.add(id)
     for (const id of [...ids].sort()) {
@@ -749,13 +732,6 @@ class Simulation {
       // A sent mutation touching a doc no stream holds: the library's limit depends on the write that rebased last.
       if (a !== b) this.count('i1Ambiguous')
       if (a !== b && variants.some((v) => canon(v.get(id) ?? null) === actual)) continue
-      if (TOLERATE_MARK_SENT(this.o) && sentSeqs.length > 0) {
-        tolerant ??= (await Promise.all(sentSeqs.flatMap((from) => limits.map((limit) => replayModel(s, limit, from))))).flat()
-        if (tolerant.some((v) => canon(v.get(id) ?? null) === actual)) {
-          this.count('i1MarkSentTolerated')
-          continue
-        }
-      }
       const allowed = a === b ? a : variants.map((v) => canon(v.get(id) ?? null)).join(' | ')
       throw new Violation(`I1 ${client.name}: doc ${id} is ${actual}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
     }
@@ -1113,17 +1089,6 @@ class Simulation {
     this.note('--- quiescence ---')
     for (const client of this.clients) for (const tab of client.tabs) if (!tab.sync) this.openTab(client, tab)
     await this.drive(Promise.all(this.clients.flatMap((c) => c.tabs.map((t) => t.sync!.ready))))
-    if (TOLERATE_NO_STREAMS(this.o)) {
-      for (const client of this.clients) {
-        if (client.tabs.some((t) => t.scopes.length > 0)) continue
-        // Defect D2: with no active stream a round sends no request, so sent rows are never confirmed.
-        const tab = client.tabs[0]
-        tab.scopes = [this.pick(SCOPES)]
-        tab.sync!.scopes('notes').set(tab.scopes)
-        this.count('d2Tolerated')
-        this.note(`${tab.label} scopes [${tab.scopes.join(',')}] (D2: no client tab had a scope)`)
-      }
-    }
     // Every lease stamped so far lapses: only the tabs that pull from now on hold streams.
     const t = Math.max(...this.clients.flatMap((c) => c.tabs.map((tab) => tab.clock.t))) + LEASE + 1
     for (const client of this.clients) for (const tab of client.tabs) tab.clock.t = t
