@@ -14,7 +14,8 @@ export { fetchHandler } from './fetch-handler'
 export type { FetchHandlerOptions } from './fetch-handler'
 // Server entries' declarations refer to Doc; without a public re-export it stays in a private chunk.
 export type { Doc } from '../protocol'
-export { SyncError } from '../protocol'
+export { SyncError, SyncRejected } from '../protocol'
+export type { PushRequest, PushResponse, Reason } from '../protocol'
 export type { SyncErrorCode } from '../protocol'
 
 /**

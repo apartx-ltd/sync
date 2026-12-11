@@ -20,8 +20,22 @@ export type DigestResponse = {
 }
 export type Signal = { collection?: string }
 
+export type PushRequest = { clientId: string; seq: number; name: string; args: unknown; cancel?: true }
+export type PushResponse = { ok: true } | { cancelled: true }
+export type Reason = { code: string; message: string }
+
+/** Thrown by a transport's `push` when the server rejects a mutation for good. */
+export class SyncRejected extends Error {
+  constructor(public reason: Reason) {
+    super(reason.message)
+    this.name = 'SyncRejected'
+  }
+}
+
 export interface Transport {
   pull(req: PullRequest): Promise<PullResponse>
+  /** Sends one queued mutation. Throws `SyncRejected` when the server rejects it. */
+  push?(req: PushRequest): Promise<PushResponse>
   digest?(req: DigestRequest): Promise<DigestResponse>
   onSignal?(cb: (signal?: Signal) => void): () => void
 }
@@ -35,6 +49,9 @@ export type SyncErrorCode =
   | 'reactive_context_required'
   | 'not_available'
   | 'closed'
+  | 'retry'
+  | 'offline'
+  | 'outcome_unknown'
   | 'internal'
 
 export class SyncError extends Error {

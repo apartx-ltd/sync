@@ -1,4 +1,5 @@
 import { SyncError, type Doc } from './protocol'
+import type { Selector, SortSpec } from './query/engine'
 
 /** A Mongo-style index spec: `{ a: 1 }` or a compound `{ a: 1, b: 1 }`. */
 export type IndexSpec = Record<string, 1>
@@ -32,6 +33,34 @@ export function defineCollection<T extends Doc>(def: CollectionDef<T>): Collecti
   }
   if (def.writes === 'crud') {
     throw new SyncError('not_available', 'writes: "crud" is not available until the write path lands')
+  }
+  return def
+}
+
+export interface TxCollection<T extends Doc = Doc> {
+  findOneAsync(selectorOrId: Selector | string): Promise<T | undefined>
+  find(selector?: Selector, options?: { sort?: SortSpec; limit?: number; skip?: number }): { fetchAsync(): Promise<T[]> }
+  insertAsync(doc: T): Promise<string>
+  updateAsync(id: string, modifier: Record<string, unknown>): Promise<number>
+  removeAsync(id: string): Promise<number>
+}
+
+export type MutationTx = Record<string, TxCollection>
+
+export interface MutationDef<A = unknown> {
+  /** Non-empty, no whitespace; `a/b/c` is fine. Names ending in /insert, /update, /remove are reserved for CRUD. */
+  name: string
+  /** Optimistic local effect, replayed over server truth while the mutation is queued. */
+  apply?(tx: MutationTx, args: A): Promise<void>
+  online?: true
+}
+
+export function defineMutation<A>(def: MutationDef<A>): MutationDef<A> {
+  if (!def.name || /\s/.test(def.name)) {
+    throw new SyncError('bad_request', `Invalid mutation name: "${def.name}"`)
+  }
+  if (/\/(insert|update|remove)$/.test(def.name)) {
+    throw new SyncError('bad_request', `Mutation name "${def.name}" is reserved for CRUD`)
   }
   return def
 }
