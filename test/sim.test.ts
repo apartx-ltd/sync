@@ -13,7 +13,7 @@ const cleanSeeds = scale > 0 ? Math.max(1, Math.round(scale / 4)) : 6
 const timeout = 120_000
 
 /** Seeds that once found a defect; each stays in every run. */
-const regressions: number[] = [2, 15, 54, 107]
+const regressions: number[] = [2, 15, 54, 85, 107]
 
 
 describe('sync simulator', () => {
