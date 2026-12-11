@@ -283,7 +283,14 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       try {
         await handler(ctx, req.args)
       } catch (err) {
-        if (classify(err) === 'reject') {
+        // A classify that throws is no verdict: the claim must not stay held, so it counts as a retry.
+        let verdict: 'reject' | 'retry' = 'retry'
+        try {
+          verdict = classify(err)
+        } catch (classifyError) {
+          onError(classifyError, {})
+        }
+        if (verdict === 'reject') {
           const reason: Reason =
             err instanceof SyncRejected
               ? err.reason

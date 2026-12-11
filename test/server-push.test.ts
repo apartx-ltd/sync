@@ -203,6 +203,24 @@ describe('server.push', () => {
     expect(await acked(server)).toBe(0)
   })
 
+  it('a throwing classify counts as a retry: the claim is released and the error reported', async () => {
+    const add = vi.fn(async () => {
+      throw new Error('handler')
+    })
+    const onError = vi.fn()
+    const { server, journal } = setup({
+      mutations: { add },
+      onError,
+      classify: () => {
+        throw new Error('classify')
+      },
+    })
+    await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'retry' })
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(await journal.running('c1', 'u1')).toBeUndefined()
+    expect(await acked(server)).toBe(0)
+  })
+
   it('on retry releases the claim, reports the error and runs the handler again on a repeat', async () => {
     const boom = new Error('db down')
     let fail = true
