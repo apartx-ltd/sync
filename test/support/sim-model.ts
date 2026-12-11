@@ -206,7 +206,12 @@ export type Snapshot = {
  * sent `seq`: the library takes that limit from the live streams or from `_meta` depending on which write
  * rebased last, so the caller runs the model under several limits.
  */
-export async function replayModel(s: Snapshot, noHolder: (seq: number) => boolean): Promise<Map<string, Note>> {
+export async function replayModel(
+  s: Snapshot,
+  noHolder: (seq: number) => boolean,
+  /** Also counts as caught up: the doc's server version is known to include the sent `seq` (see `checkTable`). */
+  included?: (seq: number, id: string) => boolean,
+): Promise<Map<string, Note>> {
   const docs = new Map(s.table)
   for (const b of s.base) {
     if (b.collection !== 'notes') continue
@@ -231,7 +236,7 @@ export async function replayModel(s: Snapshot, noHolder: (seq: number) => boolea
       continue
     }
     for (const [id, doc] of buffer) {
-      if (row.sent && caughtUp(row.seq, id)) continue
+      if (row.sent && (caughtUp(row.seq, id) || included?.(row.seq, id))) continue
       if (doc) docs.set(id, doc)
       else docs.delete(id)
     }

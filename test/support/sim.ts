@@ -49,9 +49,10 @@ export type SimOptions = {
    * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
    * - `future-ack`: the first pull response of a round carries a future `ackedThrough` (the client's highest queued seq);
    * - `stale-ack`: a pull response carries the pages as of its request but the `ackedThrough` as of its answer;
-   * - `skip-handler`: the server records `ok` for a push without running its handler.
+   * - `skip-handler`: the server records `ok` for a push without running its handler;
+   * - `under-ack`: pull responses carry `ackedThrough - 1`, so a delivered effect is replayed again.
    */
-  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler'
+  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack'
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -326,13 +327,15 @@ class Simulation {
   mongo: MongoBackend | null = null
   inner: Journal
   /**
-   * MongoDB only: every server doc's versions in write order (`null`: gone), for I3m. `order` counts writes and
+   * Every server doc's versions in write order (`null`: gone), for I3m and the table check. `order` counts writes and
    * finishes, so a finish knows which versions it follows.
    */
   history = new Map<string, { order: number; doc: Note | null }[]>()
   order = 0
   /** Docs a write bypassing `tracked()` touched: only reconciliation repairs them, so I3m skips them. */
   rawIds = new Set<string>()
+  /** The history position when a mutation's last handler run started (`client:seq`), for the table check. */
+  startOrder = new Map<string, number>()
   finishes: FinishEntry[] = []
   lastSeqOf = new Map<string, number>()
   outcomeOf = new Map<string, Outcome>()
@@ -363,7 +366,7 @@ class Simulation {
     return this.backend.source
   }
 
-  /** MongoDB only: records what changed on the server between two views as new versions in the history. */
+  /** Records what changed on the server between two views as new versions in the history. */
   recordDiff(before: Map<string, Note>, after: Map<string, Note>): void {
     for (const id of new Set([...before.keys(), ...after.keys()])) {
       const doc = after.get(id) ?? null
@@ -372,7 +375,6 @@ class Simulation {
   }
 
   recordVersion(id: string, doc: Note | null): void {
-    if (!this.mongo) return
     const versions = this.history.get(id) ?? []
     versions.push({ order: ++this.order, doc: doc && structuredClone(doc) })
     this.history.set(id, versions)
@@ -447,12 +449,13 @@ class Simulation {
           this.count('handlerCrashes')
           throw new Error('sim: handler crashed')
         }
-        // MongoDB: the handler's writes (the CRUD ones are the library's) enter the history as a diff.
-        const before = this.mongo ? await this.serverDocs() : null
+        // The handler's writes (the CRUD ones are the library's) enter the history as a diff.
+        const before = await this.serverDocs()
+        this.startOrder.set(key, this.order)
         try {
           await handler(ctx, args)
         } finally {
-          if (before) this.recordDiff(before, await this.serverDocs())
+          this.recordDiff(before, await this.serverDocs())
         }
         this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
       }
@@ -466,7 +469,10 @@ class Simulation {
     })
     const real = this.server
     this.simServer = {
-      pull: (ctx, req) => real.pull(ctx, req),
+      pull: async (ctx, req) => {
+        const res = await real.pull(ctx, req)
+        return this.o.breakage === 'under-ack' ? { ...res, ackedThrough: Math.max(0, res.ackedThrough - 1) } : res
+      },
       digest: (ctx, req) => real.digest(ctx, req),
       changed: real.changed,
       push: async (ctx, req) => {
@@ -787,6 +793,7 @@ class Simulation {
       this.checkI2(client, s)
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
+      await this.checkTable(client, s)
     }
     this.rebased.clear()
     this.rebaseKinds.clear()
@@ -892,6 +899,34 @@ class Simulation {
           `I3m ${client.name}: stream ${r.key} acked ${r.acked}, doc ${id} ${isHeld ? `held as ${canon(view)}` : 'not held'}, but at that finish the server had ${canon(versions[k].doc)}; since: ${canon(newer.slice(1).map((v) => v.doc))}`,
         )
       }
+    }
+  }
+
+  /**
+   * No effect twice in the table: a held doc whose `_base` version already includes a sent row's effect must
+   * not get that row replayed. "Includes": the first history version equal to `_base` was written after that
+   * row's (successful) handler run started. Rows the library replays but whose effect the server version
+   * has are skipped in this model; any difference from the table is an effect shown twice.
+   */
+  async checkTable(client: Client, s: Snapshot): Promise<void> {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const held = new Set(s.members.filter((m) => m.collection === 'notes').map((m) => m.id))
+    const checked = (id: string) => held.has(id) && baseOf.has(id) && !this.rawIds.has(id) && !client.lost.has(id)
+    const included = (seq: number, id: string): boolean => {
+      if (!checked(id)) return false
+      const outcome = this.outcomeOf.get(`${client.clientId}:${seq}`)
+      const start = this.startOrder.get(`${client.clientId}:${seq}`)
+      if (!outcome || !('ok' in outcome) || start === undefined) return false
+      const first = this.history.get(id)?.find((v) => canon(v.doc) === canon(baseOf.get(id)))
+      return !!first && first.order > start
+    }
+    const [limit] = client.candidates!.keys()
+    const model = await replayModel(s, (seq) => seq <= limit, included)
+    for (const id of [...baseOf.keys()].sort()) {
+      if (!checked(id) || canon(s.table.get(id) ?? null) === canon(model.get(id) ?? null)) continue
+      throw new Violation(
+        `Table ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, but its server version ${canon(baseOf.get(id))} already has the effect of a replayed row: ${canon(model.get(id) ?? null)}\n${await this.explain(client, s, id)}`,
+      )
     }
   }
 

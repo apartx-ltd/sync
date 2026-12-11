@@ -20,6 +20,10 @@ const timeout = 120_000
 const regressions: number[] = [2]
 
 describe('sync simulator on MongoDB', () => {
+  it('self-check: an effect shown twice in the table fails the table check', async () => {
+    await expect(runSim({ ...base, seed: 7, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+  }, timeout)
+
   it('is deterministic for a seed', async () => {
     const o: SimOptions = { ...base, seed: 3, steps: 120, faults: faulty }
     const a = await runSim(o)

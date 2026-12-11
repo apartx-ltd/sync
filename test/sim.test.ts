@@ -35,6 +35,10 @@ describe('sync simulator', () => {
     it('ok without running the handler fails Q5', async () => {
       await expect(runSim({ ...o, breakage: 'skip-handler' })).rejects.toThrow(/Q5/)
     }, timeout)
+
+    it('an ack one short shows an effect twice and fails the table check', async () => {
+      await expect(runSim({ ...o, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+    }, timeout)
   })
 
   it('is deterministic for a seed', async () => {
