@@ -83,7 +83,8 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   /**
    * Sends the queue, then runs one round now (after the current one, if any); rejects when the transport
    * fails or the queue is stuck. The round runs even when the queue is stuck. While a mutation of this
-   * client runs on the server the round ends early and resolves; it runs again once that push settles.
+   * client runs on the server the round ends early and resolves; a running scheduler runs it again once
+   * that push settles (with `autoStart: false` or after `stop()`, call `pull()` again).
    */
   pull(): Promise<void>
   resync(collection: keyof C & string): Promise<void>

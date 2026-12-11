@@ -29,6 +29,10 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      # More simulator seeds than `npm test` runs (about two minutes).
+      - run: npm run test:sim
+        env:
+          SIM_SEEDS: 50
       - run: npm run build
       # Every entry loads from dist with plain Node (svelte is skipped: it needs the consumer's compiler).
       - name: Smoke-import the built entries
