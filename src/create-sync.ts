@@ -2,7 +2,7 @@ import { liveQuery } from 'dexie'
 import type Dexie from 'dexie'
 import { clientId as readClientId, openDatabase, randomId } from './db'
 import { crudMutations } from './crud'
-import type { CollectionDef, MutationDef } from './define'
+import type { CollectionDef, MutationDef, ResultOf } from './define'
 import { SyncError, SyncRejected, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
@@ -15,7 +15,7 @@ import { createStatus, type Status } from './status'
 import { enqueue, hasWrites, rebase, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
 import { claimOrphans, isUnsent, pushQueue, tabLock, type PushResult } from './write/pusher'
 
-type Mutations = Record<string, MutationDef<any>>
+type Mutations = Record<string, MutationDef<any, any>>
 
 export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   name: string
@@ -51,7 +51,10 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
 
 type DocOf<D> = D extends CollectionDef<infer T extends Doc> ? T : never
 /** The arguments of a mutation. */
-export type ArgsOf<D> = D extends MutationDef<infer A> ? A : never
+export type ArgsOf<D> = D extends MutationDef<infer A, any> ? A : never
+
+/** What an online mutation's caller gets. */
+type Waiter = { resolve(value: { seq: number; result: unknown }): void; reject(error: unknown): void }
 
 export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   collections: { [K in keyof C]: Collection<DocOf<C[K]>> }
@@ -61,12 +64,18 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   /**
    * Queues a mutation, applies its local effect at once and resolves with its `seq`. An online mutation
    * (`online: true`) has no local effect and is never queued offline: it is sent at once, after the
-   * mutations queued before it, and resolves with its `seq` once the server ran it. It rejects with
+   * mutations queued before it, and resolves with `{ seq, result }` once the server ran it, `result`
+   * being what the server handler resolved with (`undefined` when it sent none). It rejects with
    * `offline` when offline at call time, with the server's `SyncRejected`, with `outcome_unknown` when
    * the push stopped at it (it is then cancelled on the server, or answered with its earlier outcome),
-   * or with `closed`.
+   * with `result_too_large` when the server ran it but did not store the result (longer than
+   * `limits.result` or not encodable), or with `closed`.
    */
-  mutate: { [K in keyof M]: (args: ArgsOf<M[K]>) => Promise<number> }
+  mutate: {
+    [K in keyof M]: M[K] extends { online: true }
+      ? (args: ArgsOf<M[K]>) => Promise<{ seq: number; result: ResultOf<M[K]> }>
+      : (args: ArgsOf<M[K]>) => Promise<number>
+  }
   /** Sends the queue until it is empty or a row cannot go now; rejects with the error that stopped it. */
   push(): Promise<void>
   outbox: { list(): Promise<OutboxRow[]>; subscribe(run: (rows: OutboxRow[]) => void): () => void }
@@ -154,7 +163,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
   /** Callers of online mutations waiting for their outcome, by `seq`. */
-  const waiters = new Map<number, { resolve(seq: number): void; reject(error: unknown): void }>()
+  const waiters = new Map<number, Waiter>()
 
   /**
    * Rejects every waiting online mutation and gives up the tab lock: the rows stay, and the next push
@@ -382,8 +391,13 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   }
 
   /** The error or value an online mutation's caller gets for its outcome. */
-  function tell(waiter: { resolve(seq: number): void; reject(error: unknown): void }, seq: number, outcome: OnlineOutcome): void {
-    if ('ok' in outcome) return waiter.resolve(seq)
+  function tell(waiter: Waiter, seq: number, outcome: OnlineOutcome): void {
+    if ('ok' in outcome && outcome.tooLarge) {
+      return waiter.reject(
+        new SyncError('result_too_large', `the result of mutation #${seq} was not stored: too large or not encodable; the mutation ran`),
+      )
+    }
+    if ('ok' in outcome) return waiter.resolve({ seq, result: outcome.result })
     if ('rejected' in outcome) return waiter.reject(new SyncRejected(outcome.rejected))
     if ('offline' in outcome) return waiter.reject(new SyncError('offline', `mutation #${seq} was not sent: the network went away`))
     waiter.reject(new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown; it is being cancelled`))
@@ -562,14 +576,14 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   }
 
   /** Queues an online mutation and sends the queue at once; resolves or rejects with its outcome. */
-  async function online(name: string, args: unknown): Promise<number> {
+  async function online(name: string, args: unknown): Promise<{ seq: number; result: unknown }> {
     if (closed) throw closedError
     if (!status.current.online) throw new SyncError('offline', `"${name}" needs the network`)
     const write = await writeDeps()
     const seq = await enqueue(write, name, args, { online: true, tab: tabId })
     if (closed) throw closedError
     // Registered in the same microtask run as the commit: no push can have answered for the row yet.
-    const outcome = new Promise<number>((resolve, reject) => waiters.set(seq, { resolve, reject }))
+    const outcome = new Promise<{ seq: number; result: unknown }>((resolve, reject) => waiters.set(seq, { resolve, reject }))
     sendQueue().then(
       () => {
         if (!waiters.has(seq)) scheduler.kick()
@@ -593,7 +607,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     return outcome
   }
 
-  const known: Record<string, (args: unknown) => Promise<number>> = {}
+  const known: Record<string, (args: unknown) => Promise<unknown>> = {}
   for (const [key, def] of Object.entries(mutationDefs)) {
     known[key] = def.online ? (args) => online(def.name, args) : (args) => queue(def.name, args)
   }

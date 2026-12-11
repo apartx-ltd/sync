@@ -83,10 +83,10 @@ describe('online mutations', () => {
     await sync.close()
   })
 
-  it('success: resolves with the seq once the server ran it, without a local effect', async () => {
+  it('success: resolves with { seq, result } once the server ran it, without a local effect', async () => {
     const { make, paid } = setup()
     const sync = make()
-    expect(await sync.mutate.pay({ amount: 5 })).toBe(1)
+    expect(await sync.mutate.pay({ amount: 5 })).toEqual({ seq: 1, result: undefined })
     expect(paid).toEqual([{ amount: 5 }])
     expect(await sync.outbox.list()).toEqual([])
     expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([])
@@ -178,7 +178,7 @@ describe('online mutations', () => {
     expect(transport.pushCalls.at(-1)?.seq).toBe(3)
     expect(await settledYet(paying)).toBe(false)
     await transport.release(transport.pending()[0].id, 'deliver')
-    expect(await paying).toBe(3)
+    expect(await paying).toEqual({ seq: 3, result: undefined })
     await sync.close()
   })
 
@@ -249,10 +249,10 @@ describe('online mutations', () => {
       return { make, name, a, b, transport, paid, paying, outcome, runB }
     }
 
-    it('the other tab sends the online row: the owner resolves with its seq', async () => {
+    it('the other tab sends the online row: the owner resolves with its seq and result', async () => {
       const { a, b, transport, paid, paying, runB } = await busyB(5)
       await runB()
-      expect(await paying).toBe(2)
+      expect(await paying).toEqual({ seq: 2, result: undefined })
       expect(paid).toEqual([{ amount: 5 }])
       expect(transport.pushCalls.some((c) => c.seq === 2)).toBe(false)
       await vi.waitFor(async () => expect((await a.outbox.list()).filter((r) => r.seq === 2)).toEqual([]))
@@ -276,10 +276,151 @@ describe('online mutations', () => {
       expect((await c.outbox.list()).find((r) => r.seq === 2)).toMatchObject({ online: true })
       expect((await c.outbox.list()).find((r) => r.seq === 2)?.cancel).toBeUndefined()
       await runB()
-      expect(await paying).toBe(2)
+      expect(await paying).toEqual({ seq: 2, result: undefined })
       expect(paid).toEqual([{ amount: 5 }])
       await Promise.all([a.close(), b.close(), c.close()])
     })
+  })
+})
+
+describe('online mutation results', () => {
+  const resultMutations = {
+    add: defineMutation<{ id: string; title: string }>({
+      name: 'notes/add',
+      async apply(tx, args) {
+        await tx.notes.insertAsync({ _id: args.id, title: args.title })
+      },
+    }),
+    stamp: defineMutation<{ n: number }, { n: number; at: Date }>({ name: 'notes/stamp', online: true }),
+    empty: defineMutation<{ id: string }, null>({ name: 'notes/empty', online: true }),
+    none: defineMutation<{ id: string }>({ name: 'notes/none', online: true }),
+    big: defineMutation<{ id: string }, string>({ name: 'notes/big', online: true }),
+  }
+
+  function setupResults() {
+    const source = memorySource<Ctx, Note>({ visible: () => true })
+    const server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.user,
+      sources: { notes: source },
+      journal: memoryJournal(),
+      onError: () => {},
+      limits: { result: 100 },
+      mutations: {
+        async 'notes/add'(_ctx, args) {
+          const { id, title } = args as { id: string; title: string }
+          source.put({ _id: id, title })
+        },
+        async 'notes/stamp'(_ctx, args) {
+          return { n: (args as { n: number }).n, at: new Date(5) }
+        },
+        async 'notes/empty'() {
+          return null
+        },
+        async 'notes/none'() {},
+        async 'notes/big'() {
+          return 'x'.repeat(500)
+        },
+      },
+    })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const make = (name = uniqueName(), t: Transport = transport) =>
+      createSync({ name, collections: { notes }, mutations: resultMutations, transport: t, engine: mingoEngine(), autoStart: false })
+    return { server, transport, make }
+  }
+
+  it('resolves an online mutation with { seq, result }', async () => {
+    const { make } = setupResults()
+    const sync = make()
+    const answer = await sync.mutate.stamp({ n: 1 })
+    expect(answer).toEqual({ seq: 1, result: { n: 1, at: new Date(5) } })
+    expect(answer.result.at).toBeInstanceOf(Date)
+    expect(await sync.outbox.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('resolves with result null and with result undefined', async () => {
+    const { make } = setupResults()
+    const sync = make()
+    const empty = await sync.mutate.empty({ id: 'a' })
+    expect(empty).toEqual({ seq: 1, result: null })
+    expect(empty.result).toBeNull()
+    const none = await sync.mutate.none({ id: 'a' })
+    expect(none).toEqual({ seq: 2, result: undefined })
+    expect(Object.hasOwn(none, 'result')).toBe(true)
+    await sync.close()
+  })
+
+  it('rejects with result_too_large when the server sent tooLarge', async () => {
+    const { make } = setupResults()
+    const sync = make()
+    const err = await sync.mutate.big({ id: 'a' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'result_too_large' })
+    expect((err as SyncError).message).toBe('the result of mutation #1 was not stored: too large or not encodable; the mutation ran')
+    expect(await sync.outbox.list()).toEqual([])
+    expect(await sync.rejected.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('delivers the result to the owning tab when another tab sent it', async () => {
+    const { make, server } = setupResults()
+    const name = uniqueName()
+    const bTransport = inProcessTransport(server, { user: 'u1' })
+    const a = make(name)
+    const b = make(name, bTransport)
+    await Promise.all([a.ready, b.ready])
+    await b.mutate.add({ id: 'b', title: 'B' })
+    bTransport.hold()
+    const bPush = b.push()
+    await vi.waitFor(() => expect(bTransport.pending()).toHaveLength(1))
+    const stamping = a.mutate.stamp({ n: 7 })
+    await vi.waitFor(async () => expect((await a.outbox.list()).map((r) => r.seq)).toEqual([1, 2]))
+    await bTransport.release(bTransport.pending()[0].id, 'deliver')
+    await vi.waitFor(() => expect(bTransport.pending()).toHaveLength(1))
+    expect(bTransport.pushCalls.at(-1)).toMatchObject({ seq: 2, name: 'notes/stamp', online: true })
+    await bTransport.release(bTransport.pending()[0].id, 'deliver')
+    await bPush
+    const answer = await stamping
+    expect(answer).toEqual({ seq: 2, result: { n: 7, at: new Date(5) } })
+    expect(answer.result.at).toBeInstanceOf(Date)
+    await Promise.all([a.close(), b.close()])
+  })
+
+  it('sends online: true only for online rows', async () => {
+    const { make, transport } = setupResults()
+    const sync = make()
+    await sync.mutate.add({ id: 'a', title: 'A' })
+    await sync.mutate.stamp({ n: 1 })
+    expect(transport.pushCalls).toHaveLength(2)
+    expect(transport.pushCalls[0]).toMatchObject({ seq: 1, name: 'notes/add' })
+    expect(Object.hasOwn(transport.pushCalls[0], 'online')).toBe(false)
+    expect(transport.pushCalls[1]).toMatchObject({ seq: 2, name: 'notes/stamp', online: true })
+    await sync.close()
+  })
+
+  it('still resolves a queued mutation with its seq', async () => {
+    const { make } = setupResults()
+    const sync = make()
+    expect(await sync.mutate.add({ id: 'a', title: 'A' })).toBe(1)
+    await sync.close()
+  })
+
+  it('a cancel carries no online field', async () => {
+    const { make, transport } = setupResults()
+    const sync = make()
+    transport.hold()
+    const stamping = sync.mutate.stamp({ n: 1 })
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'drop-response')
+    await expect(stamping).rejects.toMatchObject({ code: 'outcome_unknown' })
+    const pushing = sync.push()
+    await vi.waitFor(() => expect(transport.pending()).toHaveLength(1))
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await pushing
+    expect(transport.pushCalls[1]).toMatchObject({ seq: 1, cancel: true })
+    expect(Object.hasOwn(transport.pushCalls[1], 'online')).toBe(false)
+    expect(await sync.outbox.list()).toEqual([])
+    await sync.close()
   })
 })
 

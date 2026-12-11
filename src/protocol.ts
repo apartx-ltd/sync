@@ -59,6 +59,7 @@ export type SyncErrorCode =
   | 'busy'
   | 'offline'
   | 'outcome_unknown'
+  | 'result_too_large'
   | 'internal'
 
 export class SyncError extends Error {
