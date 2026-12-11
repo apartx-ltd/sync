@@ -634,7 +634,11 @@ class Simulation {
         throw new Violation(`I3 ${client.name}: ${what} acked ${acked} at checkpoint ${checkpoint}, but that finish was at version ${entry.version}`)
       }
     }
-    for (const r of s.streams) if (r.acked !== undefined) checkAck(`stream ${r.key}`, r.acked, r.checkpoint ?? 0)
+    // A reset stream keeps the `acked` of its last drain while it pulls again from null (`sweepPending`):
+    // the checkpoint that covered that finish is gone, and the next drain sets `acked` with a new one.
+    for (const r of s.streams) {
+      if (r.acked !== undefined) checkAck(`stream ${r.key}`, r.acked, r.sweepPending ? undefined : (r.checkpoint ?? 0))
+    }
     checkAck('_meta acked', (s.meta.get('acked') as number | undefined) ?? 0)
   }
 

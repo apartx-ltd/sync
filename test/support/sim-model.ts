@@ -197,7 +197,7 @@ export type Snapshot = {
   outbox: { seq: number; name: string; args: unknown; sent?: true; online?: true; cancel?: true }[]
   rejected: { seq: number; name: string; reason: { code: string } }[]
   members: { collection: string; scope: string; id: string }[]
-  streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean; doubts?: boolean; gen?: number }[]
+  streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean; doubts?: boolean; gen?: number; sweepPending?: boolean }[]
   meta: Map<string, unknown>
 }
 

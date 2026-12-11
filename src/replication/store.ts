@@ -181,12 +181,14 @@ async function updateRow(db: Dexie, key: StreamKey, patch: (row: StreamRow) => v
   })
 }
 
-/** Pulls the stream again from null; docs not delivered again are swept when it completes. */
+/**
+ * Pulls the stream again from null; docs not delivered again are swept when it completes. `acked` stays:
+ * every finished mutation up to it is in server truth, which is all the reset stream can deliver.
+ */
 function resetRow(row: StreamRow): void {
   row.checkpoint = null
   row.gen += 1
   row.sweepPending = true
-  delete row.acked
   clearSuspects(row)
 }
 

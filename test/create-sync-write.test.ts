@@ -323,6 +323,57 @@ describe('createSync write path: confirmations found by the simulator', () => {
     await sync.close()
   })
 
+  it('a stream reset keeps its acked: a confirmed effect is not replayed before the stream drains again', async () => {
+    const { put, transport, sync } = counterSetup()
+    const n = async () => (await sync.collections.counters.findOneAsync('x'))?.n
+    put({ _id: 'x', scope: 'a', n: 0 })
+    sync.scopes('counters').set(['a'])
+    await sync.pull()
+    await sync.mutate.bump({ id: 'x' })
+
+    // As above: the push's response is lost, a round drains stream a (acked = 1), the repeated push confirms.
+    transport.hold()
+    const lost = sync.push().catch(() => {})
+    await tick()
+    await transport.release(transport.pending()[0].id, 'drop-response')
+    await lost
+    const round = sync.pull().catch(() => {})
+    await tick()
+    await transport.release(transport.pending()[0].id, 'drop-request')
+    await tick()
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await round
+    const again = sync.push()
+    await tick()
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await again
+    expect(await n()).toBe(1)
+
+    // A server doc the client lacks: resync resets stream a at once; its round's pull stays parked.
+    put({ _id: 'y', scope: 'a', n: 0 })
+    const resync = sync.resync('counters').catch(() => {})
+    for (let i = 0; i < 3; i++) {
+      await tick()
+      await transport.release(transport.pending()[0].id, 'deliver') // total, buckets, ids
+    }
+    await tick()
+    expect(transport.pending().map((c) => c.op)).toEqual(['pull'])
+    expect(await n()).toBe(1)
+
+    // A rebase before stream a drains again: the first bump stays caught up, only the second is new.
+    await sync.mutate.bump({ id: 'x' })
+    const second = sync.push()
+    await tick()
+    await transport.release(transport.pending().find((c) => c.op === 'push')!.id, 'deliver')
+    await second
+    expect(await n()).toBe(2)
+
+    for (const c of transport.pending()) await transport.release(c.id, 'deliver')
+    await resync
+    expect(await n()).toBe(2)
+    await sync.close()
+  })
+
   it('with no active scope, a round still confirms sent mutations; with none sent it sends no request', async () => {
     const { put, transport, sync } = counterSetup()
     put({ _id: 'x', scope: 'a', n: 0 })
