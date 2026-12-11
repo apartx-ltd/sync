@@ -333,8 +333,6 @@ class Simulation {
   order = 0
   /** Docs a write bypassing `tracked()` touched: only reconciliation repairs them, so I3m skips them. */
   rawIds = new Set<string>()
-  /** I3m findings already counted (client, stream, acked, doc). */
-  i3mSeen = new Set<string>()
   finishes: FinishEntry[] = []
   lastSeqOf = new Map<string, number>()
   outcomeOf = new Map<string, Outcome>()
@@ -788,6 +786,7 @@ class Simulation {
       await this.checkI1(client, s)
       this.checkI2(client, s)
       this.checkI3(client, s)
+      if (this.mongo) this.checkI3m(client, s)
     }
     this.rebased.clear()
     this.rebaseKinds.clear()
@@ -860,26 +859,25 @@ class Simulation {
       if (r.acked !== undefined) checkAck(`stream ${r.key}`, r.acked, r.sweepPending ? undefined : (r.checkpoint ?? 0))
     }
     checkAck('_meta acked', (s.meta.get('acked') as number | undefined) ?? 0)
-    if (this.mongo) this.checkI3m(client, s)
   }
 
   /**
-   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data. A stream with `acked`
-   * N (not reset since) holds every doc at least as new as the server had it at N's finish: for each doc, its
-   * membership in the stream and its server-truth content (the `_base` copy, else the table) match versions no
-   * older than the one current at that finish. Docs a raw write or a local loss touched are skipped.
-   *
-   * Counted as `i3m`; `SIM_STRICT_I3M=1` makes it a violation (see the task 12 report, defect D4).
+   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data.
+   * A clean stream with `acked` N (not reset since) holds every doc at least as new as the server had it at N's
+   * finish: for each doc, its membership in the stream and its server-truth content (the `_base` copy, else the
+   * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
+   * are skipped.
    */
   checkI3m(client: Client, s: Snapshot): void {
     const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id)
     for (const r of s.streams) {
-      if (!r.acked || r.sweepPending || r.collection !== 'notes') continue
+      if (!r.acked || r.sweepPending || r.dirty || r.collection !== 'notes') continue
       const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
       if (!finish) continue // I3 already failed
       const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
       for (const [id, versions] of this.history) {
-        if (this.rawIds.has(id) || client.lost.has(id)) continue
+        if (skip(id)) continue
         let k = -1
         for (let i = 0; i < versions.length && versions[i].order < finish.order; i++) k = i
         if (k < 0) continue
@@ -890,13 +888,9 @@ class Simulation {
         const member = newer.some((v) => inStream(v.doc) === isHeld)
         const content = !isHeld || newer.some((v) => canon(v.doc) === canon(view))
         if (member && content) continue
-        const key = `${client.name}|${r.key}|${r.acked}|${id}`
-        if (this.i3mSeen.has(key)) continue
-        this.i3mSeen.add(key)
-        this.count('i3m')
-        const detail = `I3m ${client.name}: stream ${r.key} acked ${r.acked}, doc ${id} ${isHeld ? `held as ${canon(view)}` : 'not held'}, but at that finish the server had ${canon(versions[k].doc)}; since: ${canon(newer.slice(1).map((v) => v.doc))}`
-        if (process.env.SIM_STRICT_I3M) throw new Violation(detail)
-        if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `${detail}\n`)
+        throw new Violation(
+          `I3m ${client.name}: stream ${r.key} acked ${r.acked}, doc ${id} ${isHeld ? `held as ${canon(view)}` : 'not held'}, but at that finish the server had ${canon(versions[k].doc)}; since: ${canon(newer.slice(1).map((v) => v.doc))}`,
+        )
       }
     }
   }

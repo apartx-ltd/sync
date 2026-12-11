@@ -17,7 +17,7 @@ const steps = 200
 const timeout = 120_000
 
 /** Seeds that once found a defect on this backend; each stays in every run. */
-const regressions: number[] = []
+const regressions: number[] = [2]
 
 describe('sync simulator on MongoDB', () => {
   it('is deterministic for a seed', async () => {
