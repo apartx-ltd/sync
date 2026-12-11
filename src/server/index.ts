@@ -226,8 +226,10 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       let ackedThrough = await journal.lastSeq(req.clientId, owner)
       for (let attempt = 0; ; attempt++) {
         const streams = await read(ackedThrough)
-        const after = await journal.lastSeq(req.clientId, owner)
+        // The claim first: one still running is busy; one finished before or in between moves `lastSeq`; one
+        // begun after this check wrote nothing the pages could hold.
         await idle()
+        const after = await journal.lastSeq(req.clientId, owner)
         if (after === ackedThrough) return { ackedThrough, streams }
         // Still moving after three re-runs: the pages go out, but no stream drains on them.
         if (attempt === 3) return { ackedThrough, streams: streams.map((s) => (s.error ? s : { ...s, hasMore: true })) }

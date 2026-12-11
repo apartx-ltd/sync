@@ -298,6 +298,46 @@ describe('pull ackedThrough', () => {
     late.resolve()
   })
 
+  it('checks the running claim before the second lastSeq: a finish landing between them is not missed', async () => {
+    const inner = memoryJournal()
+    const finishing = deferred()
+    const finished = deferred()
+    let read = false
+    // The finish of seq 1 waits until the lastSeq read after the sources: it completes before that read returns.
+    const journal: Journal = {
+      lastSeq: async (c, o) => {
+        const value = await inner.lastSeq(c, o)
+        if (!read) return value
+        finishing.resolve()
+        await finished.promise
+        return value
+      },
+      running: (c, o) => inner.running(c, o),
+      begin: (c, o, seq) => inner.begin(c, o, seq),
+      release: (c, seq) => inner.release(c, seq),
+      finish: async (c, seq, outcome) => {
+        await finishing.promise
+        await inner.finish(c, seq, outcome)
+        finished.resolve()
+      },
+    }
+    let server!: ReturnType<typeof setup>['server']
+    let wrote = false
+    const source: Source<Ctx> = {
+      async pull(ctx) {
+        // Seq 1 begins after the first checks; its handler writes before the pages are read.
+        void server.push(ctx, req(1))
+        while (!wrote) await new Promise((r) => setTimeout(r, 0))
+        read = true
+        return { changes: [{ id: 'x', doc: { _id: 'x', n: 1 } }], checkpoint: 1, hasMore: false }
+      },
+    }
+    ;({ server } = setup({ journal, sources: { notes: source }, mutations: { add: async () => void (wrote = true) } }))
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    await expect(server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })).rejects.toMatchObject({ code: 'busy' })
+    finishing.resolve()
+  })
+
   it('re-runs the sources when a mutation of the client finishes during their query, and acks the stable value', async () => {
     let server!: ReturnType<typeof setup>['server']
     let runs = 0
