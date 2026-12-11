@@ -270,6 +270,17 @@ describe('pull ackedThrough', () => {
     expect(await acked(server)).toBe(2)
   })
 
+  it('rejects a clientId that is not a non-empty string as bad_request when a journal is configured', async () => {
+    const { server, journal } = setup()
+    const lastSeq = vi.spyOn(journal, 'lastSeq')
+    const bad = (v: unknown) => v as never
+    for (const clientId of [undefined, '', 7]) {
+      const r = clientId === undefined ? { limit: 10, streams: [] } : { clientId, limit: 10, streams: [] }
+      await expect(server.pull(u1, bad(r))).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(lastSeq).not.toHaveBeenCalled()
+  })
+
   it('a journal failure in pull is not hidden as a stream error', async () => {
     const journal: Journal = { ...memoryJournal(), lastSeq: async () => Promise.reject(new Error('journal down')) }
     const pull = vi.fn(async () => ({ changes: [], checkpoint: null, hasMore: false }))

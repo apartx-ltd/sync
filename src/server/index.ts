@@ -152,6 +152,9 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (!Number.isInteger(req.limit) || req.limit <= 0) {
         throw new SyncError('bad_request', 'limit must be a positive integer')
       }
+      if (journal && (typeof req.clientId !== 'string' || req.clientId === '')) {
+        throw new SyncError('bad_request', 'clientId must be a non-empty string')
+      }
       // Read before any source: a mutation finished while sources run may not be visible in their changes yet.
       const ackedThrough = journal ? await journal.lastSeq(req.clientId, owner) : 0
       const memo = {}
