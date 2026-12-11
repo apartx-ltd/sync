@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Collection } from 'mongodb'
+import { ObjectId, type Collection } from 'mongodb'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { writeHooks, type WriteHooks } from '../src/server-mongo/write-hooks'
@@ -115,6 +115,16 @@ describe('writeHooks', () => {
     expect(signals.flat()).toEqual(['u1'])
     const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
     expect(logged.ids).toEqual([])
+  })
+
+  it('updated logs a move of a doc with an ObjectId _id', async () => {
+    const { hooks, source } = await setup()
+    const hex = '65a1b2c3d4e5f60718293a4b'
+    const before = { _id: new ObjectId(hex), owner: 'u1', scope: 's1' } as unknown as Doc
+    const after = { _id: new ObjectId(hex), owner: 'u1', scope: 's2' } as unknown as Doc
+    await hooks.updated([before], [after])
+    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
+    expect(logged.ids).toEqual([hex])
   })
 
   it('update rejects a replacement document', async () => {

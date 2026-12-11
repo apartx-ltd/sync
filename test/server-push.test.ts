@@ -588,6 +588,31 @@ describe('inProcessTransport push and gates', () => {
       expect(run).toHaveBeenCalledTimes(1)
     })
 
+    it('records tooLarge when the journal cannot store the result, and reports the error', async () => {
+      const inner = memoryJournal()
+      const storeError = new Error('document too large')
+      const journal: Journal = {
+        ...inner,
+        finish: async (clientId, seq, outcome) => {
+          if ('result' in outcome) throw storeError
+          return inner.finish(clientId, seq, outcome)
+        },
+      }
+      const onError = vi.fn()
+      const { server, run } = withHandler(() => ({ n: 1 }), { journal, onError })
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(onError).toHaveBeenCalledWith(storeError, {})
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+
+    it('lets a second journal failure propagate', async () => {
+      const inner = memoryJournal()
+      const journal: Journal = { ...inner, finish: async () => Promise.reject(new Error('journal down')) }
+      const { server } = withHandler(() => ({ n: 1 }), { journal })
+      await expect(server.push(u1, r(1))).rejects.toThrow('journal down')
+    })
+
     it('keeps a result of exactly limits.result characters', async () => {
       const { server } = withHandler(() => 'abc', { limits: { result: 5 } })
       expect(await server.push(u1, r(1))).toEqual({ ok: true, result: 'abc' })

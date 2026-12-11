@@ -338,7 +338,16 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
           outcome = { ok: true, result: encoded }
         }
       }
-      await journal.finish(clientId, seq, outcome)
+      try {
+        await journal.finish(clientId, seq, outcome)
+      } catch (err) {
+        // The effect stands; a journal that cannot store the result (a document size limit) records it as
+        // done without the value. A second failure propagates as any other journal failure.
+        if (!('result' in outcome)) throw err
+        onError(err, {})
+        outcome = { ok: true, tooLarge: true }
+        await journal.finish(clientId, seq, outcome)
+      }
       // No signal here: handlers that write through `tracked()` signal their collections themselves.
       return answer(outcome)
     },

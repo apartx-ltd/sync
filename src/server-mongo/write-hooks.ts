@@ -60,11 +60,12 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
     async updated(before, after) {
       if (!accessField) return
-      const byId = new Map(after.map((d) => [d._id, d]))
+      // Keyed by the string form: an ObjectId `_id` differs by reference between the two reads.
+      const byId = new Map(after.map((d) => [String(d._id), d]))
       const moved: { id: string; access: string }[] = []
       const touched: Doc[] = []
       for (const b of before) {
-        const a = byId.get(b._id)
+        const a = byId.get(String(b._id))
         touched.push(b)
         if (a) touched.push(a)
         const access = keyOf(b)
