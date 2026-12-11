@@ -51,9 +51,15 @@ describe('sync simulator', () => {
     }, timeout)
   }
 
+  /** Stats summed over the faulty seeds, for the coverage floors. */
+  const totals: Record<string, number> = {}
+  let faultyRuns = 0
+
   for (let seed = 1; seed <= faultySeeds; seed++) {
     it(`faults, seed ${seed}`, async () => {
-      await runSim({ ...base, seed, steps: 300, faults: faulty })
+      const { stats } = await runSim({ ...base, seed, steps: 300, faults: faulty })
+      for (const [k, v] of Object.entries(stats)) totals[k] = (totals[k] ?? 0) + v
+      faultyRuns++
     }, timeout)
   }
 
@@ -62,4 +68,11 @@ describe('sync simulator', () => {
       await runSim({ ...base, seed: 1000 + seed, steps: 1000, faults: clean })
     }, timeout)
   }
+
+  // Runs after the seeds above (tests in a file run in order): each case happened at least once.
+  it('coverage floors across the faulty seeds', (ctx) => {
+    if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
+    const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow']
+    for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+  })
 })

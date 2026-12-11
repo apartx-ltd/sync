@@ -11,14 +11,27 @@
 import { appendFileSync } from 'node:fs'
 import Dexie from 'dexie'
 import { createSync, type Sync } from '../../src/create-sync'
-import { defineCollection, defineMutation, type MutationTx, type TxCollection } from '../../src/define'
-import { mingoEngine } from '../../src/engine-mingo'
-import { SyncError, SyncRejected, type Doc, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
-import type { Selector, SortSpec } from '../../src/query/engine'
+import { SyncError, SyncRejected, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
 import { createSyncServer, memoryJournal, type Journal, type Outcome, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { inProcessTransport } from './in-process-transport'
+import {
+  LEASE,
+  ONLINE,
+  SCOPES,
+  canon,
+  clientMutations,
+  engine,
+  liveAckedAt,
+  notesDef,
+  replayModel,
+  serverEffect,
+  type Args,
+  type Ctx,
+  type Note,
+  type Snapshot,
+} from './sim-model'
 
 export type SimOptions = {
   seed: number
@@ -30,7 +43,7 @@ export type SimOptions = {
   /**
    * Test-only breakages proving the checks catch real defects (none in normal runs):
    * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
-   * - `future-ack`: every pull response carries a future `ackedThrough` (the client's highest queued seq);
+   * - `future-ack`: the first pull response of a round carries a future `ackedThrough` (the client's highest queued seq);
    * - `stale-ack`: a pull response carries the pages as of its request but the `ackedThrough` as of its answer;
    * - `skip-handler`: the server records `ok` for a push without running its handler.
    */
@@ -87,251 +100,15 @@ async function settle(): Promise<void> {
   throw new Error('settle: the system never went idle')
 }
 
-/** Key-sorted JSON, so equal docs compare equal whatever their key order. */
-function canon(value: unknown): string {
-  return JSON.stringify(value, (_k, v) =>
-    v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : v,
-  )
-}
 
 class Violation extends Error {}
 
-// ---------------------------------------------------------------------------------------------------------
-// The domain: notes owned by a user, each in one scope
-
-type Note = Doc & { owner: string; scope: string; title: string; n: number }
-type Ctx = { owner: string; god?: true; clientId?: string; seq?: number }
-
-const SCOPES = ['a', 'b', 'c']
-const LEASE = 400_000
-const engine = mingoEngine()
-const notesDef = defineCollection<Note>({ name: 'notes', scope: true, writes: 'crud' })
-
-type Args = Record<string, any>
-/** Local effects, shared by the client definitions and the I1 model. */
-const applies: Record<string, (tx: MutationTx, a: Args) => Promise<unknown>> = {
-  rename: (tx, a) => tx.notes.updateAsync(a.id, { $set: { title: a.title } }),
-  bump: (tx, a) => tx.notes.updateAsync(a.id, { $inc: { n: 1 } }),
-  add: (tx, a) => tx.notes.insertAsync(a.doc),
-  drop: (tx, a) => tx.notes.removeAsync(a.id),
-  move: (tx, a) => tx.notes.updateAsync(a.id, { $set: { scope: a.scope } }),
-  strict: (tx, a) => tx.notes.updateAsync(a.id, { $inc: { n: 2 } }),
-  // The CRUD applies, reimplemented rather than taken from the library.
-  'notes/insert': (tx, a) => tx.notes.insertAsync(a.doc),
-  'notes/update': (tx, a) => tx.notes.updateAsync(a.id, a.modifier),
-  'notes/remove': (tx, a) => tx.notes.removeAsync(a.id),
-}
-
-const clientMutations = {
-  rename: defineMutation<Args>({ name: 'rename', apply: (tx, a) => applies.rename(tx, a).then(() => {}) }),
-  bump: defineMutation<Args>({ name: 'bump', apply: (tx, a) => applies.bump(tx, a).then(() => {}) }),
-  add: defineMutation<Args>({ name: 'add', apply: (tx, a) => applies.add(tx, a).then(() => {}) }),
-  drop: defineMutation<Args>({ name: 'drop', apply: (tx, a) => applies.drop(tx, a).then(() => {}) }),
-  move: defineMutation<Args>({ name: 'move', apply: (tx, a) => applies.move(tx, a).then(() => {}) }),
-  strict: defineMutation<Args>({ name: 'strict', apply: (tx, a) => applies.strict(tx, a).then(() => {}) }),
-  claim: defineMutation<Args>({ name: 'claim', online: true }),
-}
-const ONLINE = new Set(['claim'])
-
-/**
- * What a server mutation does to the docs, as a pure function over a map. Both the server handlers and the
- * Q5 model use it; the CRUD handlers are the library's own, and `serverCrud` mirrors memorySource's rules.
- */
-function serverEffect(docs: Map<string, Note>, owner: string, name: string, a: Args): void {
-  const mine = (id: string) => {
-    const doc = docs.get(id)
-    return doc && doc.owner === owner ? doc : undefined
-  }
-  const odd = (code: string) => new SyncRejected({ code, message: 'n is odd' })
-  switch (name) {
-    case 'rename': {
-      const d = mine(a.id)
-      if (d) docs.set(d._id, { ...d, title: a.title })
-      return
-    }
-    case 'bump': {
-      const d = mine(a.id)
-      if (d) docs.set(d._id, { ...d, n: d.n + 1 })
-      return
-    }
-    case 'add': {
-      const existing = docs.get(a.doc._id)
-      if (existing) {
-        if (existing.owner === owner) return
-        throw new SyncRejected({ code: 'conflict', message: 'id taken' })
-      }
-      docs.set(a.doc._id, { ...a.doc, owner })
-      return
-    }
-    case 'drop': {
-      if (mine(a.id)) docs.delete(a.id)
-      return
-    }
-    case 'move': {
-      const d = mine(a.id)
-      if (d) docs.set(d._id, { ...d, scope: a.scope })
-      return
-    }
-    case 'strict': {
-      const d = mine(a.id)
-      if (!d) return
-      if (d.n % 2 === 1) throw odd('odd')
-      docs.set(d._id, { ...d, n: d.n + 2 })
-      return
-    }
-    case 'claim': {
-      const d = mine(a.id)
-      if (!d) return
-      if (d.n % 2 === 1) throw odd('odd')
-      docs.set(d._id, { ...d, n: d.n + 10 })
-      return
-    }
-    default:
-      serverCrud(docs, owner, name, a)
-  }
-}
-
-/** memorySource's CRUD rules, as a model: what an `ok` CRUD outcome must have done. */
-function serverCrud(docs: Map<string, Note>, owner: string, name: string, a: Args): void {
-  const forbidden = () => new SyncRejected({ code: 'forbidden', message: 'forbidden' })
-  if (name === 'notes/insert') {
-    const existing = docs.get(a.doc._id)
-    if (existing) {
-      if (existing.owner === owner) return
-      throw new SyncRejected({ code: 'conflict', message: 'conflict' })
-    }
-    if (a.doc.owner !== owner) throw forbidden()
-    docs.set(a.doc._id, structuredClone(a.doc))
-    return
-  }
-  if (name === 'notes/update') {
-    const existing = docs.get(a.id)
-    if (!existing || existing.owner !== owner) return
-    const next = engine.modify(existing, a.modifier) as Note
-    if (next._id !== a.id || next.owner !== owner) throw forbidden()
-    docs.set(a.id, next)
-    return
-  }
-  if (name === 'notes/remove') {
-    const existing = docs.get(a.id)
-    if (existing && existing.owner === owner) docs.delete(a.id)
-    return
-  }
-  throw new Error(`model: unknown mutation ${name}`)
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// The I1 model: a pure in-memory replay of the queue over server truth
-
-/** A mutation's view of a map: reads see the map plus the buffer, writes stay buffered (like the library's tx). */
-function modelTx(docs: Map<string, Note>): { tx: MutationTx; buffer: Map<string, Note | null> } {
-  const buffer = new Map<string, Note | null>()
-  const current = (id: string): Note | undefined => (buffer.has(id) ? (buffer.get(id) ?? undefined) : docs.get(id))
-  const all = (): Note[] => {
-    const out: Note[] = []
-    for (const [id, doc] of docs) if (!buffer.has(id)) out.push(doc)
-    for (const doc of buffer.values()) if (doc) out.push(doc)
-    return out
-  }
-  const select = (selector: Selector, o: { sort?: SortSpec; limit?: number; skip?: number }): Note[] => {
-    const match = engine.matcher(selector)
-    let result = all().filter((d) => match(d))
-    if (o.sort) result = result.sort(engine.sorter(o.sort))
-    const skip = o.skip ?? 0
-    result = result.slice(skip, o.limit === undefined ? undefined : skip + o.limit)
-    return result.map((d) => structuredClone(d))
-  }
-  const notes: TxCollection = {
-    async findOneAsync(s) {
-      if (typeof s === 'string') {
-        const d = current(s)
-        return d && structuredClone(d)
-      }
-      return select(s ?? {}, { limit: 1 })[0]
-    },
-    find: (selector = {}, options = {}) => ({ fetchAsync: async () => select(selector, options) }),
-    async insertAsync(doc) {
-      if (typeof doc?._id !== 'string' || doc._id === '') throw new Error('model: insert needs an _id')
-      if (current(doc._id)) throw new Error('model: duplicate _id')
-      buffer.set(doc._id, structuredClone(doc) as Note)
-      return doc._id
-    },
-    async updateAsync(id, modifier) {
-      const d = current(id)
-      if (!d) return 0
-      const next = engine.modify(d, modifier) as Note
-      if (next._id !== id) throw new Error('model: _id changed')
-      buffer.set(id, structuredClone(next))
-      return 1
-    },
-    async removeAsync(id) {
-      if (!current(id)) return 0
-      buffer.set(id, null)
-      return 1
-    },
-  }
-  return { tx: { notes } as MutationTx, buffer }
-}
-
-type Snapshot = {
-  table: Map<string, Note>
-  base: { collection: string; id: string; doc: Note | null }[]
-  outbox: { seq: number; name: string; args: unknown; sent?: true; online?: true; cancel?: true }[]
-  rejected: { seq: number; name: string; reason: { code: string } }[]
-  members: { collection: string; scope: string; id: string }[]
-  streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean }[]
-  meta: Map<string, unknown>
-}
-
-/**
- * Replays the queue over server truth. `noHolder` decides whether a doc no stream holds is caught up with a
- * sent `seq`: the library takes that limit from the live streams or from `_meta` depending on which write
- * rebased last, so the caller runs the model under several limits.
- */
-async function replayModel(s: Snapshot, noHolder: (seq: number) => boolean): Promise<Map<string, Note>> {
-  const docs = new Map(s.table)
-  for (const b of s.base) {
-    if (b.collection !== 'notes') continue
-    if (b.doc) docs.set(b.id, b.doc)
-    else docs.delete(b.id)
-  }
-  const ackedOf = new Map(s.streams.map((r) => [r.key, r.acked]))
-  const caughtUp = (seq: number, id: string): boolean => {
-    const holders = s.members.filter((m) => m.collection === 'notes' && m.id === id)
-    if (holders.length > 0) return holders.some((m) => (ackedOf.get(`notes|${m.scope}`) ?? 0) >= seq)
-    return noHolder(seq)
-  }
-  for (const row of [...s.outbox].sort((a, b) => a.seq - b.seq)) {
-    if (row.online || row.cancel) continue
-    const apply = applies[row.name]
-    if (!apply) continue
-    const { tx, buffer } = modelTx(docs)
-    try {
-      await apply(tx, structuredClone(row.args) as Args)
-    } catch {
-      continue
-    }
-    for (const [id, doc] of buffer) {
-      if (row.sent && caughtUp(row.seq, id)) continue
-      if (doc) docs.set(id, doc)
-      else docs.delete(id)
-    }
-  }
-  return docs
-}
-
-/** The `liveAcked` limit as of one clock: the lowest `acked` of live clean streams, else `_meta` `acked`. */
-function liveAckedAt(s: Snapshot, now: number): number {
-  const live = s.streams.filter((r) => !r.dirty && Object.values(r.leases ?? {}).some((at) => now - at < LEASE))
-  if (live.length > 0) return Math.min(...live.map((r) => r.acked ?? 0))
-  return (s.meta.get('acked') as number | undefined) ?? 0
-}
 
 // ---------------------------------------------------------------------------------------------------------
 // The simulation
 
 type Gated = ReturnType<typeof inProcessTransport<Ctx>>
-type Parked = { transport: Gated; id: number; op: string; stamp: number; client: number; label: string }
+type Parked = { transport: Gated; id: number; op: string; stamp: number; client: number; label: string; seq?: number }
 type AnySync = Sync<{ notes: typeof notesDef }, typeof clientMutations>
 
 type Tab = {
@@ -358,6 +135,10 @@ type Client = {
   obligations: Set<number>
   online: { seq: number; result: 'pending' | 'ok' | 'rejected' | 'unknown' | 'closed' | 'offline' | 'other'; detail?: string }[]
   last: Snapshot | null
+  /** The R6b limits (value → where it comes from) the library may have last rebased with; see `checkStep`. */
+  candidates: Map<number, string> | null
+  /** The limits as of the previous check. */
+  lastLimits: Map<number, string> | null
 }
 
 type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number }
@@ -400,6 +181,18 @@ class Simulation {
   quiet = false
   serverClock = { t: 1_000 }
   failNextHandler = false
+  /** Pushes (`client:seq`) whose response was lost, to count a later delivered repeat. */
+  lostResponses = new Set<string>()
+  /** Client databases whose `_base` was written since the last check (from Dexie's `storagemutated`). */
+  rebased = new Set<string>()
+  /** The step only queued mutations locally (mutate, retry): its `_base` writes are no rebase. */
+  localOnly = false
+  onMutated = (parts: Record<string, unknown>) => {
+    for (const key of Object.keys(parts)) {
+      const match = /^idb:\/\/([^/]+)\/_base\//.exec(key)
+      if (match) this.rebased.add(match[1])
+    }
+  }
 
   // Server side
   source = memorySource<Ctx, Note>({
@@ -566,21 +359,34 @@ class Simulation {
   makeTransport(client: Client): Gated {
     const t = inProcessTransport<Ctx>(this.simServer, { owner: client.owner })
     t.hold()
-    const track = <T>(op: string, label: string, call: () => Promise<T>): Promise<T> => {
+    const track = <T>(op: string, label: string, call: () => Promise<T>, seq?: number): Promise<T> => {
       const before = new Set(t.pending().map((p) => p.id))
       const promise = call()
       for (const p of t.pending()) {
         if (before.has(p.id)) continue
-        this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, label })
+        this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, label, seq })
       }
       return promise
     }
     const pull = t.pull.bind(t)
     const push = t.push.bind(t)
+    let roundStart = true
     t.pull = (req: PullRequest) => {
       const promise = track('pull', 'pull', () => pull(req))
       if (this.o.breakage === 'future-ack') {
-        return promise.then((res: PullResponse) => ({ ...res, ackedThrough: Math.max(res.ackedThrough, client.maxSeq) }))
+        // Only the round's first response, the one the library takes `ackedThrough` from. A round ends with a
+        // response that drains every stream, or with a failure.
+        const first = roundStart
+        return promise.then(
+          (res: PullResponse) => {
+            roundStart = !res.streams.some((st) => st.hasMore)
+            return first ? { ...res, ackedThrough: Math.max(res.ackedThrough, client.maxSeq) } : res
+          },
+          (error: unknown) => {
+            roundStart = true
+            throw error
+          },
+        )
       }
       if (this.o.breakage === 'stale-ack') {
         // The pages as of the request, the ackedThrough as of the response: mutations run meanwhile look caught up.
@@ -591,7 +397,7 @@ class Simulation {
       return promise
     }
     t.push = (req: PushRequest): Promise<PushResponse> =>
-      track('push', `push #${req.seq} ${req.name}${req.cancel ? ' cancel' : ''}`, () => push(req))
+      track('push', `push #${req.seq} ${req.name}${req.cancel ? ' cancel' : ''}`, () => push(req), req.seq)
     return t
   }
 
@@ -643,6 +449,8 @@ class Simulation {
         obligations: new Set(),
         online: [],
         last: null,
+        candidates: null,
+        lastLimits: null,
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -701,40 +509,57 @@ class Simulation {
 
   // ---- invariants after every step ----
 
+  /** The R6b limits a rebase would use now: `_meta` `acked` (pusher writes, open) and `liveAcked` at each tab's clock. */
+  limitsOf(client: Client, s: Snapshot): Map<number, string> {
+    const limits = new Map<number, string>()
+    limits.set((s.meta.get('acked') as number | undefined) ?? 0, 'meta')
+    for (const tab of client.tabs) {
+      const limit = liveAckedAt(s, tab.clock.t)
+      if (!limits.has(limit)) limits.set(limit, `liveAcked@${tab.label}`)
+    }
+    return limits
+  }
+
+  /**
+   * The limit for docs no stream holds depends on the state when the library last rebased, and clocks and
+   * leases move without a rebase. So the candidates are re-taken only after a step in which the client's
+   * `_base` was rewritten (every rebase clears it), from the states just before and after that step. A local
+   * mutate also writes `_base` but rebases nothing, so mutate and retry steps keep the candidates.
+   */
   async checkStep(): Promise<void> {
     for (const client of this.clients) {
       const s = await this.snapshot(client)
       client.last = s
       if (!client.clientId) client.clientId = (s.meta.get('clientId') as string | undefined) ?? null
+      const limits = this.limitsOf(client, s)
+      if (!client.candidates) client.candidates = limits
+      else if (this.rebased.has(client.name) && !this.localOnly) client.candidates = new Map([...client.lastLimits!, ...limits])
+      client.lastLimits = limits
       await this.checkI1(client, s)
       this.checkI2(client, s)
       this.checkI3(client, s)
     }
+    this.rebased.clear()
+    this.localOnly = false
   }
 
+  /**
+   * I1 with R6b: a doc no stream holds counts as caught up with a sent seq up to the limit the library last
+   * rebased with (`client.candidates`). The whole snapshot must match the replay under one candidate limit.
+   */
   async checkI1(client: Client, s: Snapshot): Promise<void> {
-    const limits: ((seq: number) => boolean)[] = [() => true, () => false]
-    const metaAcked = (s.meta.get('acked') as number | undefined) ?? 0
-    limits.push((seq) => seq <= metaAcked)
-    for (const tab of this.openTabs(client)) {
-      const limit = liveAckedAt(s, tab.clock.t)
-      limits.push((seq) => seq <= limit)
-    }
-    const variants = await Promise.all(limits.map((limit) => replayModel(s, limit)))
-    const [strictly, loosely] = variants
-    const ids = new Set<string>([...s.table.keys()])
-    for (const v of variants) for (const id of v.keys()) ids.add(id)
-    for (const id of [...ids].sort()) {
-      const actual = canon(s.table.get(id) ?? null)
-      const a = canon(strictly.get(id) ?? null)
-      const b = canon(loosely.get(id) ?? null)
-      if (a === b && actual === a) continue
-      // A sent mutation touching a doc no stream holds: the library's limit depends on the write that rebased last.
-      if (a !== b) this.count('i1Ambiguous')
-      if (a !== b && variants.some((v) => canon(v.get(id) ?? null) === actual)) continue
-      const allowed = a === b ? a : variants.map((v) => canon(v.get(id) ?? null)).join(' | ')
-      throw new Violation(`I1 ${client.name}: doc ${id} is ${actual}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
-    }
+    const distinct = [...client.candidates!.entries()]
+    const variants = await Promise.all(distinct.map(([limit]) => replayModel(s, (seq) => seq <= limit)))
+    const ids = [...new Set<string>([...s.table.keys(), ...variants.flatMap((v) => [...v.keys()])])].sort()
+    const mismatch = (v: Map<string, Note>) => ids.find((id) => canon(s.table.get(id) ?? null) !== canon(v.get(id) ?? null))
+    const misses = variants.map(mismatch)
+    const differ = ids.some((id) => variants.some((v) => canon(v.get(id) ?? null) !== canon(variants[0].get(id) ?? null)))
+    // The candidate limits disagree on some doc: the snapshot is decided by which one the library used.
+    if (differ) this.count('i1Ambiguous')
+    if (misses.some((m) => m === undefined)) return
+    const id = misses[0]!
+    const allowed = variants.map((v, i) => `${distinct[i][1]}=${distinct[i][0]}: ${canon(v.get(id) ?? null)}`).join(' | ')
+    throw new Violation(`I1 ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
   }
 
   /** The client rows behind one doc, for a violation message. */
@@ -784,6 +609,7 @@ class Simulation {
   // ---- steps ----
 
   async run(): Promise<void> {
+    Dexie.on('storagemutated', this.onMutated)
     await this.setup()
     await this.checkStep()
     for (let i = 0; i < this.o.steps; i++) {
@@ -842,6 +668,7 @@ class Simulation {
   async stepMutate(): Promise<void> {
     const picked = this.randomTab(true)
     if (!picked) return
+    this.localOnly = true
     const { client, tab } = picked
     const sync = tab.sync!
     const r = this.rand()
@@ -983,6 +810,11 @@ class Simulation {
     const crash = this.failNextHandler ? ' +crash' : ''
     this.note(`release c${p.client} ${p.label} ${how}${crash}`)
     this.count(`release:${how}`)
+    if (p.op === 'push') {
+      const key = `${p.client}:${p.seq}`
+      if (how === 'drop-response') this.lostResponses.add(key)
+      else if (how === 'deliver' && this.lostResponses.has(key)) this.count('repeatAfterLostResponse')
+    }
     this.serverClock.t += 10
     await p.transport.release(p.id, how)
     this.failNextHandler = false
@@ -991,7 +823,8 @@ class Simulation {
   async stepScopes(): Promise<void> {
     const picked = this.randomTab()
     if (!picked) return
-    const { tab } = picked
+    const { client, tab } = picked
+    if (client.last?.outbox.some((r) => r.sent)) this.count('scopeChangeWithSentRow')
     tab.scopes = this.chance(0.1) ? [] : this.randomScopes()
     tab.sync!.scopes('notes').set(tab.scopes)
     this.note(`${tab.label} scopes [${tab.scopes.join(',')}]`)
@@ -1028,6 +861,7 @@ class Simulation {
     if (open.length === 0) return
     const tab = this.pick(open)
     const row = this.pick(client.last!.rejected)
+    this.localOnly = true
     if (this.chance(0.6)) {
       try {
         const next = await tab.sync!.rejected.retry(row.seq)
@@ -1183,6 +1017,7 @@ class Simulation {
   }
 
   async dispose(): Promise<void> {
+    Dexie.on('storagemutated').unsubscribe(this.onMutated)
     const closing = this.clients.flatMap((c) => c.tabs.map((t) => t.sync?.close().catch(() => {})))
     for (let i = 0; i < 1000; i++) {
       await settle().catch(() => {})
