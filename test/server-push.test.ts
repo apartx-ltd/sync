@@ -526,4 +526,69 @@ describe('inProcessTransport push and gates', () => {
     const t = inProcessTransport(server, u1)
     await expect(t.release(42, 'deliver')).rejects.toThrow()
   })
+
+  describe('online result', () => {
+    const withHandler = (value: () => unknown, extra: Partial<SyncServerOptions<Ctx>> = {}) => {
+      const run = vi.fn(async () => value())
+      const s = setup({ mutations: { run }, ...extra })
+      return { ...s, run }
+    }
+    const r = (seq: number, more: Partial<PushRequest> = {}) => req(seq, { name: 'run', online: true, ...more })
+
+    it('returns the handler result of an online push', async () => {
+      const { server } = withHandler(() => ({ n: 1, at: new Date(5) }))
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, result: { n: 1, at: new Date(5) } })
+    })
+
+    it('answers a repeat of a finished online seq with the recorded result, handler not called', async () => {
+      const { server, run } = withHandler(() => ({ n: 1, at: new Date(5) }))
+      await server.push(u1, r(1))
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, result: { n: 1, at: new Date(5) } })
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps null and drops undefined', async () => {
+      let value: unknown = null
+      const { server, journal } = withHandler(() => value)
+      expect(await server.push(u1, r(1))).toStrictEqual({ ok: true, result: null })
+      expect(await journal.begin('c1', 'u1', 1)).toEqual({ state: 'done', outcome: { ok: true, result: 'null' } })
+      value = undefined
+      expect(await server.push(u1, r(2))).toStrictEqual({ ok: true })
+      const done = await journal.begin('c1', 'u1', 2)
+      expect(done).toEqual({ state: 'done', outcome: { ok: true } })
+      expect('result' in (done as { outcome: object }).outcome).toBe(false)
+    })
+
+    it('does not store or return the result of a queued push', async () => {
+      const { server, journal } = withHandler(() => ({ n: 1 }))
+      expect(await server.push(u1, r(1, { online: undefined }))).toStrictEqual({ ok: true })
+      expect(await journal.begin('c1', 'u1', 1)).toEqual({ state: 'done', outcome: { ok: true } })
+    })
+
+    it('records an oversized result as ok with tooLarge', async () => {
+      const onError = vi.fn()
+      const { server, run } = withHandler(() => ({ text: 'x'.repeat(50) }), { limits: { result: 10 }, onError })
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, tooLarge: true })
+      expect(run).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps a result of exactly limits.result characters', async () => {
+      const { server } = withHandler(() => 'abc', { limits: { result: 5 } })
+      expect(await server.push(u1, r(1))).toEqual({ ok: true, result: 'abc' })
+    })
+
+    it('rejects an online flag that is not true', async () => {
+      const { server } = setup()
+      await expect(server.push(u1, r(1, { online: false as unknown as true }))).rejects.toMatchObject({ code: 'bad_request' })
+    })
+
+    it('rejects limits.result that is not a positive integer', () => {
+      for (const result of [0, -1, 1.5, Number.NaN]) {
+        expect(() => createSyncServer<Ctx>({ identify, sources: {}, limits: { result } })).toThrow(/limits\.result/)
+      }
+    })
+  })
 })

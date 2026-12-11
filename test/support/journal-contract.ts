@@ -44,6 +44,17 @@ export function describeJournalContract(
       expect(await j.begin('c', 'o', 1)).toEqual({ state: 'done', outcome })
     })
 
+    it('keeps result and tooLarge of an ok outcome', async () => {
+      const j = await make()
+      const withResult = { ok: true as const, result: '{"a.b":1,"$x":2}' }
+      await j.begin('c', 'o', 1)
+      await j.finish('c', 1, withResult)
+      expect(await j.begin('c', 'o', 1)).toEqual({ state: 'done', outcome: withResult })
+      await j.begin('c', 'o', 2)
+      await j.finish('c', 2, { ok: true, tooLarge: true })
+      expect(await j.begin('c', 'o', 2)).toEqual({ state: 'done', outcome: { ok: true, tooLarge: true } })
+    })
+
     it('returns a cancelled outcome as it was recorded', async () => {
       const j = await make()
       await j.begin('c', 'o', 1)
