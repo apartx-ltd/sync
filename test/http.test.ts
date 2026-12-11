@@ -4,7 +4,7 @@ import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { httpTransport } from '../src/http-transport'
 import { SyncError, SyncRejected } from '../src/protocol'
-import { createSyncServer } from '../src/server/index'
+import { createSyncServer, memoryJournal } from '../src/server/index'
 import { fetchHandler } from '../src/server/fetch-handler'
 import { memorySource } from '../src/server/memory-source'
 
@@ -218,6 +218,56 @@ describe('http', () => {
         httpTransport({ url: 'http://x', fetch: async () => new Response(JSON.stringify(body), { status: 409 }) })
       await expect(t({ error: { code: 'rejected', message: 'm' } }).push!(pushReq)).rejects.toMatchObject({ code: 'internal' })
       await expect(t({ reason: { code: 1, message: 'm' } }).push!(pushReq)).rejects.toMatchObject({ code: 'internal' })
+    })
+  })
+
+  describe('push end to end', () => {
+    it('runs real mutations behind fetchHandler and httpTransport', async () => {
+      const notes = memorySource<Ctx, Note>({ visible: () => true })
+      const calls = { good: 0, bad: 0, flaky: 0, cancelled: 0 }
+      const server = createSyncServer<Ctx>({
+        identify: (c) => c.user,
+        sources: { notes },
+        journal: memoryJournal(),
+        mutations: {
+          good: async () => {
+            calls.good++
+          },
+          bad: async () => {
+            calls.bad++
+            throw new SyncRejected({ code: 'nope', message: 'not allowed' })
+          },
+          flaky: async () => {
+            calls.flaky++
+            throw new Error('db down')
+          },
+          never: async () => {
+            calls.cancelled++
+          },
+        },
+        onError: () => {},
+      })
+      const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }), onError: () => {} })
+      const t = httpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+      const req = (seq: number, name: string, cancel?: true) => ({ clientId: 'c', seq, name, args: {}, ...(cancel && { cancel }) })
+
+      expect(await t.push!(req(1, 'good'))).toEqual({ ok: true })
+      expect(await t.push!(req(1, 'good'))).toEqual({ ok: true })
+      expect(calls.good).toBe(1)
+
+      for (let n = 0; n < 2; n++) {
+        const err = await t.push!(req(2, 'bad')).catch((e: unknown) => e)
+        expect(err).toBeInstanceOf(SyncRejected)
+        expect((err as SyncRejected).reason).toEqual({ code: 'nope', message: 'not allowed' })
+      }
+      expect(calls.bad).toBe(1)
+
+      await expect(t.push!(req(3, 'flaky'))).rejects.toMatchObject({ name: 'SyncError', code: 'retry' })
+      await expect(t.push!(req(3, 'flaky'))).rejects.toMatchObject({ code: 'retry' })
+      expect(calls.flaky).toBe(2)
+
+      expect(await t.push!(req(4, 'never', true))).toEqual({ cancelled: true })
+      expect(calls.cancelled).toBe(0)
     })
   })
 
