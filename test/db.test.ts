@@ -39,6 +39,9 @@ describe('defineCollection', () => {
     expect(stores._meta).toBe('key')
     expect(stores._streams).toBe('key')
     expect(stores._members).toBe('[collection+scope+id], [collection+id]')
+    expect(stores._outbox).toBe('seq')
+    expect(stores._rejected).toBe('seq')
+    expect(stores._base).toBe('[collection+id], collection')
     expect(stores.notes).toBe('_id')
   })
 
@@ -118,11 +121,65 @@ describe('openDatabase', () => {
     db.close()
 
     const again = await openDatabase(name, [tasks, defineCollection({ name: 'projects' })])
-    expect(again.tables.map((t) => t.name).sort()).toEqual(['_members', '_meta', '_streams', 'projects', 'tasks'])
+    expect(again.tables.map((t) => t.name).sort()).toEqual([
+      '_base',
+      '_members',
+      '_meta',
+      '_outbox',
+      '_rejected',
+      '_streams',
+      'projects',
+      'tasks',
+    ])
     expect(await counts(again, 'tasks')).toEqual({ docs: 1, streams: 2, members: 2 })
     expect(await again.table('_streams').where('key').startsWith('notes|').count()).toBe(0)
     expect(await again.table('_members').filter((r) => r.collection === 'notes').count()).toBe(0)
     again.close()
+  })
+
+  it('opens a database made without the write tables: adds them and keeps every collection', async () => {
+    const name = dbName()
+    const old = new Dexie(name)
+    old.version(1).stores({
+      _meta: 'key',
+      _streams: 'key',
+      _members: '[collection+scope+id], [collection+id]',
+      notes: '_id, a',
+    })
+    await old.open()
+    await seed(old, 'notes')
+    await old.table('_meta').put({ key: 'v:notes', value: 1 })
+    await old.table('_meta').put({ key: 'clientId', value: 'c1' })
+    old.close()
+
+    const db = await openDatabase(name, [defineCollection({ name: 'notes', indexes: [{ a: 1 }] })])
+    expect(db.verno).toBe(2)
+    expect(db.tables.map((t) => t.name).sort()).toEqual(['_base', '_members', '_meta', '_outbox', '_rejected', '_streams', 'notes'])
+    expect(await counts(db, 'notes')).toEqual({ docs: 1, streams: 2, members: 2 })
+    expect(await db.table('_streams').get('notes|s1')).toEqual({ key: 'notes|s1', checkpoint: 2 })
+    expect(await clientId(db)).toBe('c1')
+    expect(await db.table('_outbox').count()).toBe(0)
+    db.close()
+  })
+
+  it('a collection clear drops its _base rows and keeps the others', async () => {
+    const name = dbName()
+    const tasks = defineCollection({ name: 'tasks' })
+    const db = await openDatabase(name, [defineCollection({ name: 'notes', version: 1 }), tasks])
+    await db.table('_base').bulkPut([
+      { collection: 'notes', id: 'a', doc: null },
+      { collection: 'notes', id: 'b', doc: { _id: 'b' } },
+      { collection: 'tasks', id: 'a', doc: null },
+    ])
+    db.close()
+
+    const again = await openDatabase(name, [defineCollection({ name: 'notes', version: 2 }), tasks])
+    expect(await again.table('_base').toArray()).toEqual([{ collection: 'tasks', id: 'a', doc: null }])
+    again.close()
+
+    const dropped = await openDatabase(name, [defineCollection({ name: 'notes', version: 2 })])
+    expect(await dropped.table('_base').count()).toBe(0)
+    dropped.close()
   })
 
   it('clears a collection when its version changes', async () => {
