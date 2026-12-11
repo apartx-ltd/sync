@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import { defineMutation, SyncError, SyncRejected, type Sync } from '../src'
+import { defineMutation, SyncError, SyncRejected, type MutationDef, type Sync } from '../src'
 import { SyncRejected as ServerSyncRejected } from '../src/server'
 
 describe('defineMutation', () => {
@@ -36,6 +36,25 @@ describe('mutate types', () => {
     expectTypeOf<Parameters<S['mutate']['share']>>().toEqualTypeOf<[{ id: string }]>()
     expectTypeOf<ReturnType<S['mutate']['archive']>>().toEqualTypeOf<Promise<number>>()
     expectTypeOf<Parameters<S['mutate']['archive']>>().toEqualTypeOf<[{ id: string }]>()
+  })
+
+  it('a def whose online flag is not known at compile time resolves with a union', () => {
+    type A = { id: string }
+    const annotated: MutationDef<A> = { name: 'notes/share', online: true }
+    const mutations = {
+      literal: defineMutation<A, { url: string }>({ name: 'notes/share', online: true }),
+      queued: defineMutation<A>({ name: 'notes/archive' }),
+      annotated,
+      wrapped: defineMutation(annotated),
+    }
+    type S = Sync<{}, typeof mutations>
+    type Unsure = Promise<number | { seq: number; result: unknown }>
+    expectTypeOf<ReturnType<S['mutate']['literal']>>().toEqualTypeOf<Promise<{ seq: number; result: { url: string } }>>()
+    expectTypeOf<ReturnType<S['mutate']['queued']>>().toEqualTypeOf<Promise<number>>()
+    expectTypeOf<ReturnType<S['mutate']['annotated']>>().toEqualTypeOf<Unsure>()
+    expectTypeOf<ReturnType<S['mutate']['wrapped']>>().toEqualTypeOf<Unsure>()
+    expectTypeOf<Parameters<S['mutate']['annotated']>>().toEqualTypeOf<[A]>()
+    expectTypeOf<Parameters<S['mutate']['wrapped']>>().toEqualTypeOf<[A]>()
   })
 })
 

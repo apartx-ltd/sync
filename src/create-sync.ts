@@ -74,7 +74,10 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   mutate: {
     [K in keyof M]: M[K] extends { online: true }
       ? (args: ArgsOf<M[K]>) => Promise<{ seq: number; result: ResultOf<M[K]> }>
-      : (args: ArgsOf<M[K]>) => Promise<number>
+      : M[K] extends { online?: undefined }
+        ? (args: ArgsOf<M[K]>) => Promise<number>
+        : // `online?: true`, as on a def typed `MutationDef`: either answer is possible.
+          (args: ArgsOf<M[K]>) => Promise<number | { seq: number; result: unknown }>
   }
   /** Sends the queue until it is empty or a row cannot go now; rejects with the error that stopped it. */
   push(): Promise<void>

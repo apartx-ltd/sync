@@ -66,7 +66,12 @@ export type OnlineMutationDef<A, R> = MutationDef<A, R> & { online: true; readon
 /** The result an online mutation resolves with; `never` for a queued one. */
 export type ResultOf<D> = D extends OnlineMutationDef<any, infer R> ? R : never
 
+/** A queued mutation: `online` is known to be absent. */
+export type QueuedMutationDef<A> = MutationDef<A> & { online?: undefined }
+
 export function defineMutation<A, R = void>(def: MutationDef<A, R> & { online: true }): OnlineMutationDef<A, R>
+export function defineMutation<A>(def: QueuedMutationDef<A>): QueuedMutationDef<A>
+/** A def whose `online` is not known at compile time stays undetermined: `mutate` resolves with a union. */
 export function defineMutation<A>(def: MutationDef<A>): MutationDef<A>
 export function defineMutation<A>(def: MutationDef<A>): MutationDef<A> {
   if (!def.name || /\s/.test(def.name)) {
