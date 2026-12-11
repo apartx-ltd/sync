@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { Collection, Document, Filter } from 'mongodb'
+import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
 import type { RemovalCursor, Removals } from './removals'
@@ -51,13 +51,15 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   now?(): number
   /**
    * Enables the built-in CRUD mutations for this collection; without it the source accepts no writes.
-   * A write reaches only the caller's own docs: `{ _id, accessField ∈ access(ctx) }`, or with a filter function
-   * `filter(ctx, null)` (plus a static `filter`, and with `removedAt` only live docs for update and remove).
-   * `allow` runs on the new doc for insert and on the current doc for update and remove. Updates may not name
-   * `_id`, `accessField`, `updatedAt` or `removedAt`, so an update cannot take a doc out of the caller's access;
-   * in access mode an insert must carry one of the caller's access values (with a filter function, `allow`
-   * alone decides what a new doc may hold). Writes go through `tracked()` (stamp `updatedAt`,
-   * log removals and scope moves); `remove` sets `removedAt` when the source has one, deletes otherwise.
+   * Needs `accessField` + `access`: a source with a filter function and `writes` throws at construction, since
+   * nothing would stop an update or insert from setting the fields its filter reads.
+   * A write reaches only the caller's own docs: `{ _id, accessField ∈ access(ctx) }` (plus a static `filter`,
+   * and with `removedAt` only live docs for update and remove). `allow` runs on the new doc for insert and on
+   * the current doc for update and remove. Updates may not name `_id`, `accessField`, `updatedAt` or
+   * `removedAt`, so an update cannot take a doc out of the caller's access; an insert must carry one of the
+   * caller's access values. Writes go through `tracked()` (stamp `updatedAt`, log removals and scope moves);
+   * `remove` sets `removedAt` when the source has one, deletes otherwise. A MongoDB server error of a write
+   * (a bad value, a unique index) rejects it as `bad_request`, unless it is transient (then it is retried).
    */
   writes?: { allow(ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: Document): boolean | Promise<boolean> }
 }
@@ -455,6 +457,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
     },
   }
+  if (o.writes && !byAccess) {
+    // A filter function cannot tell which fields decide access, so an update could move a doc to another tenant.
+    throw new SyncError('bad_request', 'mongoSource: CRUD writes need accessField + access, not a filter function')
+  }
   if (o.writes) source.write = crudWrites(source, o.writes.allow)
   return source
 
@@ -484,7 +490,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         } catch (e) {
           // Inserted meanwhile by someone else: answered as if it had been there before.
           if ((e as { code?: unknown }).code === 11000) return exists()
-          throw e
+          throw rejection(e)
         }
       },
 
@@ -496,7 +502,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         try {
           await writer(w?.signal).updateOne(filter, modifier)
         } catch (e) {
-          throw badUpdate(e) ?? e
+          throw rejection(e)
         }
       },
 
@@ -505,18 +511,28 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         const doc = await collection.findOne(filter)
         if (!doc) return
         if (!(await allow(ctx, 'remove', doc))) throw forbidden('remove')
-        if (removedAt) await writer(w?.signal).updateOne(filter, { $set: { [removedAt]: new Date(now()) } })
-        else await writer(w?.signal).deleteOne(filter)
+        try {
+          if (removedAt) await writer(w?.signal).updateOne(filter, { $set: { [removedAt]: new Date(now()) } })
+          else await writer(w?.signal).deleteOne(filter)
+        } catch (e) {
+          throw rejection(e)
+        }
       },
     }
   }
 }
 
-/** MongoDB errors of an update that cannot apply to the doc (say `$inc` on a string): a client error for good. */
-const BAD_UPDATE_CODES = new Set([2, 9, 14, 40, 52, 56, 57])
+/** Server errors that may pass by themselves: network, primary stepdown, interruption, timeouts. */
+const TRANSIENT_CODES = new Set([6, 7, 50, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436])
 
-function badUpdate(e: unknown): SyncRejected | null {
-  const code = (e as { code?: unknown } | null)?.code
-  if (typeof code !== 'number' || !BAD_UPDATE_CODES.has(code)) return null
-  return new SyncRejected({ code: 'bad_request', message: (e as Error).message })
+/**
+ * A MongoDB server error of a CRUD write is the client's doing (a bad value, a unique index, a schema
+ * validator) and is rejected for good as `bad_request`, unless it is transient: a retryable or transient
+ * transaction label or a code of `TRANSIENT_CODES`. Anything else (network errors) is thrown as is, to retry.
+ */
+function rejection(e: unknown): unknown {
+  if (!(e instanceof MongoServerError)) return e
+  if (e.hasErrorLabel('RetryableWriteError') || e.hasErrorLabel('TransientTransactionError')) return e
+  if (typeof e.code === 'number' && TRANSIENT_CODES.has(e.code)) return e
+  return new SyncRejected({ code: 'bad_request', message: e.message })
 }

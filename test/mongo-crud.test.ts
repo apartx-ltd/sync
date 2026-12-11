@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { MongoServerError } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { createSyncServer, memoryJournal } from '../src/server/index'
@@ -235,29 +236,41 @@ describe('mongoSource CRUD', () => {
     await sync.close()
   })
 
-  it('a filter-function source matches writes by its filter with scope null', async () => {
-    const { collection, server } = await setup({
-      accessField: undefined,
-      access: undefined,
-      removals: undefined,
-      filter: (ctx) => ({ owner: ctx.user }),
-      accessVersion: (ctx) => ctx.user,
-    })
-    await collection.insertOne({ _id: 'theirs' as any, owner: 'u2', scope: 's1', title: 'T', updatedAt: new Date(START) })
-    await collection.insertOne({ _id: 'mine' as any, owner: 'u1', scope: 's1', title: 'M', updatedAt: new Date(START) })
-    expect(await server.push(u1, push('notes/update', { id: 'theirs', modifier: { $set: { title: 'x' } } }))).toEqual({ ok: true })
-    expect(await server.push(u1, push('notes/update', { id: 'mine', modifier: { $set: { title: 'x' } } }))).toEqual({ ok: true })
-    await expect(server.push(u1, push('notes/insert', { doc: { _id: 'theirs', owner: 'u1', scope: 's1', title: 'X' } }))).rejects.toMatchObject({
-      reason: { code: 'conflict' },
-    })
-    expect((await collection.find({}, { projection: { title: 1 } }).sort({ _id: 1 }).toArray()).map((d) => d.title)).toEqual(['x', 'T'])
+  it('writes are refused at construction for a filter-function source', async () => {
+    await expect(
+      setup({
+        accessField: undefined,
+        access: undefined,
+        removals: undefined,
+        filter: (ctx) => ({ owner: ctx.user }),
+        accessVersion: (ctx) => ctx.user,
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/accessField/) })
   })
 
-  it('a Mongo update error from a bad value is rejected as bad_request, not retried', async () => {
-    const { server } = await setup()
+  it('Mongo errors a write causes by its values are rejected as bad_request on the first attempt', async () => {
+    const { server, collection } = await setup()
+    await collection.createIndex({ title: 1 }, { unique: true })
     await server.push(u1, push('notes/insert', { doc: { _id: 'a', owner: 'u1', scope: 's1', title: 'A' } }))
-    await expect(server.push(u1, push('notes/update', { id: 'a', modifier: { $inc: { title: 1 } } }))).rejects.toMatchObject({
-      reason: { code: 'bad_request' },
-    })
+    await server.push(u1, push('notes/insert', { doc: { _id: 'b', owner: 'u1', scope: 's1', title: 'B' } }))
+    for (const modifier of [{ $inc: { title: 1 } }, { $set: { 'title.x': 1 } }, { $set: { title: 'B' } }]) {
+      await expect(server.push(u1, push('notes/update', { id: 'a', modifier }))).rejects.toMatchObject({
+        reason: { code: 'bad_request' },
+      })
+    }
+    expect((await collection.findOne({ _id: 'a' as any }))?.title).toBe('A')
+  })
+
+  it('a transient Mongo error is retried, not rejected', async () => {
+    const { server, collection } = await setup()
+    await server.push(u1, push('notes/insert', { doc: { _id: 'a', owner: 'u1', scope: 's1', title: 'A' } }))
+    const spy = vi.spyOn(collection, 'findOneAndUpdate')
+    spy.mockRejectedValueOnce(new MongoServerError({ message: 'not primary', code: 1234, errorLabels: ['RetryableWriteError'] }))
+    spy.mockRejectedValueOnce(new MongoServerError({ message: 'stepdown', code: 11602 }))
+    const req = push('notes/update', { id: 'a', modifier: { $set: { title: 'x' } } })
+    await expect(server.push(u1, req)).rejects.toMatchObject({ code: 'retry' })
+    await expect(server.push(u1, req)).rejects.toMatchObject({ code: 'retry' })
+    expect(await server.push(u1, req)).toEqual({ ok: true })
+    expect((await collection.findOne({ _id: 'a' as any }))?.title).toBe('x')
   })
 })

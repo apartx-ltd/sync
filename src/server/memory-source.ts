@@ -16,7 +16,8 @@ export function memorySource<Ctx, T extends Doc>(o: {
    * CRUD writes: whether the caller may write `doc` at all, i.e. sees it in some scope. Whether a doc is
    * visible in any scope cannot be computed from `visible`, so this is its own rule; the default is
    * `visible(ctx, null, doc)`. A doc the caller does not own is treated as missing by update and remove, a
-   * conflict by insert of its id, and an insert of a new doc it would not own is forbidden.
+   * conflict by insert of its id; an insert of a new doc it would not own, or an update after which it
+   * would not own the doc, is forbidden.
    */
   owns?(ctx: Ctx, doc: T): boolean
   /** CRUD writes: whether `op` on `doc` (the new doc for insert, the current one otherwise) is allowed. Default: all. */
@@ -120,7 +121,8 @@ export function memorySource<Ctx, T extends Doc>(o: {
         if (!allow(ctx, 'update', existing)) throw forbidden('update')
         if (!o.modify) throw new SyncRejected({ code: 'not_available', message: 'this source has no modify for updates' })
         const next = o.modify(structuredClone(existing), modifier)
-        if (next._id !== id) throw forbidden('update')
+        // An update may not hand the doc to someone else.
+        if (next._id !== id || !owns(ctx, next)) throw forbidden('update')
         write(id, structuredClone(next))
         w?.signal?.()
       },

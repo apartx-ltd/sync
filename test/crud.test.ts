@@ -195,6 +195,19 @@ async function toArray(it: AsyncIterable<string>): Promise<string[]> {
 }
 
 describe('server CRUD over memorySource', () => {
+  it('an update that hands the doc to another owner is forbidden and changes nothing', async () => {
+    const { server, notes } = setup()
+    notes.put({ _id: 'mine', owner: 'u1', title: 'M' })
+    await expect(
+      server.push({ user: 'u1' }, push(1, 'notes/update', { id: 'mine', modifier: { $set: { owner: 'u2' } } })),
+    ).rejects.toMatchObject({ reason: { code: 'forbidden' } })
+    await expect(
+      server.push({ user: 'u1' }, push(2, 'notes/insert', { doc: { _id: 'gift', owner: 'u2', title: 'G' } })),
+    ).rejects.toMatchObject({ reason: { code: 'forbidden' } })
+    expect(await serverTitles(server)).toEqual(['mine:M'])
+    expect(await serverTitles(server, 'u2')).toEqual([])
+  })
+
   it('update and remove of a foreign or missing id answer ok alike and change nothing', async () => {
     const { server, notes } = setup()
     notes.put({ _id: 'theirs', owner: 'u2', title: 'T' })
