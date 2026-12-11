@@ -1,6 +1,7 @@
 import Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import type { Doc, StreamKey, StreamResponse } from '../protocol'
+import { withTruth, type WriteDeps } from '../write/overlay'
 
 export type StreamState = StreamKey & {
   checkpoint: unknown
@@ -150,8 +151,14 @@ async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: strin
   for (const m of doubted) rows.row(memberKey(m)).doubts = true
 }
 
-export async function dropMembers(db: Dexie, key: StreamKey, ids: string[], clock: Clock): Promise<void> {
-  await db.transaction('rw', [key.collection, '_members', '_streams'], async () => {
+export async function dropMembers(
+  db: Dexie,
+  key: StreamKey,
+  ids: string[],
+  clock: Clock,
+  deps?: WriteDeps,
+): Promise<void> {
+  await withTruth(db, deps, [key.collection, '_members', '_streams'], async () => {
     const rows = new StreamRows(db)
     for (const id of ids) await dropMember(db, rows, key, id, clock)
     await rows.flush()
@@ -218,12 +225,12 @@ export async function releaseLeases(db: Dexie, tabId: string, keys?: StreamKey[]
  * its memberships (their streams turn dirty); otherwise the doubt is lifted. Reads only stream rows when
  * no lapsed stream has doubts.
  */
-export async function sweepLapsed(db: Dexie, clock: Clock): Promise<void> {
+export async function sweepLapsed(db: Dexie, clock: Clock, deps?: WriteDeps): Promise<void> {
   const tables = new Set(db.tables.map((t) => t.name))
   const all = (await db.table('_streams').toArray()) as StreamRow[]
   const lapsed = all.filter((row) => row.doubts && !isLive(row, clock) && tables.has(row.collection))
   if (lapsed.length === 0) return
-  await db.transaction('rw', [...new Set(lapsed.map((row) => row.collection)), '_members', '_streams'], async () => {
+  await withTruth(db, deps, [...new Set(lapsed.map((row) => row.collection)), '_members', '_streams'], async () => {
     const rows = new StreamRows(db)
     await rows.load(lapsed)
     for (const key of lapsed) {
@@ -292,6 +299,7 @@ export async function applyResponse(
   entries: { key: StreamKey; response: StreamResponse; gen: number }[],
   defs: CollectionDef[],
   clock: Clock,
+  deps?: WriteDeps,
 ): Promise<void> {
   const known = new Set(defs.map((d) => d.name))
   const candidates = entries.filter(({ key, response }) => {
@@ -303,7 +311,7 @@ export async function applyResponse(
   if (candidates.length === 0) return
   const tables = [...new Set(candidates.map((e) => e.key.collection)), '_streams', '_members']
 
-  await db.transaction('rw', tables, async () => {
+  await withTruth(db, deps, tables, async () => {
     const rows = new StreamRows(db)
     await rows.load(candidates.map((e) => e.key))
     const storedGen = new Map<string, number>()

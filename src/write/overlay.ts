@@ -1,6 +1,6 @@
 import type Dexie from 'dexie'
 import type { CollectionDef, MutationDef } from '../define'
-import { SyncError, type Reason } from '../protocol'
+import { SyncError, type Doc, type Reason } from '../protocol'
 import type { QueryEngine } from '../query/engine'
 import { createTx } from './tx'
 
@@ -68,4 +68,89 @@ export async function enqueue(
 /** Whether the write path is in use: any mutation, or any collection with CRUD writes. */
 export function hasWrites(deps: Pick<WriteDeps, 'defs' | 'mutations'>): boolean {
   return Object.keys(deps.mutations).length > 0 || deps.defs.some((def) => def.writes === 'crud')
+}
+
+export type RebaseOptions = {
+  /** Sent mutations up to this `seq` are executed by the server: their rows leave the queue. */
+  ackedThrough?: number
+  /** Further `seq`s to take off the queue. */
+  drop?: number[]
+}
+
+/** Seqs whose failed replay was already reported, per write instance. */
+const warnedReplays = new WeakMap<WriteDeps, Set<number>>()
+
+/**
+ * Runs a write of server data so the tables stay "server truth with every queued mutation replayed":
+ * in one `rw` transaction over all tables it restores the server versions saved in `_base`, runs `fn`,
+ * takes acknowledged rows off the queue and replays the remaining ones in `seq` order. Without write
+ * deps (or with no writes defined) it is a plain `rw` transaction on `tables`.
+ */
+export async function withTruth<T>(
+  db: Dexie,
+  deps: WriteDeps | undefined,
+  tables: string[],
+  fn: () => Promise<T>,
+  o: RebaseOptions = {},
+): Promise<T> {
+  if (!deps || !hasWrites(deps)) return db.transaction('rw', tables, fn)
+  return db.transaction('rw', db.tables, async () => {
+    await restoreTruth(db)
+    const result = await fn()
+    await replay(deps, o)
+    return result
+  })
+}
+
+/** Restores the server version of every doc a queued mutation touched and forgets the saved versions. */
+async function restoreTruth(db: Dexie): Promise<void> {
+  const base = db.table('_base')
+  const known = new Set(db.tables.map((t) => t.name))
+  const rows = (await base.toArray()) as { collection: string; id: string; doc: Doc | null }[]
+  for (const { collection, id, doc } of rows) {
+    if (!known.has(collection)) continue
+    if (doc) await db.table(collection).put(doc)
+    else await db.table(collection).delete(id)
+  }
+  await base.clear()
+}
+
+/** Drops acknowledged rows, then applies the rest of the queue in `seq` order over the current tables. */
+async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
+  const outbox = deps.db.table('_outbox')
+  const drop = new Set(o.drop ?? [])
+  const acked = o.ackedThrough ?? 0
+  const rows = (await outbox.toArray()) as OutboxRow[]
+  const gone = new Set(rows.filter((row) => drop.has(row.seq) || (row.sent === true && row.seq <= acked)).map((row) => row.seq))
+  if (gone.size > 0) await outbox.bulkDelete([...gone])
+
+  // `_outbox` is keyed by seq, so `toArray` is already in seq order.
+  for (const row of rows) {
+    if (gone.has(row.seq) || row.online || row.cancel) continue
+    const def = Object.hasOwn(deps.mutations, row.name) ? deps.mutations[row.name] : undefined
+    if (!def?.apply) continue
+    const { tx, flush } = createTx(deps.db, deps.defs, deps.engine)
+    try {
+      await def.apply(tx, structuredClone(row.args))
+    } catch (error) {
+      warnReplay(deps, row, error)
+      continue
+    }
+    await flush()
+  }
+}
+
+function warnReplay(deps: WriteDeps, row: OutboxRow, error: unknown): void {
+  let warned = warnedReplays.get(deps)
+  if (!warned) warnedReplays.set(deps, (warned = new Set()))
+  if (warned.has(row.seq)) return
+  warned.add(row.seq)
+  const message = error instanceof Error ? error.message : String(error)
+  console.warn(`@apartx/sync: mutation ${row.name} #${row.seq} could not be applied locally: ${message}`)
+}
+
+/** Rebuilds the tables from server truth and the queue, dropping acknowledged rows. */
+export async function rebase(deps: WriteDeps, o: RebaseOptions = {}): Promise<void> {
+  if (!hasWrites(deps)) return
+  await withTruth(deps.db, deps, [], async () => {}, o)
 }

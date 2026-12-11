@@ -3,6 +3,7 @@ import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
+import { rebase, type WriteDeps } from '../write/overlay'
 import { applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
@@ -22,6 +23,8 @@ export interface RoundContext {
   reconcileAfter?: number
   /** Every pull and digest request rejects with `internal` after this many ms; unset = no limit. */
   requestTimeout?: number
+  /** The write path: server data is applied under the queued mutations, acknowledged ones leave the queue. */
+  write?: WriteDeps
 }
 
 export type RoundError = { key: StreamKey; code: string; message: string }
@@ -48,10 +51,12 @@ export function runRound(
     let pending = keys
     let requests = 0
     let movedAt = 0
+    /** From the round's first response only: a later one may ack a mutation whose effect pages already applied missed. */
+    let ackedThrough: number | undefined
     if (ctx.isClosed()) return { errors }
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
-    await sweepLapsed(ctx.db, clock)
+    await sweepLapsed(ctx.db, clock, ctx.write)
     while (pending.length > 0) {
       const empty: StreamKey[] = []
       const fed: StreamKey[] = []
@@ -78,11 +83,13 @@ export function runRound(
         if (response.streams.length !== batch.length) {
           throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
         }
+        ackedThrough ??= response.ackedThrough
         await applyResponse(
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
           { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId },
+          ctx.write,
         )
         batch.forEach((key, j) => {
           const stream = response.streams[j]
@@ -102,7 +109,10 @@ export function runRound(
       // Streams that got nothing (the server ran out of budget before them) go first next time.
       pending = [...empty, ...fed]
     }
-    if (ctx.reconcileAfter === undefined || ctx.isClosed()) return { errors }
+    if (ctx.isClosed()) return { errors }
+    // The round drained: the server state applied covers every mutation it acknowledged.
+    if (ctx.write && ackedThrough !== undefined) await rebase(ctx.write, { ackedThrough })
+    if (ctx.reconcileAfter === undefined) return { errors }
     const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)
     return { errors, reset: result === 'reset' }
   })
