@@ -29,7 +29,8 @@ describe('sync simulator', () => {
     }, timeout)
 
     it('pages older than their ackedThrough fail I3', async () => {
-      await expect(runSim({ ...o, breakage: 'stale-ack' })).rejects.toThrow(/I3 .* at checkpoint/)
+      // Needs a mutation finishing while a pull is answered, which seed 7 no longer meets.
+      await expect(runSim({ ...o, seed: 6, breakage: 'stale-ack' })).rejects.toThrow(/I3 .* at checkpoint/)
     }, timeout)
 
     it('ok without running the handler fails Q5', async () => {
@@ -76,7 +77,7 @@ describe('sync simulator', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow', 'streamReset']
+    const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow', 'streamReset', 'finishGated', 'busyPull']
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })

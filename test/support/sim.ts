@@ -152,6 +152,8 @@ type LogEntry =
   | { kind: 'mutation'; owner: string; name: string; args: Args; clientId: string; seq: number }
   | { kind: 'put'; doc: Note }
   | { kind: 'remove'; id: string }
+  /** Where a handler's writes happened (`client:seq`); its finish (`ok`) turns the last one into the mutation. */
+  | { kind: 'slot'; key: string }
 
 export async function runSim(o: SimOptions): Promise<SimResult> {
   if (o.backend === 'mongo' && !o.mongo) throw new Error('the mongo backend needs `mongo`, a database factory')
@@ -336,6 +338,16 @@ class Simulation {
   rawIds = new Set<string>()
   /** The history position when a mutation's last handler run started (`client:seq`), for the table check. */
   startOrder = new Map<string, number>()
+  /**
+   * A push whose finish the next journal `finish` for its `client:seq` holds: its handler has written, the
+   * journal does not know yet. `reached` resolves once the finish waits on the gate.
+   */
+  nextGate: { key: string; open: () => void; opened: Promise<void>; reached: () => void; waiting: Promise<void> } | null = null
+  /** Finishes held at their gate, oldest first; `done` settles with the push call. */
+  gated: { key: string; label: string; open: () => void; done: Promise<void>; step: number; rebase: string | null }[] = []
+  /** MongoDB: the next handler runs on an app server whose clock is behind, inside the lag window. */
+  skewNextHandler = false
+  stepIndex = 0
   finishes: FinishEntry[] = []
   lastSeqOf = new Map<string, number>()
   outcomeOf = new Map<string, Outcome>()
@@ -418,6 +430,13 @@ class Simulation {
       begin: (c, owner, seq) => this.inner.begin(c, owner, seq),
       release: (c, seq) => this.inner.release(c, seq),
       finish: async (clientId, seq, outcome) => {
+        const gate = this.nextGate
+        if (gate && gate.key === `${clientId}:${seq}`) {
+          this.nextGate = null
+          this.count('finishGated')
+          gate.reached()
+          await gate.opened
+        }
         await this.inner.finish(clientId, seq, outcome)
         if (seq <= (this.lastSeqOf.get(clientId) ?? 0)) return
         this.lastSeqOf.set(clientId, seq)
@@ -426,7 +445,13 @@ class Simulation {
         if (!('ok' in outcome)) return
         const req = this.requests.get(`${clientId}:${seq}`)
         if (!req) throw new Violation(`journal: ok for ${clientId}:${seq} without a request`)
-        this.log.push({ kind: 'mutation', owner: req.owner, name: req.name, args: req.args, clientId, seq })
+        const entry: LogEntry = { kind: 'mutation', owner: req.owner, name: req.name, args: req.args, clientId, seq }
+        // In write order: a finish held at a gate comes after writes that followed the handler's.
+        const key = `${clientId}:${seq}`
+        let slot = this.log.length - 1
+        while (slot >= 0 && !(this.log[slot].kind === 'slot' && (this.log[slot] as { key: string }).key === key)) slot--
+        if (slot >= 0) this.log[slot] = entry
+        else this.log.push(entry)
       },
     }
     const crud = crudHandlers<Ctx>({ notes: this.source }, () => {})
@@ -453,12 +478,18 @@ class Simulation {
         // The handler's writes (the CRUD ones are the library's) enter the history as a diff.
         const before = await this.serverDocs()
         this.startOrder.set(key, this.order)
+        const skew = this.skewNextHandler ? 150 : 0
+        this.skewNextHandler = false
+        if (skew) this.count('skewedHandler')
+        this.serverClock.t -= skew
         try {
           await handler(ctx, args)
         } finally {
+          this.serverClock.t += skew
           this.recordDiff(before, await this.serverDocs())
         }
         this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
+        this.log.push({ kind: 'slot', key })
       }
     }
     this.server = createSyncServer<Ctx>({
@@ -471,7 +502,13 @@ class Simulation {
     const real = this.server
     this.simServer = {
       pull: async (ctx, req) => {
-        const res = await real.pull(ctx, req)
+        const res = await real.pull(ctx, req).catch((error: unknown) => {
+          if (error instanceof SyncError && error.code === 'busy') this.count('busyPull')
+          throw error
+        })
+        for (const stream of res.streams) {
+          if (!stream.hasMore && stream.ackCap !== undefined && stream.ackCap < res.ackedThrough) this.count('ackCapped')
+        }
         return this.o.breakage === 'under-ack' ? { ...res, ackedThrough: Math.max(0, res.ackedThrough - 1) } : res
       },
       digest: (ctx, req) => real.digest(ctx, req),
@@ -915,9 +952,9 @@ class Simulation {
     const checked = (id: string) => held.has(id) && baseOf.has(id) && !this.rawIds.has(id) && !client.lost.has(id)
     const included = (seq: number, id: string): boolean => {
       if (!checked(id)) return false
-      const outcome = this.outcomeOf.get(`${client.clientId}:${seq}`)
+      // The handler ran to the end (its finish may still be held): its writes are in the history.
       const start = this.startOrder.get(`${client.clientId}:${seq}`)
-      if (!outcome || !('ok' in outcome) || start === undefined) return false
+      if (!this.successes.get(`${client.clientId}:${seq}`) || start === undefined) return false
       const first = this.history.get(id)?.find((v) => canon(v.doc) === canon(baseOf.get(id)))
       return !!first && first.order > start
     }
@@ -947,6 +984,10 @@ class Simulation {
   }
 
   async step(): Promise<void> {
+    this.stepIndex++
+    // A held finish lives a few steps at most: the claim must not outlive the journal's runTimeout.
+    const stale = this.gated.find((g) => this.stepIndex - g.step > 20)
+    if (stale) return this.openGate(stale)
     const options: [number, () => Promise<void>][] = [
       [30, () => this.stepMutate()],
       [12, () => this.stepPull()],
@@ -957,7 +998,9 @@ class Simulation {
       [3, () => this.stepCloseOrOpen()],
       [3, () => this.stepClock()],
       [3, () => this.stepResync()],
-      [this.mongo ? 1 : 0, () => this.stepServerClock()],
+      // A jump past the journal's runTimeout would let a held claim lapse: not while a finish is held.
+      [this.mongo && this.gated.length === 0 ? 1 : 0, () => this.stepServerClock()],
+      [this.gated.length > 0 ? 3 : 0, () => this.openGate(this.pick(this.gated))],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
@@ -1129,18 +1172,50 @@ class Simulation {
       if (r < this.o.faults.dropRequest) how = 'drop-request'
       else if (r < this.o.faults.dropRequest + this.o.faults.dropResponse) how = 'drop-response'
       if (p.op === 'push' && how !== 'drop-request' && this.chance(this.o.faults.serverRetry)) this.failNextHandler = true
+      // The finish window: the handler writes, its finish waits; the client's pulls meanwhile are answered busy.
+      if (p.op === 'push' && how !== 'drop-request' && !this.failNextHandler && this.chance(0.3)) return this.releaseGated(p, how)
+      if (p.op === 'push' && how !== 'drop-request' && this.mongo && this.chance(0.15)) this.skewNextHandler = true
     }
     await this.release(p, how)
+    // Unused when the handler did not run (a repeat, a crash).
+    this.skewNextHandler = false
   }
 
-  async release(p: Parked, how: 'deliver' | 'drop-request' | 'drop-response'): Promise<void> {
+  /** Releases a push whose finish is held at a gate until `openGate`. */
+  async releaseGated(p: Parked, how: 'deliver' | 'drop-response'): Promise<void> {
+    // A lost answer is lost at once: the client goes on (pulls, repeats) while the finish is held.
+    const key = `${this.clients[p.client].clientId}:${p.seq}`
+    let open!: () => void
+    let reached!: () => void
+    const opened = new Promise<void>((r) => (open = r))
+    const waiting = new Promise<void>((r) => (reached = r))
+    this.nextGate = { key, open, opened, reached, waiting }
+    this.note(`gate the finish of c${p.client} #${p.seq}`)
+    const done = this.release(p, how === 'drop-response' ? 'lose-response' : how)
+    // Either the finish waits at the gate, or the push ended without one (done, busy, rejected before running).
+    const held = await Promise.race([waiting.then(() => true), done.then(() => false)])
+    this.nextGate = null
+    // The push answer, if delivered, comes once the gate opens: its rebase happens in that step.
+    const rebase = how === 'deliver' ? `${this.clients[p.client].name}|meta` : null
+    if (held) this.gated.push({ key, label: `c${p.client} #${p.seq}`, open, done, step: this.stepIndex, rebase })
+  }
+
+  async openGate(g: (typeof this.gated)[number]): Promise<void> {
+    this.gated.splice(this.gated.indexOf(g), 1)
+    this.note(`open the finish of ${g.label}`)
+    if (g.rebase) this.rebaseKinds.add(g.rebase)
+    g.open()
+    await g.done
+  }
+
+  async release(p: Parked, how: 'deliver' | 'drop-request' | 'drop-response' | 'lose-response'): Promise<void> {
     this.parked.splice(this.parked.indexOf(p), 1)
     const crash = this.failNextHandler ? ' +crash' : ''
     this.note(`release c${p.client} ${p.label} ${how}${crash}`)
     this.count(`release:${how}`)
     if (p.op === 'push') {
       const key = `${p.client}:${p.seq}`
-      if (how === 'drop-response') this.lostResponses.add(key)
+      if (how === 'drop-response' || how === 'lose-response') this.lostResponses.add(key)
       else if (how === 'deliver' && this.lostResponses.has(key)) this.count('repeatAfterLostResponse')
     }
     // Which limit a rebase in this step may use: a push answer rebases in the pusher (`_meta` `acked`), a pull
@@ -1266,6 +1341,12 @@ class Simulation {
     )
     for (let i = 0; i < 10_000; i++) {
       await settle()
+      if (this.gated.length > 0) {
+        await this.openGate(this.gated[0])
+        await settle()
+        await this.checkStep()
+        continue
+      }
       if (this.parked.length === 0) {
         if (finished) return
         throw new Violation('quiescence: a call hangs with nothing parked')
@@ -1398,6 +1479,7 @@ class Simulation {
     for (const entry of this.log) {
       if (entry.kind === 'put') model.set(entry.doc._id, structuredClone(entry.doc))
       else if (entry.kind === 'remove') model.delete(entry.id)
+      else if (entry.kind === 'slot') continue
       else {
         try {
           serverEffect(model, entry.owner, entry.name, entry.args)

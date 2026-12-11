@@ -15,8 +15,11 @@ import { decode, encode } from '../../src/wire'
 const wire = <T>(value: T): T => decode(encode(value)) as T
 
 type Op = 'pull' | 'push' | 'digest'
-/** `deliver`: run and answer; `drop-request`: never run, throw network; `drop-response`: run, then throw network. */
-type How = 'deliver' | 'drop-request' | 'drop-response'
+/**
+ * `deliver`: run and answer; `drop-request`: never run, throw network; `drop-response`: run, then throw network;
+ * `lose-response`: throw network at once while the call runs on (the connection broke mid-call).
+ */
+type How = 'deliver' | 'drop-request' | 'drop-response' | 'lose-response'
 type Parked = { op: Op; id: number; settle(how: How): Promise<void> }
 
 /** A transport that calls the server directly, with failure injection and gates for tests. */
@@ -61,6 +64,7 @@ export function inProcessTransport<Ctx>(
         id: nextId++,
         async settle(how) {
           if (how === 'drop-request') return reject(new Error('network'))
+          if (how === 'lose-response') reject(new Error('network'))
           try {
             const result = await run()
             if (how === 'drop-response') return reject(new Error('network'))

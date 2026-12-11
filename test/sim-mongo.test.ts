@@ -16,12 +16,12 @@ const cleanSeeds = scale > 0 ? Math.max(1, Math.round(scale / 20)) : 1
 const steps = 200
 const timeout = 120_000
 
-/** Seeds that once found a defect on this backend; each stays in every run. */
-const regressions: number[] = [2]
+/** Seeds that once found a defect on this backend and are outside the default faulty seeds; each stays in every run. */
+const regressions: number[] = []
 
 describe('sync simulator on MongoDB', () => {
   it('self-check: an effect shown twice in the table fails the table check', async () => {
-    await expect(runSim({ ...base, seed: 7, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+    await expect(runSim({ ...base, seed: 4, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
   }, timeout)
 
   it('is deterministic for a seed', async () => {
@@ -59,7 +59,9 @@ describe('sync simulator on MongoDB', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered']
+    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler']
+    // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
+    if (scale > 0) floors.push('ackCapped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })
