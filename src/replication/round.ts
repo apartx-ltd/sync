@@ -3,7 +3,7 @@ import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
-import { rebase, type WriteDeps } from '../write/overlay'
+import { rebase, type OutboxRow, type WriteDeps } from '../write/overlay'
 import { ackedLimit, applyResponse, claimStreams, liveAcked, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
@@ -34,7 +34,8 @@ const MAX_REQUESTS = 1000
 /**
  * Pulls every stream in `keys` until none has more, under a lock shared by all tabs on the database.
  * First, before any request, it stamps this tab's lease on them (a dirty one is reset), then settles
- * doubted docs of streams whose leases lapsed.
+ * doubted docs of streams whose leases lapsed. With no streams but sent mutations queued, it sends one
+ * pull without streams to learn `ackedThrough`, so those mutations still leave the queue.
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
  * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
@@ -57,6 +58,12 @@ export function runRound(
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
     await sweepLapsed(ctx.db, clock, ctx.write)
+    // No stream to pull, yet sent mutations wait for their ack: one pull without streams learns `ackedThrough`.
+    if (keys.length === 0 && ctx.write && (await ctx.db.table('_outbox').filter((row: OutboxRow) => row.sent === true).count()) > 0) {
+      const response = await timed(ctx.transport.pull({ clientId: ctx.clientId, limit: ctx.limit, streams: [] }), ctx.requestTimeout)
+      if (ctx.isClosed()) return { errors }
+      ackedThrough = response.ackedThrough
+    }
     while (pending.length > 0) {
       const empty: StreamKey[] = []
       const fed: StreamKey[] = []

@@ -322,4 +322,17 @@ describe('createSync write path: confirmations found by the simulator', () => {
     expect((await sync.collections.counters.findOneAsync('x'))?.n).toBe(1)
     await sync.close()
   })
+
+  it('with no active scope, a round still confirms sent mutations; with none sent it sends no request', async () => {
+    const { put, transport, sync } = counterSetup()
+    put({ _id: 'x', scope: 'a', n: 0 })
+    await sync.pull()
+    expect(transport.calls).toEqual([])
+
+    await sync.mutate.bump({ id: 'x' })
+    await sync.pull()
+    expect(transport.calls.map((c) => c.streams)).toEqual([[]])
+    expect(await sync.outbox.list()).toEqual([])
+    await sync.close()
+  })
 })
