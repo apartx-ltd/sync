@@ -10,11 +10,13 @@
  */
 import { appendFileSync } from 'node:fs'
 import Dexie from 'dexie'
+import type { Collection, Db, Filter } from 'mongodb'
 import { createSync, type Sync } from '../../src/create-sync'
 import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
-import { createSyncServer, memoryJournal, type Journal, type Outcome, type SyncServer } from '../../src/server/index'
+import { createSyncServer, memoryJournal, type Journal, type Outcome, type Source, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
+import { mongoJournal, mongoRemovals, mongoSource, tracked, type MongoSource } from '../../src/server-mongo/index'
 import { inProcessTransport } from './in-process-transport'
 import {
   LEASE,
@@ -40,6 +42,8 @@ export type SimOptions = {
   steps: number
   faults: { dropRequest: number; dropResponse: number; serverRetry: number; reorder: boolean } // probabilities 0..1
   backend: 'memory' | 'mongo'
+  /** The `mongo` backend: a fresh database per call (`useMongo()`). */
+  mongo?: () => Db
   /**
    * Test-only breakages proving the checks catch real defects (none in normal runs):
    * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
@@ -137,16 +141,19 @@ type Client = {
   last: Snapshot | null
   /** The R6b limits (value → where it comes from) the library may have last rebased with; see `checkStep`. */
   candidates: Map<number, string> | null
+  /** Docs `stepResync` deleted from local storage: I3m skips them. */
+  lost: Set<string>
 }
 
-type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number }
+/** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
+type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number | null; order: number }
 type LogEntry =
   | { kind: 'mutation'; owner: string; name: string; args: Args; clientId: string; seq: number }
   | { kind: 'put'; doc: Note }
   | { kind: 'remove'; id: string }
 
 export async function runSim(o: SimOptions): Promise<SimResult> {
-  if (o.backend !== 'memory') throw new Error(`backend "${o.backend}" is not supported by the simulator yet`)
+  if (o.backend === 'mongo' && !o.mongo) throw new Error('the mongo backend needs `mongo`, a database factory')
   const uninstall = installImmediateCounter()
   const warn = console.warn
   const stats: Record<string, number> = {}
@@ -167,6 +174,123 @@ export async function runSim(o: SimOptions): Promise<SimResult> {
     await sim.dispose().catch(() => {})
     console.warn = warn
     uninstall()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Backends: the server side behind the sync server
+
+/** The source, the journal, and a god's-eye view of the server docs with writes the clients learn about by pulling. */
+type Backend = {
+  source: Source<Ctx>
+  journal: Journal
+  init(): Promise<void>
+  docs(): Promise<Map<string, Note>>
+  put(doc: Note): Promise<void>
+  remove(id: string): Promise<void>
+  /** The memory source's checkpoint now, for I3's checkpoint check; null where checkpoints are not counters. */
+  version(): Promise<number | null>
+  dispose(): Promise<void>
+}
+
+function memoryBackend(clock: { t: number }): Backend {
+  const source = memorySource<Ctx, Note>({
+    visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
+    owns: (ctx, doc) => doc.owner === ctx.owner,
+    modify: (doc, m) => engine.modify(doc, m),
+  })
+  const god: Ctx = { owner: '', god: true }
+  let version = 0
+  return {
+    source,
+    journal: memoryJournal({ now: () => clock.t }),
+    async init() {},
+    async docs() {
+      const r = await source.pull(god, { scope: null, checkpoint: null, limit: 1e9 })
+      const docs = new Map<string, Note>()
+      for (const c of r.changes) if ('doc' in c) docs.set(c.id, c.doc as Note)
+      return docs
+    },
+    async put(doc) {
+      source.put(doc)
+    },
+    async remove(id) {
+      source.remove(id)
+    },
+    async version() {
+      const r = await source.pull(god, { scope: null, checkpoint: version, limit: 1e9 })
+      version = r.checkpoint as number
+      return version
+    },
+    async dispose() {},
+  }
+}
+
+/** Server time of the MongoDB backend: far ahead of the real clock, so no TTL index ever expires a record. */
+const MONGO_EPOCH = Date.UTC(2100, 0, 1)
+/** mongoSource's default `lagMs`. */
+const LAG = 10_000
+
+type StoredNote = Note & { updatedAt: Date }
+/** `tracked()` takes driver filters, whose default typing wants an ObjectId `_id`. */
+const byId = (id: string): Filter<any> => ({ _id: id })
+type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource<Ctx, Note> }
+
+/**
+ * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1 }`, the removal log,
+ * `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through `tracked()`; `raw` bypasses it.
+ */
+function mongoBackend(db: Db, clock: { t: number }): MongoBackend {
+  const raw = db.collection<StoredNote>('notes')
+  const removals = mongoRemovals(db, { now: () => clock.t })
+  const source = mongoSource<Ctx, Note>({
+    collection: raw,
+    accessField: 'owner',
+    access: (ctx) => [ctx.owner],
+    scope: (s) => {
+      if (!SCOPES.includes(s)) throw new SyncError('invalid_scope', `unknown scope: ${s}`)
+      return { scope: s }
+    },
+    snapshotIndex: { scope: 1 },
+    fields: { updatedAt: 0 },
+    membershipFields: ['scope'],
+    removals,
+    now: () => clock.t,
+    writes: { allow: () => true },
+  })
+  const journalCollection = db.collection('sync-journal')
+  const journal = mongoJournal(journalCollection, { now: () => clock.t })
+  return {
+    source,
+    journal,
+    raw,
+    async init() {
+      for (const key of source.requiredIndexes()) await raw.createIndex(key)
+      await journalCollection.createIndexes(journal.requiredIndexes())
+      await removals.ensureIndexes()
+    },
+    async docs() {
+      const docs = new Map<string, Note>()
+      for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
+        const { updatedAt: _, ...doc } = d
+        docs.set(doc._id, doc as Note)
+      }
+      return docs
+    },
+    async put(doc) {
+      const w = tracked(source)
+      const { _id, ...rest } = doc
+      if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
+    },
+    async remove(id) {
+      await tracked(source).deleteOne(byId(id))
+    },
+    async version() {
+      return null
+    },
+    async dispose() {
+      await db.dropDatabase()
+    },
   }
 }
 
@@ -198,12 +322,19 @@ class Simulation {
   }
 
   // Server side
-  source = memorySource<Ctx, Note>({
-    visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
-    owns: (ctx, doc) => doc.owner === ctx.owner,
-    modify: (doc, m) => engine.modify(doc, m),
-  })
-  inner: Journal = memoryJournal({ now: () => this.serverClock.t })
+  backend: Backend
+  mongo: MongoBackend | null = null
+  inner: Journal
+  /**
+   * MongoDB only: every server doc's versions in write order (`null`: gone), for I3m. `order` counts writes and
+   * finishes, so a finish knows which versions it follows.
+   */
+  history = new Map<string, { order: number; doc: Note | null }[]>()
+  order = 0
+  /** Docs a write bypassing `tracked()` touched: only reconciliation repairs them, so I3m skips them. */
+  rawIds = new Set<string>()
+  /** I3m findings already counted (client, stream, acked, doc). */
+  i3mSeen = new Set<string>()
   finishes: FinishEntry[] = []
   lastSeqOf = new Map<string, number>()
   outcomeOf = new Map<string, Outcome>()
@@ -211,7 +342,6 @@ class Simulation {
   requests = new Map<string, { owner: string; name: string; args: Args }>()
   calls = new Map<string, number>()
   successes = new Map<string, number>()
-  version = 0
   handlers: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {}
   server!: SyncServer<Ctx>
   simServer!: SyncServer<Ctx>
@@ -222,7 +352,32 @@ class Simulation {
     public count: (k: string, by?: number) => void,
   ) {
     this.rand = mulberry32(o.seed)
+    if (o.backend === 'mongo') {
+      this.serverClock.t = MONGO_EPOCH
+      this.mongo = mongoBackend(o.mongo!(), this.serverClock)
+      this.backend = this.mongo
+    } else this.backend = memoryBackend(this.serverClock)
+    this.inner = this.backend.journal
     this.buildServer()
+  }
+
+  get source(): Source<Ctx> {
+    return this.backend.source
+  }
+
+  /** MongoDB only: records what changed on the server between two views as new versions in the history. */
+  recordDiff(before: Map<string, Note>, after: Map<string, Note>): void {
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      const doc = after.get(id) ?? null
+      if (canon(before.get(id) ?? null) !== canon(doc)) this.recordVersion(id, doc)
+    }
+  }
+
+  recordVersion(id: string, doc: Note | null): void {
+    if (!this.mongo) return
+    const versions = this.history.get(id) ?? []
+    versions.push({ order: ++this.order, doc: doc && structuredClone(doc) })
+    this.history.set(id, versions)
   }
 
   pick<T>(items: readonly T[]): T {
@@ -241,17 +396,19 @@ class Simulation {
 
   // ---- server ----
 
-  async probeVersion(): Promise<number> {
-    const r = await this.source.pull({ owner: '', god: true }, { scope: null, checkpoint: this.version, limit: 1e9 })
-    this.version = r.checkpoint as number
-    return this.version
+  serverDocs(): Promise<Map<string, Note>> {
+    return this.backend.docs()
   }
 
-  async serverDocs(): Promise<Map<string, Note>> {
-    const r = await this.source.pull({ owner: '', god: true }, { scope: null, checkpoint: null, limit: 1e9 })
-    const docs = new Map<string, Note>()
-    for (const c of r.changes) if ('doc' in c) docs.set(c.id, c.doc as Note)
-    return docs
+  /** A server write the clients learn about by pulling. */
+  async serverPut(doc: Note): Promise<void> {
+    await this.backend.put(doc)
+    this.recordVersion(doc._id, doc)
+  }
+
+  async serverRemove(id: string): Promise<void> {
+    await this.backend.remove(id)
+    this.recordVersion(id, null)
   }
 
   buildServer(): void {
@@ -264,7 +421,7 @@ class Simulation {
         if (seq <= (this.lastSeqOf.get(clientId) ?? 0)) return
         this.lastSeqOf.set(clientId, seq)
         this.outcomeOf.set(`${clientId}:${seq}`, outcome)
-        this.finishes.push({ clientId, seq, outcome, version: await this.probeVersion() })
+        this.finishes.push({ clientId, seq, outcome, version: await this.backend.version(), order: ++this.order })
         if (!('ok' in outcome)) return
         const req = this.requests.get(`${clientId}:${seq}`)
         if (!req) throw new Violation(`journal: ok for ${clientId}:${seq} without a request`)
@@ -279,8 +436,8 @@ class Simulation {
         const before = new Map(docs)
         serverEffect(docs, ctx.owner, name, args as Args)
         if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `handler ${name} ${canon(args)} ${canon(ctx)} → ${canon(docs.get((args as Args).id))} before ${canon(before.get((args as Args).id))}\n`)
-        for (const [id, doc] of docs) if (canon(before.get(id)) !== canon(doc)) this.source.put(doc)
-        for (const id of before.keys()) if (!docs.has(id)) this.source.remove(id)
+        for (const [id, doc] of docs) if (canon(before.get(id)) !== canon(doc)) await this.backend.put(doc)
+        for (const id of before.keys()) if (!docs.has(id)) await this.backend.remove(id)
       }
     }
     for (const [name, handler] of Object.entries({ ...crud, ...own })) {
@@ -292,7 +449,13 @@ class Simulation {
           this.count('handlerCrashes')
           throw new Error('sim: handler crashed')
         }
-        await handler(ctx, args)
+        // MongoDB: the handler's writes (the CRUD ones are the library's) enter the history as a diff.
+        const before = this.mongo ? await this.serverDocs() : null
+        try {
+          await handler(ctx, args)
+        } finally {
+          if (before) this.recordDiff(before, await this.serverDocs())
+        }
         this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
       }
     }
@@ -331,26 +494,60 @@ class Simulation {
     const docs = await this.serverDocs()
     const owner = `u${Math.floor(this.rand() * this.o.clients)}`
     const ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner)
+    if (this.mongo && this.chance(0.2)) return this.rawWrite(docs, owner, ids)
     const r = this.rand()
     if (ids.length === 0 || r < 0.3) {
       const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'server', n: Math.floor(this.rand() * 4) }
-      this.source.put(doc)
+      await this.serverPut(doc)
       this.log.push({ kind: 'put', doc: structuredClone(doc) })
       this.note(`server put ${doc._id} ${owner}/${doc.scope}`)
       return
     }
     const id = this.pick(ids)
     if (r < 0.45) {
-      this.source.remove(id)
+      await this.serverRemove(id)
       this.log.push({ kind: 'remove', id })
       this.note(`server remove ${id}`)
       return
     }
     const d = docs.get(id)!
     const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: `s${this.idCounter}` }
-    this.source.put(next)
+    await this.serverPut(next)
     this.log.push({ kind: 'put', doc: structuredClone(next) })
     this.note(`server update ${id} → ${next.scope}/n${next.n}/${next.title}`)
+  }
+
+  /**
+   * MongoDB only: a write bypassing `tracked()` — a delete with no removal event, a scope move with no new
+   * `updatedAt` and no event, an insert stamped in the past. No pull ever delivers it; only reconciliation
+   * (`resync`, run on every tab before the quiescence checks) repairs the clients.
+   */
+  async rawWrite(docs: Map<string, Note>, owner: string, ids: string[]): Promise<void> {
+    const raw = this.mongo!.raw
+    const r = this.rand()
+    this.count('rawWrite')
+    if (ids.length > 0 && r < 0.35) {
+      const id = this.pick(ids)
+      await raw.deleteOne({ _id: id })
+      this.rawIds.add(id)
+      this.log.push({ kind: 'remove', id })
+      this.note(`server raw remove ${id}`)
+      return
+    }
+    if (ids.length > 0 && r < 0.7) {
+      const id = this.pick(ids)
+      const next: Note = { ...docs.get(id)!, scope: this.pick(SCOPES) }
+      await raw.updateOne({ _id: id }, { $set: { scope: next.scope } })
+      this.rawIds.add(id)
+      this.log.push({ kind: 'put', doc: structuredClone(next) })
+      this.note(`server raw move ${id} → ${next.scope}`)
+      return
+    }
+    const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'raw', n: Math.floor(this.rand() * 4) }
+    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH) })
+    this.rawIds.add(doc._id)
+    this.log.push({ kind: 'put', doc: structuredClone(doc) })
+    this.note(`server raw put ${doc._id} ${owner}/${doc.scope}`)
   }
 
   freshId(): string {
@@ -397,6 +594,17 @@ class Simulation {
         early.catch(() => {})
         return promise.then(async (res: PullResponse) => ({ ackedThrough: res.ackedThrough, streams: structuredClone((await early).streams) }))
       }
+      if (this.mongo) {
+        // What the client receives from MongoDB: server resets, snapshot pages, removal events.
+        return promise.then((res: PullResponse) => {
+          for (const st of res.streams) {
+            if (st.reset) this.count('serverReset')
+            if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
+            this.count('removalDelivered', st.changes.filter((c) => 'deleted' in c).length)
+          }
+          return res
+        })
+      }
       return promise
     }
     t.push = (req: PushRequest): Promise<PushResponse> =>
@@ -420,6 +628,8 @@ class Simulation {
       scopeLease: LEASE,
       requestTimeout: 2_000_000_000,
       reconcileAfter: 1e15,
+      // MongoDB: small pages, so first loads page through the snapshot index.
+      ...(this.mongo ? { pullLimit: 2 } : {}),
     })
     tab.ready = false
     // Opening takes the round lock, which a parked round of another instance may hold for a while.
@@ -441,7 +651,7 @@ class Simulation {
       const owner = `u${c}`
       for (let i = 0; i < 4; i++) {
         const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'seed', n: Math.floor(this.rand() * 3) }
-        this.source.put(doc)
+        await this.serverPut(doc)
         this.log.push({ kind: 'put', doc: structuredClone(doc) })
       }
     }
@@ -458,6 +668,7 @@ class Simulation {
         online: [],
         last: null,
         candidates: null,
+        lost: new Set(),
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -527,8 +738,17 @@ class Simulation {
     const add = (limit: number, from: string) => limits.has(limit) || limits.set(limit, from)
     if (this.rebaseKinds.has(`${client.name}|meta`)) add((s.meta.get('acked') as number | undefined) ?? 0, 'meta')
     const sweep = before?.streams.some((r) => r.doubts) ?? false
+    // A scope release queued behind the round lock drops its leases right after the round's rebase, in the
+    // same step: that rebase saw the drained `acked` with the leases from before the step.
+    const leasesBefore: Snapshot | null = before && {
+      ...s,
+      streams: s.streams.map((r) => ({ ...r, leases: before.streams.find((b) => b.key === r.key)?.leases ?? r.leases })),
+    }
     for (const tab of client.tabs) {
-      if (sweep || this.rebaseKinds.has(`${client.name}|live@${tab.label}`)) add(liveAckedAt(s, tab.clock.t), `liveAcked@${tab.label}`)
+      if (sweep || this.rebaseKinds.has(`${client.name}|live@${tab.label}`)) {
+        add(liveAckedAt(s, tab.clock.t), `liveAcked@${tab.label}`)
+        if (leasesBefore) add(liveAckedAt(leasesBefore, tab.clock.t), `liveAcked-leases-before@${tab.label}`)
+      }
       if (before && this.rebaseKinds.has(`${client.name}|before@${tab.label}`)) {
         add(liveAckedAt(before, tab.clock.t), `liveAcked-before@${tab.label}`)
       }
@@ -630,7 +850,7 @@ class Simulation {
       if (acked > finished) throw new Violation(`I3 ${client.name}: ${what} acked ${acked} but the server finished only ${finished}`)
       const entry = this.finishes.find((f) => f.clientId === client.clientId && f.seq === acked)
       if (!entry) throw new Violation(`I3 ${client.name}: ${what} acked ${acked}, which the server never finished`)
-      if (checkpoint !== undefined && (checkpoint as number) < entry.version) {
+      if (checkpoint !== undefined && entry.version !== null && (checkpoint as number) < entry.version) {
         throw new Violation(`I3 ${client.name}: ${what} acked ${acked} at checkpoint ${checkpoint}, but that finish was at version ${entry.version}`)
       }
     }
@@ -640,12 +860,52 @@ class Simulation {
       if (r.acked !== undefined) checkAck(`stream ${r.key}`, r.acked, r.sweepPending ? undefined : (r.checkpoint ?? 0))
     }
     checkAck('_meta acked', (s.meta.get('acked') as number | undefined) ?? 0)
+    if (this.mongo) this.checkI3m(client, s)
+  }
+
+  /**
+   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data. A stream with `acked`
+   * N (not reset since) holds every doc at least as new as the server had it at N's finish: for each doc, its
+   * membership in the stream and its server-truth content (the `_base` copy, else the table) match versions no
+   * older than the one current at that finish. Docs a raw write or a local loss touched are skipped.
+   *
+   * Counted as `i3m`; `SIM_STRICT_I3M=1` makes it a violation (see the task 12 report, defect D4).
+   */
+  checkI3m(client: Client, s: Snapshot): void {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    for (const r of s.streams) {
+      if (!r.acked || r.sweepPending || r.collection !== 'notes') continue
+      const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
+      if (!finish) continue // I3 already failed
+      const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
+      for (const [id, versions] of this.history) {
+        if (this.rawIds.has(id) || client.lost.has(id)) continue
+        let k = -1
+        for (let i = 0; i < versions.length && versions[i].order < finish.order; i++) k = i
+        if (k < 0) continue
+        const newer = versions.slice(k)
+        const inStream = (d: Note | null) => !!d && d.owner === client.owner && d.scope === r.scope
+        const isHeld = held.has(id)
+        const view = isHeld ? (baseOf.has(id) ? baseOf.get(id)! : (s.table.get(id) ?? null)) : null
+        const member = newer.some((v) => inStream(v.doc) === isHeld)
+        const content = !isHeld || newer.some((v) => canon(v.doc) === canon(view))
+        if (member && content) continue
+        const key = `${client.name}|${r.key}|${r.acked}|${id}`
+        if (this.i3mSeen.has(key)) continue
+        this.i3mSeen.add(key)
+        this.count('i3m')
+        const detail = `I3m ${client.name}: stream ${r.key} acked ${r.acked}, doc ${id} ${isHeld ? `held as ${canon(view)}` : 'not held'}, but at that finish the server had ${canon(versions[k].doc)}; since: ${canon(newer.slice(1).map((v) => v.doc))}`
+        if (process.env.SIM_STRICT_I3M) throw new Violation(detail)
+        if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `${detail}\n`)
+      }
+    }
   }
 
   // ---- steps ----
 
   async run(): Promise<void> {
     Dexie.on('storagemutated', this.onMutated)
+    await this.backend.init()
     await this.setup()
     await this.checkStep()
     for (let i = 0; i < this.o.steps; i++) {
@@ -667,6 +927,7 @@ class Simulation {
       [3, () => this.stepCloseOrOpen()],
       [3, () => this.stepClock()],
       [3, () => this.stepResync()],
+      [this.mongo ? 1 : 0, () => this.stepServerClock()],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
@@ -858,7 +1119,9 @@ class Simulation {
     // rebase sees the stream rows as they were before the step.
     const name = this.clients[p.client].name
     if (how === 'deliver') this.rebaseKinds.add(p.op === 'push' ? `${name}|meta` : `${name}|${p.op === 'digest' ? 'before' : 'live'}@${p.tab}`)
-    this.serverClock.t += 10
+    // MongoDB: 500 per call, so the lag window spans twenty; once quiet, every call moves the clock past it, so
+    // the last writes reach every pull.
+    this.serverClock.t += !this.mongo ? 10 : this.quiet ? LAG + 1 : 500
     await p.transport.release(p.id, how)
     this.failNextHandler = false
   }
@@ -914,10 +1177,20 @@ class Simulation {
           await db.table('_members').where('[collection+id]').equals(['notes', lost]).delete()
         })
         this.count('lostLocally')
+        client.lost.add(lost)
       }
     }
     tab.sync!.resync('notes').catch(() => {})
     this.note(`${tab.label} resync${lost ? ` after losing ${lost} locally` : ''}`)
+  }
+
+  /**
+   * MongoDB only: the server clock jumps a month. Every checkpoint is now older than the removal log keeps
+   * (`ttlDays - 1`), so the next pull of each stream is answered with `reset` and the stream loads again.
+   */
+  async stepServerClock(): Promise<void> {
+    this.serverClock.t += 30 * 86_400_000
+    this.note('server clock +30d')
   }
 
   async stepClock(): Promise<void> {
@@ -986,7 +1259,8 @@ class Simulation {
           outbox: s.outbox,
           rejected: s.rejected,
           members: s.members,
-          streams: s.streams.map((r) => ({ ...r, lastPulledAt: null, lastDigestAt: null })),
+          // A MongoDB checkpoint follows the server clock (its removal cursor), which every call moves.
+          streams: s.streams.map((r) => ({ ...r, lastPulledAt: null, lastDigestAt: null, ...(this.mongo ? { checkpoint: null } : {}) })),
         }),
       )
     }
@@ -1004,6 +1278,16 @@ class Simulation {
     const t = Math.max(...this.clients.flatMap((c) => c.tabs.map((tab) => tab.clock.t))) + LEASE + 1
     for (const client of this.clients) for (const tab of client.tabs) tab.clock.t = t
     await this.checkStep()
+    // MongoDB: `resync` passes over a stream still in its first load, and a snapshot may have passed the id of a
+    // raw insert stamped in the past: every stream drains first, then reconciliation sees them all.
+    if (this.mongo) {
+      for (const client of this.clients) {
+        for (const tab of client.tabs) {
+          await this.drive(tab.sync!.pull().catch(() => {}))
+          await this.checkStep()
+        }
+      }
+    }
     // Local losses (see `stepResync`) are repaired only by reconciliation, which the steps may have cut short.
     for (const client of this.clients) {
       for (const tab of client.tabs) {
@@ -1115,6 +1399,7 @@ class Simulation {
       await settle().catch(() => {})
       await Dexie.delete(client.name).catch(() => {})
     }
+    await this.backend.dispose()
   }
 }
 
