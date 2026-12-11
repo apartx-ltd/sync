@@ -114,7 +114,7 @@ describe('createSync', () => {
     const sync = make()
     const seen: StatusValue[] = []
     const unsubscribe = sync.status.subscribe((v) => seen.push(v))
-    expect(sync.status.current).toEqual({ online: true, syncing: false, lastSyncedAt: null, error: null })
+    expect(sync.status.current).toEqual({ online: true, syncing: false, lastSyncedAt: null, error: null, pending: 0 })
     await sync.pull()
     expect(seen.some((v) => v.syncing)).toBe(true)
     expect(sync.status.current.syncing).toBe(false)

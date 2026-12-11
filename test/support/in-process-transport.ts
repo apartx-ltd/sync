@@ -27,6 +27,7 @@ export function inProcessTransport<Ctx>(
   push(req: PushRequest): Promise<PushResponse>
   signal(s?: Signal): void
   failAt(pullCallNumber: number): void
+  /** While on, every pull and push fails with a network error. */
   failAlways(on: boolean): void
   /** From now on every call is parked until `release`. */
   hold(): void
@@ -87,6 +88,7 @@ export function inProcessTransport<Ctx>(
     async push(req: PushRequest): Promise<PushResponse> {
       pushCalls.push(req)
       sequence.push('push')
+      if (always) throw new Error('network')
       return gate('push', async () => wire(await server.push(ctx, wire(req))))
     },
     async digest(req): Promise<DigestResponse> {

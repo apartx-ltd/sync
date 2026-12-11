@@ -9,5 +9,6 @@ export type { CollectionDef, IndexSpec, MutationDef, MutationTx, TxCollection } 
 export { Collection, Cursor } from './query/collection'
 export type { FindOptions, ReactivityHooks } from './query/collection'
 export { createSync } from './create-sync'
-export type { Sync, SyncOptions } from './create-sync'
+export type { ArgsOf, Sync, SyncOptions } from './create-sync'
+export type { OutboxRow, RejectedRow } from './write/overlay'
 export type { Status, StatusValue } from './status'

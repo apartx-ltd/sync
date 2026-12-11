@@ -1,6 +1,7 @@
+import { liveQuery } from 'dexie'
 import type Dexie from 'dexie'
 import { clientId as readClientId, openDatabase, randomId } from './db'
-import type { CollectionDef } from './define'
+import type { CollectionDef, MutationDef } from './define'
 import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
@@ -10,8 +11,12 @@ import { BACKOFF_CAP, createScheduler } from './replication/scheduler'
 import { readStreams, releaseLeases } from './replication/store'
 import { withLock } from './lock'
 import { createStatus, type Status } from './status'
+import { enqueue, hasWrites, rebase, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
+import { pushQueue, type PushResult } from './write/pusher'
 
-export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
+type Mutations = Record<string, MutationDef<any>>
+
+export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   name: string
   collections: C
   transport: Transport
@@ -37,14 +42,38 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>> {
   now?(): number
   /** Default true. */
   autoStart?: boolean
+  /** Mutations by the key `mutate` calls them with; they need a transport with `push`. */
+  mutations?: M
+  /** Server errors a queued mutation may get before it is rejected as `server_error`. Default 5. */
+  pushAttempts?: number
 }
 
 type DocOf<D> = D extends CollectionDef<infer T extends Doc> ? T : never
+/** The arguments of a mutation. */
+export type ArgsOf<D> = D extends MutationDef<infer A> ? A : never
 
-export interface Sync<C extends Record<string, CollectionDef<any>>> {
+export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   collections: { [K in keyof C]: Collection<DocOf<C[K]>> }
   scopes(collection: keyof C & string): { set(scopes: string[]): void; get(): string[] }
-  /** Runs one round now (after the current one, if any); rejects when the transport fails. */
+  /** Queues a mutation, applies its local effect at once and resolves with its `seq`. */
+  mutate: { [K in keyof M]: (args: ArgsOf<M[K]>) => Promise<number> }
+  /** Sends the queue until it is empty or a row cannot go now; rejects with the error that stopped it. */
+  push(): Promise<void>
+  outbox: { list(): Promise<OutboxRow[]>; subscribe(run: (rows: OutboxRow[]) => void): () => void }
+  rejected: {
+    list(): Promise<RejectedRow[]>
+    subscribe(run: (rows: RejectedRow[]) => void): () => void
+    /** Forgets a rejected mutation. */
+    discard(seq: number): Promise<void>
+    /** Queues a rejected mutation again under a new `seq`, which it resolves with. */
+    retry(seq: number): Promise<number>
+  }
+  /** Whether a queued mutation has changed this doc locally. */
+  pending(collection: keyof C & string, id: string): Promise<boolean>
+  /**
+   * Sends the queue, then runs one round now (after the current one, if any); rejects when the transport
+   * fails or the queue is stuck. The round runs even when the queue is stuck.
+   */
   pull(): Promise<void>
   resync(collection: keyof C & string): Promise<void>
   status: Status
@@ -75,8 +104,22 @@ function initiallyOnline(): boolean {
 }
 
 /** Ties the local database, the collections and the transport together. Returns synchronously. */
-export function createSync<C extends Record<string, CollectionDef<any>>>(options: SyncOptions<C>): Sync<C> {
+export function createSync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}>(
+  options: SyncOptions<C, M>,
+): Sync<C, M> {
   const defs = Object.values(options.collections) as CollectionDef[]
+  const mutationDefs: Mutations = options.mutations ?? {}
+  /** The mutations by their name on the wire. */
+  const byName: Mutations = {}
+  for (const def of Object.values(mutationDefs)) {
+    if (Object.hasOwn(byName, def.name)) throw new SyncError('bad_request', `Duplicate mutation name "${def.name}"`)
+    byName[def.name] = def
+  }
+  const writes = hasWrites({ defs, mutations: byName })
+  if (writes && !options.transport.push) {
+    throw new SyncError('bad_request', 'mutations need a transport with push')
+  }
+  const pushAttempts = positive('pushAttempts', options.pushAttempts, 5)
   const pullLimit = positive('pullLimit', options.pullLimit, 200)
   const maxStreamsPerRequest = positive('maxStreamsPerRequest', options.maxStreamsPerRequest, 100)
   const requestTimeout = positive('requestTimeout', options.requestTimeout, 60_000, false)
@@ -102,13 +145,64 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       closedError = new SyncError('closed', STALE_MESSAGE)
       stop()
       unsubscribeSignal?.()
+      unsubscribeAll()
       status.set({ syncing: false, error: { code: 'closed', message: STALE_MESSAGE } })
     },
   })
-  const ready = database.then(() => {})
+  // One write instance for every caller: replay warnings are deduplicated per instance.
+  const opened: Promise<WriteDeps> = database.then(async (db) => {
+    const write: WriteDeps = { db, defs, engine: options.engine, mutations: byName, now }
+    // A collection cleared by a version change lost the local effects of the queue: replay them.
+    if (writes && (await db.table('_outbox').count()) > 0) await rebase(write)
+    return write
+  })
+  const ready = opened.then(() => {})
   ready.catch((error) => status.set({ error: errorValue(error) }))
   const id = database.then(readClientId)
   id.catch(() => {})
+
+  const subscriptions = new Set<{ unsubscribe(): void }>()
+
+  function unsubscribeAll(): void {
+    for (const subscription of subscriptions) subscription.unsubscribe()
+    subscriptions.clear()
+  }
+
+  /** Runs `run` with the result of `query` now and after every change of the tables it reads. */
+  function live<T>(query: (db: Dexie) => Promise<T>, run: (value: T) => void): () => void {
+    let subscription: { unsubscribe(): void } | undefined
+    let stopped = false
+    opened.then(
+      (write) => {
+        if (stopped || closed) return
+        subscription = liveQuery(() => query(write.db)).subscribe({
+          next: run,
+          error(error: unknown) {
+            if (closed) return
+            const message = error instanceof Error ? error.message : String(error)
+            console.warn(`@apartx/sync: a live query of the queue failed: ${message}`)
+          },
+        })
+        subscriptions.add(subscription)
+      },
+      () => {},
+    )
+    return () => {
+      stopped = true
+      if (!subscription) return
+      subscription.unsubscribe()
+      subscriptions.delete(subscription)
+    }
+  }
+
+  if (writes) {
+    live(
+      (db) => db.table('_outbox').filter((row: OutboxRow) => !row.sent).count(),
+      (pending) => {
+        if (!closed) status.set({ pending })
+      },
+    )
+  }
 
   const collections = {} as Sync<C>['collections']
   for (const name of Object.keys(options.collections) as (keyof C)[]) {
@@ -149,7 +243,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
   async function round(): Promise<void> {
     if (closed) return
     try {
-      const db = await database
+      const write = await opened
+      const { db } = write
       const clientId = await id
       await releasing
       if (closed) return
@@ -157,6 +252,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
       const { errors, reset, more } = await runRound(
         {
           db,
+          write: writes ? write : undefined,
           defs,
           transport: options.transport,
           clientId,
@@ -190,11 +286,43 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     }
   }
 
+  /** Sends the queue; a stop short of empty comes back as `blocked` with its error. */
+  async function sendQueue(): Promise<PushResult> {
+    if (!writes || closed) return { sent: 0 }
+    const write = await opened
+    const clientId = await id
+    if (closed) return { sent: 0 }
+    return pushQueue({
+      write,
+      transport: options.transport,
+      clientId,
+      requestTimeout,
+      attempts: pushAttempts,
+      isClosed: () => closed,
+    })
+  }
+
+  /** The queue first, then the read round, which runs even when the queue is stuck. */
+  async function cycle(): Promise<void> {
+    let stuck: { error: unknown } | undefined
+    try {
+      const result = await sendQueue()
+      if (result.blocked) stuck = { error: result.error }
+    } catch (error) {
+      stuck = { error }
+    }
+    if (closed) return
+    await round()
+    if (closed || !stuck) return
+    status.set({ error: errorValue(stuck.error) })
+    throw stuck.error
+  }
+
   let current: Promise<void> | null = null
   let queued: Promise<void> | null = null
 
   function startRound(): Promise<void> {
-    const run = round().finally(() => {
+    const run = cycle().finally(() => {
       if (current === run) current = null
     })
     current = run
@@ -259,13 +387,18 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
   async function resync(collection: keyof C & string): Promise<void> {
     defOf(collection)
     if (closed) throw closedError
-    const db = await database
+    const write = await opened
+    const { db } = write
     await withLock(`apartx-sync:${db.name}:round`, async () => {
       const keys = activeKeys().filter((k) => k.collection === collection)
       for (const state of await readStreams(db, keys)) {
         if (closed) return
         if (state.lastPulledAt === null) continue
-        await reconcileQuietly({ db, transport: options.transport, requestTimeout, now, scopeLease, tabId }, { collection: state.collection, scope: state.scope }, 'immediate')
+        await reconcileQuietly(
+          { db, transport: options.transport, requestTimeout, now, scopeLease, tabId, write: writes ? write : undefined },
+          { collection: state.collection, scope: state.scope },
+          'immediate',
+        )
       }
     })
     await pull()
@@ -291,9 +424,81 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     }
   }
 
+  /** The open write instance; rejects once closed. */
+  async function writeDeps(): Promise<WriteDeps> {
+    if (closed) throw closedError
+    return opened
+  }
+
+  async function queue(name: string, args: unknown): Promise<number> {
+    const seq = await enqueue(await writeDeps(), name, args)
+    scheduler.kick()
+    return seq
+  }
+
+  const known: Record<string, (args: unknown) => Promise<number>> = {}
+  for (const [key, def] of Object.entries(mutationDefs)) known[key] = (args) => queue(def.name, args)
+  // A key that is not a mutation (a JavaScript caller's typo) fails like a bad request, not as "not a function".
+  const mutate = new Proxy(known, {
+    get(target, key) {
+      if (typeof key !== 'string') return undefined
+      if (Object.hasOwn(target, key)) return target[key]
+      if (key === 'then') return undefined
+      return () => Promise.reject(new SyncError('bad_request', `Unknown mutation "${key}"`))
+    },
+  }) as unknown as Sync<C, M>['mutate']
+
+  async function push(): Promise<void> {
+    if (closed) throw closedError
+    try {
+      const result = await sendQueue()
+      if (result.blocked && !closed) throw result.error
+    } catch (error) {
+      if (closed) return
+      throw error
+    }
+  }
+
+  const outbox: Sync<C, M>['outbox'] = {
+    list: async () => (await writeDeps()).db.table('_outbox').toArray(),
+    subscribe: (run) => live((db) => db.table('_outbox').toArray(), run),
+  }
+
+  const rejected: Sync<C, M>['rejected'] = {
+    list: async () => (await writeDeps()).db.table('_rejected').toArray(),
+    subscribe: (run) => live((db) => db.table('_rejected').toArray(), run),
+    async discard(seq) {
+      await (await writeDeps()).db.table('_rejected').delete(seq)
+    },
+    async retry(seq) {
+      const write = await writeDeps()
+      const { db } = write
+      // One transaction: the row leaves the rejected list only if it is queued again.
+      const next = await db.transaction('rw', db.tables, async () => {
+        const row: RejectedRow | undefined = await db.table('_rejected').get(seq)
+        if (!row) throw new SyncError('bad_request', `No rejected mutation #${seq}`)
+        await db.table('_rejected').delete(seq)
+        return enqueue(write, row.name, row.args, row.online ? { online: true } : {})
+      })
+      scheduler.kick()
+      return next
+    },
+  }
+
+  async function pending(collection: keyof C & string, id: string): Promise<boolean> {
+    defOf(collection)
+    const { db } = await writeDeps()
+    return (await db.table('_base').get([collection, id])) !== undefined
+  }
+
   return {
     collections,
     scopes,
+    mutate,
+    push,
+    outbox,
+    rejected,
+    pending,
     pull,
     resync,
     status,
@@ -302,6 +507,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>>(options
     async close() {
       stop()
       unsubscribeSignal?.()
+      unsubscribeAll()
       closed = true
       status.set({ syncing: false })
       let db: Dexie
