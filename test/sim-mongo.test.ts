@@ -21,7 +21,7 @@ const regressions: number[] = []
 
 describe('sync simulator on MongoDB', () => {
   it('self-check: an effect shown twice in the table fails the table check', async () => {
-    await expect(runSim({ ...base, seed: 4, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+    await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
   }, timeout)
 
   it('is deterministic for a seed', async () => {

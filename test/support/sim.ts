@@ -345,7 +345,7 @@ class Simulation {
   nextGate: { key: string; open: () => void; opened: Promise<void>; reached: () => void; waiting: Promise<void> } | null = null
   /** Finishes held at their gate, oldest first; `done` settles with the push call. */
   gated: { key: string; label: string; open: () => void; done: Promise<void>; step: number; rebase: string | null }[] = []
-  /** MongoDB: the next handler runs on an app server whose clock is behind, inside the lag window. */
+  /** MongoDB: the next handler runs on an app server whose clock is behind (500 ms to half of `lagMs`). */
   skewNextHandler = false
   stepIndex = 0
   finishes: FinishEntry[] = []
@@ -478,7 +478,8 @@ class Simulation {
         // The handler's writes (the CRUD ones are the library's) enter the history as a diff.
         const before = await this.serverDocs()
         this.startOrder.set(key, this.order)
-        const skew = this.skewNextHandler ? 150 : 0
+        // Behind by 500 ms to half the lag window: before docs that pages past the horizon already sent.
+        const skew = this.skewNextHandler ? 500 + Math.floor(this.rand() * (LAG / 2 - 500 + 1)) : 0
         this.skewNextHandler = false
         if (skew) this.count('skewedHandler')
         this.serverClock.t -= skew
