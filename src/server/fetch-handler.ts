@@ -1,5 +1,5 @@
 import { decode, encode } from '../wire'
-import { SyncError, type DigestRequest, type PullRequest } from '../protocol'
+import { SyncError, SyncRejected, type DigestRequest, type PullRequest, type PushRequest } from '../protocol'
 import type { SyncServer } from './index'
 
 export interface FetchHandlerOptions<Ctx> {
@@ -11,6 +11,9 @@ export interface FetchHandlerOptions<Ctx> {
 
 const STATUS = new Map<string, number>([
   ['unauthorized', 401],
+  ['rejected', 409],
+  ['retry', 503],
+  ['busy', 503],
   ['internal', 500],
 ])
 
@@ -18,11 +21,14 @@ function json(status: number, body: unknown): Response {
   return new Response(encode(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
-function failure(code: string, message: string): Response {
-  return json(STATUS.get(code) ?? 400, { error: { code, message: code === 'internal' ? 'internal error' : message } })
+function failure(code: string, message: string, extra?: Record<string, unknown>): Response {
+  return json(STATUS.get(code) ?? 400, {
+    error: { code, message: code === 'internal' ? 'internal error' : message },
+    ...extra,
+  })
 }
 
-/** Adapts a sync server to the Fetch API: `POST { op: 'pull' | 'digest', req }` → JSON. */
+/** Adapts a sync server to the Fetch API: `POST { op: 'pull' | 'digest' | 'push', req }` → JSON. */
 export function fetchHandler<Ctx>(
   server: SyncServer<Ctx>,
   options: FetchHandlerOptions<Ctx>,
@@ -53,16 +59,19 @@ export function fetchHandler<Ctx>(
     } catch {
       return failure('bad_request', 'malformed request body')
     }
-    if (body.op !== 'pull' && body.op !== 'digest') return failure('bad_request', 'unknown op')
+    if (body.op !== 'pull' && body.op !== 'digest' && body.op !== 'push') return failure('bad_request', 'unknown op')
     if (body.req === null || typeof body.req !== 'object') return failure('bad_request', 'missing req')
 
     try {
       const result =
         body.op === 'pull'
           ? await server.pull(ctx, body.req as PullRequest)
-          : await server.digest(ctx, body.req as DigestRequest)
+          : body.op === 'push'
+            ? await server.push(ctx, body.req as PushRequest)
+            : await server.digest(ctx, body.req as DigestRequest)
       return json(200, result)
     } catch (err) {
+      if (err instanceof SyncRejected) return failure('rejected', err.reason.message, { reason: err.reason })
       if (err instanceof SyncError) return failure(err.code, err.message)
       onError(err)
       return hidden()

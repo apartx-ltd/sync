@@ -1,6 +1,7 @@
 import Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import type { Doc, StreamKey, StreamResponse } from '../protocol'
+import { withTruth, type WriteDeps } from '../write/overlay'
 
 export type StreamState = StreamKey & {
   checkpoint: unknown
@@ -17,13 +18,17 @@ export type StreamState = StreamKey & {
   dirty?: boolean
   /** Some membership of the stream may be in doubt: checked once the stream is no longer live. */
   doubts?: boolean
+  /** The `ackedThrough` of the page that last drained the stream: its docs include every mutation up to it. */
+  acked?: number
 }
 
 /**
  * The time and the lease duration that decide which streams are live; `tabId` names the instance that
- * applies a change, whose own fresh leases need no doubt.
+ * applies a change, whose own fresh leases need no doubt. `ackedThrough` (that response's) is recorded
+ * as `ack` on every membership row it writes, and as `acked` on every stream the change drains, where
+ * acked = min(the draining page's ack, its `ackCap` when it paged on from an earlier read).
  */
-export type Clock = { now: number; lease: number; tabId?: string }
+export type Clock = { now: number; lease: number; tabId?: string; ackedThrough?: number }
 
 type StreamRow = StreamState & { key: string }
 
@@ -71,7 +76,13 @@ export async function memberIds(db: Dexie, key: StreamKey): Promise<string[]> {
   return (await memberRange(db, key).primaryKeys()).map((pk) => (pk as [string, string, string])[2])
 }
 
-type MemberRow = { collection: string; scope: string; id: string; gen?: number; doubt?: boolean }
+/**
+ * `ack`: the `ackedThrough` of the page that last delivered the doc to this stream. The server answers a page
+ * only when no mutation of this client runs or finished during its read, so the doc version it carries holds
+ * the effect of every mutation up to that ack (the server never undoes one; when the lastSeq never settles it
+ * answers busy instead of a page). A mutation whose handler outlives the journal's `runTimeout` is not covered.
+ */
+type MemberRow = { collection: string; scope: string; id: string; gen?: number; doubt?: boolean; ack?: number }
 
 const memberKey = (m: MemberRow): StreamKey => ({ collection: m.collection, scope: m.scope === '' ? null : m.scope })
 
@@ -150,12 +161,18 @@ async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: strin
   for (const m of doubted) rows.row(memberKey(m)).doubts = true
 }
 
-export async function dropMembers(db: Dexie, key: StreamKey, ids: string[], clock: Clock): Promise<void> {
-  await db.transaction('rw', [key.collection, '_members', '_streams'], async () => {
+export async function dropMembers(
+  db: Dexie,
+  key: StreamKey,
+  ids: string[],
+  clock: Clock,
+  deps?: WriteDeps,
+): Promise<void> {
+  await withTruth(db, deps, [key.collection, '_members', '_streams'], async () => {
     const rows = new StreamRows(db)
     for (const id of ids) await dropMember(db, rows, key, id, clock)
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }
 
 async function sweep(db: Dexie, rows: StreamRows, key: StreamKey, gen: number, clock: Clock): Promise<void> {
@@ -171,13 +188,41 @@ async function updateRow(db: Dexie, key: StreamKey, patch: (row: StreamRow) => v
   })
 }
 
-/** Pulls the stream again from null; docs not delivered again are swept when it completes. */
+/**
+ * Pulls the stream again from null; docs not delivered again are swept when it completes. `acked` stays:
+ * every finished mutation up to it is in server truth, which is all the reset stream can deliver.
+ */
 function resetRow(row: StreamRow): void {
   row.checkpoint = null
   row.gen += 1
   row.sweepPending = true
   clearSuspects(row)
 }
+
+/**
+ * How far sent mutations may leave the queue: as far as every live, clean stream has drained (a stream
+ * never drained counts as 0), since each holds every effect up to its `acked`; with no such stream,
+ * `fallback`. Further, a confirmed edit to a doc a lagging stream holds would show its pre-mutation version
+ * until that stream is pulled.
+ */
+export async function ackedLimit(db: Dexie, clock: Clock, fallback: number): Promise<number> {
+  const rows = ((await db.table('_streams').toArray()) as StreamRow[]).filter((row) => isLive(row, clock) && !row.dirty)
+  if (rows.length === 0) return fallback
+  return Math.min(...rows.map((row) => row.acked ?? 0))
+}
+
+/**
+ * The `seq` every live, clean stream has drained past (a stream never drained counts as 0); with no
+ * live stream, the limit the last round dropped with (`_meta` `acked`). A sent mutation up
+ * to it left no doc on the server that no stream delivered.
+ */
+export async function liveAcked(db: Dexie, clock: Clock): Promise<number> {
+  const rows = ((await db.table('_streams').toArray()) as StreamRow[]).filter((row) => isLive(row, clock) && !row.dirty)
+  if (rows.length > 0) return Math.min(...rows.map((row) => row.acked ?? 0))
+  return ((await db.table('_meta').get('acked'))?.value as number | undefined) ?? 0
+}
+
+const truthOptions = (db: Dexie, clock: Clock) => ({ limit: () => liveAcked(db, clock) })
 
 export function markReset(db: Dexie, key: StreamKey): Promise<void> {
   return updateRow(db, key, resetRow)
@@ -218,12 +263,12 @@ export async function releaseLeases(db: Dexie, tabId: string, keys?: StreamKey[]
  * its memberships (their streams turn dirty); otherwise the doubt is lifted. Reads only stream rows when
  * no lapsed stream has doubts.
  */
-export async function sweepLapsed(db: Dexie, clock: Clock): Promise<void> {
+export async function sweepLapsed(db: Dexie, clock: Clock, deps?: WriteDeps): Promise<void> {
   const tables = new Set(db.tables.map((t) => t.name))
   const all = (await db.table('_streams').toArray()) as StreamRow[]
   const lapsed = all.filter((row) => row.doubts && !isLive(row, clock) && tables.has(row.collection))
   if (lapsed.length === 0) return
-  await db.transaction('rw', [...new Set(lapsed.map((row) => row.collection)), '_members', '_streams'], async () => {
+  await withTruth(db, deps, [...new Set(lapsed.map((row) => row.collection)), '_members', '_streams'], async () => {
     const rows = new StreamRows(db)
     await rows.load(lapsed)
     for (const key of lapsed) {
@@ -234,7 +279,7 @@ export async function sweepLapsed(db: Dexie, clock: Clock): Promise<void> {
       delete row.doubts
     }
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }
 
 async function settle(db: Dexie, rows: StreamRows, doubted: MemberRow, clock: Clock): Promise<void> {
@@ -292,6 +337,7 @@ export async function applyResponse(
   entries: { key: StreamKey; response: StreamResponse; gen: number }[],
   defs: CollectionDef[],
   clock: Clock,
+  deps?: WriteDeps,
 ): Promise<void> {
   const known = new Set(defs.map((d) => d.name))
   const candidates = entries.filter(({ key, response }) => {
@@ -303,7 +349,7 @@ export async function applyResponse(
   if (candidates.length === 0) return
   const tables = [...new Set(candidates.map((e) => e.key.collection)), '_streams', '_members']
 
-  await db.transaction('rw', tables, async () => {
+  await withTruth(db, deps, tables, async () => {
     const rows = new StreamRows(db)
     await rows.load(candidates.map((e) => e.key))
     const storedGen = new Map<string, number>()
@@ -316,6 +362,7 @@ export async function applyResponse(
       if (entry.gen !== storedGen.get(id)) continue
       active.push(entry)
       if (!entry.response.reset) continue
+      // `acked` stays, as in `resetRow`: what the server delivers from now on still holds those effects.
       row.gen += 1
       row.sweepPending = true
     }
@@ -339,9 +386,8 @@ export async function applyResponse(
       }
       await db.table(key.collection).bulkPut(docs)
       // A fresh membership row: an upsert by the stream lifts any doubt on it.
-      await db.table('_members').bulkPut(
-        docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen })),
-      )
+      const ack = clock.ackedThrough === undefined ? {} : { ack: clock.ackedThrough }
+      await db.table('_members').bulkPut(docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen, ...ack })))
     }
 
     for (const { key, response } of active) {
@@ -362,10 +408,11 @@ export async function applyResponse(
         clearSuspects(row)
       }
       row.lastPulledAt = Date.now()
+      if (clock.ackedThrough !== undefined) row.acked = Math.min(clock.ackedThrough, response.ackCap ?? Infinity)
       if (!row.sweepPending) continue
       await sweep(db, rows, key, row.gen, clock)
       row.sweepPending = false
     }
     await rows.flush()
-  })
+  }, truthOptions(db, clock))
 }

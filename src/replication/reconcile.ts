@@ -1,6 +1,7 @@
 import type Dexie from 'dexie'
 import { bucketOf, digestIds } from '../digest'
 import { SyncError, type BucketDigest, type DigestRequest, type DigestResponse, type StreamKey, type Transport } from '../protocol'
+import type { WriteDeps } from '../write/overlay'
 import { dropMembers, markReset, markSuspects, memberIds, readStreams, touchDigest } from './store'
 
 export type ReconcileResult = 'match' | 'swept' | 'suspect' | 'reset' | 'skipped'
@@ -16,6 +17,8 @@ export type ReconcileContext = {
   now(): number
   scopeLease: number
   tabId: string
+  /** The write path: dropped ghosts are removed under the queued mutations. */
+  write?: WriteDeps
 }
 
 /** Rejects with `SyncError('internal', 'request timed out')` when `request` takes longer than `ms`. */
@@ -73,7 +76,9 @@ export async function reconcileStream(
   const ours = new Set(local)
 
   const ghosts = local.filter((id) => suspect.has(bucketOf(id)) && !theirs.has(id))
-  if (ghosts.length > 0) await dropMembers(ctx.db, key, ghosts, { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId })
+  if (ghosts.length > 0) {
+    await dropMembers(ctx.db, key, ghosts, { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId }, ctx.write)
+  }
   const missing = [...theirs].filter((id) => !ours.has(id))
   if (missing.length === 0) return clean(ctx.db, key, 'swept')
   if (mode === 'immediate') return reset(ctx.db, key)

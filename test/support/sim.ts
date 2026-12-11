@@ -1,0 +1,1581 @@
+/**
+ * A deterministic simulator of the write path: several clients (each with several tabs sharing one Dexie
+ * database) against one server, through gated in-process transports. Every request parks at its gate; the
+ * simulator decides, from a seeded PRNG, which parked call goes next and how (delivered, request lost,
+ * response lost), interleaved with mutations, rounds, server-side writes, handler crashes, scope changes,
+ * tab restarts and clock jumps. Invariants are checked after every step and once the system is quiet.
+ *
+ * Nothing here uses `Math.random` or a real timer: idle detection counts the `setImmediate` callbacks that
+ * fake-indexeddb schedules, and every clock is a simulated one.
+ */
+import { appendFileSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
+import Dexie from 'dexie'
+import type { Collection, Db, Filter } from 'mongodb'
+import { createSync, type Sync } from '../../src/create-sync'
+import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
+import { createSyncServer, memoryJournal, type Journal, type MutationHandler, type Outcome, type Source, type SyncServer } from '../../src/server/index'
+import { crudHandlers } from '../../src/server/crud'
+import { memorySource } from '../../src/server/memory-source'
+import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource } from '../../src/server-mongo/index'
+import { decode } from '../../src/wire'
+import { inProcessTransport } from './in-process-transport'
+import {
+  LEASE,
+  ONLINE,
+  SCOPES,
+  canon,
+  clientMutations,
+  engine,
+  liveAckedAt,
+  notesDef,
+  replayModel,
+  serverEffect,
+  serverResult,
+  type Args,
+  type Ctx,
+  type Note,
+  type Snapshot,
+} from './sim-model'
+
+export type SimOptions = {
+  seed: number
+  clients: number
+  tabsPerClient: number
+  steps: number
+  faults: { dropRequest: number; dropResponse: number; serverRetry: number; reorder: boolean } // probabilities 0..1
+  backend: 'memory' | 'mongo'
+  /** The `mongo` backend: a fresh database per call (`useMongo()`). */
+  mongo?: () => Db
+  /**
+   * Test-only breakages proving the checks catch real defects (none in normal runs):
+   * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
+   * - `future-ack`: the first pull response of a round carries a future `ackedThrough` (the client's highest queued seq);
+   * - `stale-ack`: a pull response carries the pages as of its request but the `ackedThrough` as of its answer;
+   * - `skip-handler`: the server records `ok` for a push without running its handler;
+   * - `under-ack`: pull responses carry `ackedThrough - 1`, so a delivered effect is replayed again;
+   * - `fresh-result`: an online push whose `seq` is recorded `ok` (checked once the server answered, since the client
+   *   never repeats an online push: a stopped one becomes a cancel) answers what running the handler again would
+   *   answer, not the recorded result.
+   */
+  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack' | 'fresh-result'
+}
+
+export type SimResult = { steps: string[]; stats: Record<string, number> }
+
+// ---------------------------------------------------------------------------------------------------------
+// Determinism helpers
+
+/** The mulberry32 PRNG: a 32-bit state, uniform floats in [0, 1). */
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const realSetImmediate = globalThis.setImmediate
+let pendingImmediates = 0
+let installed = 0
+
+/** Counts the `setImmediate` callbacks still due, so the simulator can tell when every async chain is parked or done. */
+function installImmediateCounter(): () => void {
+  if (installed++ === 0) {
+    const counting = ((fn: (...args: unknown[]) => void, ...args: unknown[]) => {
+      pendingImmediates++
+      return realSetImmediate(() => {
+        pendingImmediates--
+        fn(...args)
+      })
+    }) as unknown as typeof setImmediate
+    globalThis.setImmediate = counting
+  }
+  return () => {
+    if (--installed === 0) globalThis.setImmediate = realSetImmediate
+  }
+}
+
+/** Waits until no IndexedDB work is due: every promise chain is now parked at a gate or finished. */
+async function settle(): Promise<void> {
+  let quiet = 0
+  for (let i = 0; i < 1_000_000; i++) {
+    await new Promise<void>((resolve) => realSetImmediate(resolve))
+    if (pendingImmediates === 0) {
+      if (++quiet >= 3) return
+    } else quiet = 0
+  }
+  throw new Error('settle: the system never went idle')
+}
+
+
+class Violation extends Error {}
+
+
+// ---------------------------------------------------------------------------------------------------------
+// The simulation
+
+type Gated = ReturnType<typeof inProcessTransport<Ctx>>
+type Parked = { transport: Gated; id: number; op: string; stamp: number; client: number; tab: string; label: string; seq?: number }
+type AnySync = Sync<{ notes: typeof notesDef }, typeof clientMutations>
+
+type Tab = {
+  label: string
+  sync: AnySync | null
+  transport: Gated
+  clock: { t: number }
+  scopes: string[]
+  instance: number
+  /** The instance finished opening its database. */
+  ready: boolean
+}
+
+type Client = {
+  index: number
+  owner: string
+  name: string
+  tabs: Tab[]
+  inspector: Dexie | null
+  clientId: string | null
+  /** Highest seq ever observed in this database. */
+  maxSeq: number
+  /** Seqs that must end as `ok` in the journal or as a row in `_rejected`. */
+  obligations: Set<number>
+  /** `value`: what an `ok` call resolved with (its `result`), for Q6. */
+  online: { seq: number; result: 'pending' | 'ok' | 'rejected' | 'unknown' | 'closed' | 'offline' | 'other'; detail?: string; value?: unknown }[]
+  last: Snapshot | null
+  /** The R6b limits (value → where it comes from) the library may have last rebased with; see `checkStep`. */
+  candidates: Map<number, string> | null
+  /** Docs `stepResync` deleted from local storage: I3m skips them. */
+  lost: Set<string>
+}
+
+/** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
+type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number | null; order: number }
+type LogEntry =
+  | { kind: 'mutation'; owner: string; name: string; args: Args; clientId: string; seq: number }
+  | { kind: 'put'; doc: Note }
+  | { kind: 'remove'; id: string }
+  /** Where a handler's writes happened (`client:seq`); its finish (`ok`) turns the last one into the mutation. */
+  | { kind: 'slot'; key: string }
+
+export async function runSim(o: SimOptions): Promise<SimResult> {
+  if (o.backend === 'mongo' && !o.mongo) throw new Error('the mongo backend needs `mongo`, a database factory')
+  const uninstall = installImmediateCounter()
+  const warn = console.warn
+  const stats: Record<string, number> = {}
+  const count = (k: string, by = 1) => (stats[k] = (stats[k] ?? 0) + by)
+  console.warn = () => count('warnings')
+  const steps: string[] = []
+  const sim = new Simulation(o, steps, count)
+  try {
+    await sim.run()
+    return { steps, stats }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const tail = steps.slice(-60).join('\n')
+    const wrapped = new Error(`sim seed ${o.seed} failed at step ${steps.length}: ${message}\n--- last steps ---\n${tail}`)
+    ;(wrapped as Error & { steps: string[] }).steps = steps
+    throw wrapped
+  } finally {
+    await sim.dispose().catch(() => {})
+    console.warn = warn
+    uninstall()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Backends: the server side behind the sync server
+
+/** The source, the journal, and a god's-eye view of the server docs with writes the clients learn about by pulling. */
+type Backend = {
+  source: Source<Ctx>
+  journal: Journal
+  init(): Promise<void>
+  docs(): Promise<Map<string, Note>>
+  put(doc: Note): Promise<void>
+  remove(id: string): Promise<void>
+  /** The memory source's checkpoint now, for I3's checkpoint check; null where checkpoints are not counters. */
+  version(): Promise<number | null>
+  dispose(): Promise<void>
+}
+
+function memoryBackend(clock: { t: number }): Backend {
+  const source = memorySource<Ctx, Note>({
+    visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
+    owns: (ctx, doc) => doc.owner === ctx.owner,
+    modify: (doc, m) => engine.modify(doc, m),
+  })
+  const god: Ctx = { owner: '', god: true }
+  let version = 0
+  return {
+    source,
+    journal: memoryJournal({ now: () => clock.t }),
+    async init() {},
+    async docs() {
+      const r = await source.pull(god, { scope: null, checkpoint: null, limit: 1e9 })
+      const docs = new Map<string, Note>()
+      for (const c of r.changes) if ('doc' in c) docs.set(c.id, c.doc as Note)
+      return docs
+    },
+    async put(doc) {
+      source.put(doc)
+    },
+    async remove(id) {
+      source.remove(id)
+    },
+    async version() {
+      const r = await source.pull(god, { scope: null, checkpoint: version, limit: 1e9 })
+      version = r.checkpoint as number
+      return version
+    },
+    async dispose() {},
+  }
+}
+
+/** Server time of the MongoDB backend: far ahead of the real clock, so no TTL index ever expires a record. */
+const MONGO_EPOCH = Date.UTC(2100, 0, 1)
+/** mongoSource's default `lagMs`. */
+const LAG = 10_000
+
+type StoredNote = Note & { updatedAt: Date }
+/** `tracked()` takes driver filters, whose default typing wants an ObjectId `_id`. */
+const byId = (id: string): Filter<any> => ({ _id: id })
+type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource<Ctx, Note> }
+
+/**
+ * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1 }`, the removal log,
+ * `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through `tracked()`, or through `writeHooks`
+ * around driver calls when `hooked()` says so; `raw` bypasses both.
+ */
+function mongoBackend(db: Db, clock: { t: number }, hooked: () => boolean): MongoBackend {
+  const raw = db.collection<StoredNote>('notes')
+  const removals = mongoRemovals(db, { now: () => clock.t })
+  const source = mongoSource<Ctx, Note>({
+    collection: raw,
+    accessField: 'owner',
+    access: (ctx) => [ctx.owner],
+    scope: (s) => {
+      if (!SCOPES.includes(s)) throw new SyncError('invalid_scope', `unknown scope: ${s}`)
+      return { scope: s }
+    },
+    snapshotIndex: { scope: 1 },
+    fields: { updatedAt: 0 },
+    membershipFields: ['scope'],
+    removals,
+    now: () => clock.t,
+    writes: { allow: () => true },
+  })
+  const journalCollection = db.collection('sync-journal')
+  const journal = mongoJournal(journalCollection, { now: () => clock.t })
+  return {
+    source,
+    journal,
+    raw,
+    async init() {
+      for (const key of source.requiredIndexes()) await raw.createIndex(key)
+      await journalCollection.createIndexes(journal.requiredIndexes())
+      await removals.ensureIndexes()
+    },
+    async docs() {
+      const docs = new Map<string, Note>()
+      for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
+        const { updatedAt: _, ...doc } = d
+        docs.set(doc._id, doc as Note)
+      }
+      return docs
+    },
+    async put(doc) {
+      const { _id, ...rest } = doc
+      if (hooked()) {
+        // An application's own write layer: driver calls on `raw`, with the `tracked()` rules as hooks around them.
+        const hooks = writeHooks(source)
+        const before = await raw.findOne(byId(_id), { projection: hooks.projection })
+        if (!before) {
+          const stamped = hooks.insert(doc)
+          await raw.insertOne(stamped as StoredNote)
+          hooks.inserted(stamped)
+          return
+        }
+        const after = await raw.findOneAndUpdate(byId(_id), hooks.update({ $set: rest }), { projection: hooks.projection, returnDocument: 'after' })
+        await hooks.updated([before as Note], after ? [after as Note] : [])
+        return
+      }
+      const w = tracked(source)
+      if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
+    },
+    async remove(id) {
+      if (hooked()) {
+        const hooks = writeHooks(source)
+        const gone = await raw.findOneAndDelete(byId(id), { projection: hooks.projection })
+        if (gone) await hooks.removed([gone as Note])
+        return
+      }
+      await tracked(source).deleteOne(byId(id))
+    },
+    async version() {
+      return null
+    },
+    async dispose() {
+      await db.dropDatabase()
+    },
+  }
+}
+
+/** The doc ids a mutation's args name. */
+const idsOf = (a: Args): string[] => [a?.id, a?.doc?._id].filter((id): id is string => typeof id === 'string')
+
+class Simulation {
+  rand: () => number
+  clients: Client[] = []
+  parked: Parked[] = []
+  stamp = 0
+  idCounter = 0
+  quiet = false
+  serverClock = { t: 1_000 }
+  failNextHandler = false
+  /** Pushes (`client:seq`) whose response was lost, to count a later delivered repeat. */
+  lostResponses = new Set<string>()
+  /** Client databases whose `_base` was written since the last check (from Dexie's `storagemutated`). */
+  rebased = new Set<string>()
+  /** `client|meta` and `client|live@tab`: which rebases the current step can have run (see `limitsOf`). */
+  rebaseKinds = new Set<string>()
+  /** The step only queued mutations locally (mutate, retry): its `_base` writes are no rebase. */
+  localOnly = false
+  onMutated = (parts: Record<string, unknown>) => {
+    for (const key of Object.keys(parts)) {
+      const match = /^idb:\/\/([^/]+)\/_base\//.exec(key)
+      if (match) this.rebased.add(match[1])
+    }
+  }
+
+  // Server side
+  backend: Backend
+  mongo: MongoBackend | null = null
+  inner: Journal
+  /**
+   * Every server doc's versions in write order (`null`: gone), for I3m and the table check. `order` counts writes and
+   * finishes, so a finish knows which versions it follows.
+   */
+  history = new Map<string, { order: number; doc: Note | null }[]>()
+  order = 0
+  /** Docs a write bypassing `tracked()` touched: only reconciliation repairs them, so I3m skips them. */
+  rawIds = new Set<string>()
+  /** The history position when a mutation's last handler run started (`client:seq`), for the table check. */
+  startOrder = new Map<string, number>()
+  /**
+   * A push whose finish the next journal `finish` for its `client:seq` holds: its handler has written, the
+   * journal does not know yet. `reached` resolves once the finish waits on the gate.
+   */
+  nextGate: { key: string; open: () => void; opened: Promise<void>; reached: () => void; waiting: Promise<void> } | null = null
+  /** Finishes held at their gate, oldest first; `done` settles with the push call. */
+  gated: { key: string; label: string; open: () => void; done: Promise<void>; step: number; rebase: string | null }[] = []
+  /** MongoDB: the next handler runs on an app server whose clock is behind (500 ms to half of `lagMs`). */
+  skewNextHandler = false
+  stepIndex = 0
+  finishes: FinishEntry[] = []
+  lastSeqOf = new Map<string, number>()
+  outcomeOf = new Map<string, Outcome>()
+  log: LogEntry[] = []
+  requests = new Map<string, { owner: string; name: string; args: Args }>()
+  calls = new Map<string, number>()
+  successes = new Map<string, number>()
+  handlers: Record<string, MutationHandler<Ctx>> = {}
+  server!: SyncServer<Ctx>
+  simServer!: SyncServer<Ctx>
+
+  constructor(
+    public o: SimOptions,
+    public steps: string[],
+    public count: (k: string, by?: number) => void,
+  ) {
+    this.rand = mulberry32(o.seed)
+    if (o.backend === 'mongo') {
+      this.serverClock.t = MONGO_EPOCH
+      this.mongo = mongoBackend(o.mongo!(), this.serverClock, () => {
+        if (!this.chance(0.5)) return false
+        this.count('hookedWrite')
+        return true
+      })
+      this.backend = this.mongo
+    } else this.backend = memoryBackend(this.serverClock)
+    this.inner = this.backend.journal
+    this.buildServer()
+  }
+
+  get source(): Source<Ctx> {
+    return this.backend.source
+  }
+
+  /** Records what changed on the server between two views as new versions in the history. */
+  recordDiff(before: Map<string, Note>, after: Map<string, Note>): void {
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      const doc = after.get(id) ?? null
+      if (canon(before.get(id) ?? null) !== canon(doc)) this.recordVersion(id, doc)
+    }
+  }
+
+  recordVersion(id: string, doc: Note | null): void {
+    const versions = this.history.get(id) ?? []
+    versions.push({ order: ++this.order, doc: doc && structuredClone(doc) })
+    this.history.set(id, versions)
+  }
+
+  pick<T>(items: readonly T[]): T {
+    return items[Math.floor(this.rand() * items.length)]
+  }
+
+  chance(p: number): boolean {
+    return this.rand() < p
+  }
+
+  note(line: string): void {
+    this.steps.push(`${this.steps.length} ${line}`)
+    // Debugging aid: SIM_TRACE=<file> streams the step log while a run is in progress.
+    if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `${this.o.seed} ${this.steps.at(-1)}\n`)
+  }
+
+  // ---- server ----
+
+  serverDocs(): Promise<Map<string, Note>> {
+    return this.backend.docs()
+  }
+
+  /** A server write the clients learn about by pulling. */
+  async serverPut(doc: Note): Promise<void> {
+    await this.backend.put(doc)
+    this.recordVersion(doc._id, doc)
+  }
+
+  async serverRemove(id: string): Promise<void> {
+    await this.backend.remove(id)
+    this.recordVersion(id, null)
+  }
+
+  buildServer(): void {
+    const journal: Journal = {
+      lastSeq: (c, owner) => this.inner.lastSeq(c, owner),
+      running: (c, owner) => this.inner.running(c, owner),
+      begin: (c, owner, seq) => this.inner.begin(c, owner, seq),
+      release: (c, seq) => this.inner.release(c, seq),
+      finish: async (clientId, seq, outcome) => {
+        const gate = this.nextGate
+        if (gate && gate.key === `${clientId}:${seq}`) {
+          this.nextGate = null
+          this.count('finishGated')
+          gate.reached()
+          await gate.opened
+        }
+        await this.inner.finish(clientId, seq, outcome)
+        if (seq <= (this.lastSeqOf.get(clientId) ?? 0)) return
+        this.lastSeqOf.set(clientId, seq)
+        this.outcomeOf.set(`${clientId}:${seq}`, outcome)
+        this.finishes.push({ clientId, seq, outcome, version: await this.backend.version(), order: ++this.order })
+        if (!('ok' in outcome)) return
+        const req = this.requests.get(`${clientId}:${seq}`)
+        if (!req) throw new Violation(`journal: ok for ${clientId}:${seq} without a request`)
+        const entry: LogEntry = { kind: 'mutation', owner: req.owner, name: req.name, args: req.args, clientId, seq }
+        // In write order: a finish held at a gate comes after writes that followed the handler's.
+        const key = `${clientId}:${seq}`
+        let slot = this.log.length - 1
+        while (slot >= 0 && !(this.log[slot].kind === 'slot' && (this.log[slot] as { key: string }).key === key)) slot--
+        if (slot >= 0) this.log[slot] = entry
+        else this.log.push(entry)
+      },
+    }
+    const crud = crudHandlers<Ctx>({ notes: this.source }, () => {})
+    const own: Record<string, MutationHandler<Ctx>> = {}
+    for (const name of ['rename', 'bump', 'add', 'drop', 'move', 'strict', 'claim']) {
+      own[name] = async (ctx, args, info) => {
+        const docs = await this.serverDocs()
+        const before = new Map(docs)
+        serverEffect(docs, ctx.owner, name, args as Args)
+        if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `handler ${name} ${canon(args)} ${canon(ctx)} → ${canon(docs.get((args as Args).id))} before ${canon(before.get((args as Args).id))}\n`)
+        for (const [id, doc] of docs) if (canon(before.get(id)) !== canon(doc)) await this.backend.put(doc)
+        for (const id of before.keys()) if (!docs.has(id)) await this.backend.remove(id)
+        return serverResult(docs, ctx.owner, name, args as Args, { seq: info.seq, now: this.serverClock.t })
+      }
+    }
+    for (const [name, handler] of Object.entries({ ...crud, ...own })) {
+      this.handlers[name] = async (ctx, args, info) => {
+        const key = `${info.clientId}:${info.seq}`
+        this.calls.set(key, (this.calls.get(key) ?? 0) + 1)
+        if (this.failNextHandler) {
+          this.failNextHandler = false
+          this.count('handlerCrashes')
+          throw new Error('sim: handler crashed')
+        }
+        // The handler's writes (the CRUD ones are the library's) enter the history as a diff.
+        const before = await this.serverDocs()
+        this.startOrder.set(key, this.order)
+        // Behind by 500 ms to half the lag window: before docs that pages past the horizon already sent.
+        const skew = this.skewNextHandler ? 500 + Math.floor(this.rand() * (LAG / 2 - 500 + 1)) : 0
+        this.skewNextHandler = false
+        if (skew) this.count('skewedHandler')
+        this.serverClock.t -= skew
+        let result: unknown
+        try {
+          result = await handler(ctx, args, info)
+        } finally {
+          this.serverClock.t += skew
+          this.recordDiff(before, await this.serverDocs())
+        }
+        this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
+        this.log.push({ kind: 'slot', key })
+        return result
+      }
+    }
+    this.server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.owner,
+      sources: { notes: this.source },
+      journal,
+      mutations: this.handlers,
+      onError: () => {},
+    })
+    const real = this.server
+    this.simServer = {
+      pull: async (ctx, req) => {
+        const res = await real.pull(ctx, req).catch((error: unknown) => {
+          if (error instanceof SyncError && error.code === 'busy') this.count('busyPull')
+          throw error
+        })
+        for (const stream of res.streams) {
+          if (!stream.hasMore && stream.ackCap !== undefined && stream.ackCap < res.ackedThrough) this.count('ackCapped')
+        }
+        return this.o.breakage === 'under-ack' ? { ...res, ackedThrough: Math.max(0, res.ackedThrough - 1) } : res
+      },
+      digest: (ctx, req) => real.digest(ctx, req),
+      changed: real.changed,
+      push: async (ctx, req) => {
+        if (!req.cancel) this.requests.set(`${req.clientId}:${req.seq}`, { owner: ctx.owner, name: req.name, args: req.args as Args })
+        if (this.o.breakage === 'skip-handler' && !req.cancel) {
+          const begin = await journal.begin(req.clientId, ctx.owner, req.seq)
+          if (begin.state === 'run') {
+            await journal.finish(req.clientId, req.seq, { ok: true })
+            return { ok: true }
+          }
+        }
+        const answer = await real.push(ctx, req)
+        const recorded = this.outcomeOf.get(`${req.clientId}:${req.seq}`)
+        if (this.o.breakage === 'fresh-result' && req.online && recorded && 'ok' in recorded && 'ok' in answer) {
+          // The handler's logic run again on a copy of the docs, without writing: what a fresh execution answers.
+          const docs = await this.serverDocs()
+          try {
+            serverEffect(docs, ctx.owner, req.name, req.args as Args)
+          } catch {
+            return answer
+          }
+          return { ok: true, result: serverResult(docs, ctx.owner, req.name, req.args as Args, { seq: req.seq, now: this.serverClock.t }) }
+        }
+        if (this.o.breakage === 'duplicate-push' && !req.cancel && 'ok' in answer) {
+          await this.handlers[req.name]?.(ctx, req.args, { clientId: req.clientId, seq: req.seq }).catch(() => {})
+        }
+        return answer
+      },
+    }
+  }
+
+  async serverWrite(): Promise<void> {
+    const docs = await this.serverDocs()
+    const owner = `u${Math.floor(this.rand() * this.o.clients)}`
+    const ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner)
+    if (this.mongo && this.chance(0.2)) return this.rawWrite(docs, owner, ids)
+    const r = this.rand()
+    if (ids.length === 0 || r < 0.3) {
+      const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'server', n: Math.floor(this.rand() * 4) }
+      await this.serverPut(doc)
+      this.log.push({ kind: 'put', doc: structuredClone(doc) })
+      this.note(`server put ${doc._id} ${owner}/${doc.scope}`)
+      return
+    }
+    const id = this.pick(ids)
+    if (r < 0.45) {
+      await this.serverRemove(id)
+      this.log.push({ kind: 'remove', id })
+      this.note(`server remove ${id}`)
+      return
+    }
+    const d = docs.get(id)!
+    const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: `s${this.idCounter}` }
+    await this.serverPut(next)
+    this.log.push({ kind: 'put', doc: structuredClone(next) })
+    this.note(`server update ${id} → ${next.scope}/n${next.n}/${next.title}`)
+  }
+
+  /**
+   * MongoDB only: a write bypassing `tracked()` — a delete with no removal event, a scope move with no new
+   * `updatedAt` and no event, an insert stamped in the past. No pull ever delivers it; only reconciliation
+   * (`resync`, run on every tab before the quiescence checks) repairs the clients.
+   */
+  async rawWrite(docs: Map<string, Note>, owner: string, ids: string[]): Promise<void> {
+    const raw = this.mongo!.raw
+    const r = this.rand()
+    this.count('rawWrite')
+    if (ids.length > 0 && r < 0.35) {
+      const id = this.pick(ids)
+      await raw.deleteOne({ _id: id })
+      this.rawIds.add(id)
+      this.log.push({ kind: 'remove', id })
+      this.note(`server raw remove ${id}`)
+      return
+    }
+    if (ids.length > 0 && r < 0.7) {
+      const id = this.pick(ids)
+      const next: Note = { ...docs.get(id)!, scope: this.pick(SCOPES) }
+      await raw.updateOne({ _id: id }, { $set: { scope: next.scope } })
+      this.rawIds.add(id)
+      this.log.push({ kind: 'put', doc: structuredClone(next) })
+      this.note(`server raw move ${id} → ${next.scope}`)
+      return
+    }
+    const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'raw', n: Math.floor(this.rand() * 4) }
+    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH) })
+    this.rawIds.add(doc._id)
+    this.log.push({ kind: 'put', doc: structuredClone(doc) })
+    this.note(`server raw put ${doc._id} ${owner}/${doc.scope}`)
+  }
+
+  freshId(): string {
+    return `d${++this.idCounter}`
+  }
+
+  // ---- clients and tabs ----
+
+  makeTransport(client: Client, tab: Tab): Gated {
+    const t = inProcessTransport<Ctx>(this.simServer, { owner: client.owner })
+    t.hold()
+    const track = <T>(op: string, label: string, call: () => Promise<T>, seq?: number): Promise<T> => {
+      const before = new Set(t.pending().map((p) => p.id))
+      const promise = call()
+      for (const p of t.pending()) {
+        if (before.has(p.id)) continue
+        this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, tab: tab.label, label, seq })
+      }
+      return promise
+    }
+    const pull = t.pull.bind(t)
+    const push = t.push.bind(t)
+    let roundStart = true
+    t.pull = (req: PullRequest) => {
+      const promise = track('pull', 'pull', () => pull(req))
+      if (this.o.breakage === 'future-ack') {
+        // Only the round's first response, the one the library takes `ackedThrough` from. A round ends with a
+        // response that drains every stream, or with a failure.
+        const first = roundStart
+        return promise.then(
+          (res: PullResponse) => {
+            roundStart = !res.streams.some((st) => st.hasMore)
+            return first ? { ...res, ackedThrough: Math.max(res.ackedThrough, client.maxSeq) } : res
+          },
+          (error: unknown) => {
+            roundStart = true
+            throw error
+          },
+        )
+      }
+      if (this.o.breakage === 'stale-ack') {
+        // The pages as of the request, the ackedThrough as of the response: mutations run meanwhile look caught up.
+        const early = this.server.pull({ owner: client.owner }, structuredClone(req))
+        early.catch(() => {})
+        return promise.then(async (res: PullResponse) => ({ ackedThrough: res.ackedThrough, streams: structuredClone((await early).streams) }))
+      }
+      if (this.mongo) {
+        // What the client receives from MongoDB: server resets, snapshot pages, removal events.
+        return promise.then((res: PullResponse) => {
+          for (const st of res.streams) {
+            if (st.reset) this.count('serverReset')
+            if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
+            this.count('removalDelivered', st.changes.filter((c) => 'deleted' in c).length)
+          }
+          return res
+        })
+      }
+      return promise
+    }
+    t.push = (req: PushRequest): Promise<PushResponse> =>
+      track('push', `push #${req.seq} ${req.name}${req.cancel ? ' cancel' : ''}`, () => push(req), req.seq)
+    const digest = t.digest!.bind(t)
+    t.digest = (req: DigestRequest): Promise<DigestResponse> => track('digest', `digest ${req.scope}`, () => digest(req))
+    return t
+  }
+
+  openTab(client: Client, tab: Tab): void {
+    tab.instance++
+    tab.transport = this.makeTransport(client, tab)
+    const sync = createSync({
+      name: client.name,
+      collections: { notes: notesDef },
+      mutations: clientMutations,
+      transport: tab.transport,
+      engine,
+      autoStart: false,
+      now: () => tab.clock.t,
+      scopeLease: LEASE,
+      requestTimeout: 2_000_000_000,
+      reconcileAfter: 1e15,
+      // MongoDB: small pages, so first loads page through the snapshot index.
+      ...(this.mongo ? { pullLimit: 2 } : {}),
+    })
+    tab.ready = false
+    // Opening takes the round lock, which a parked round of another instance may hold for a while.
+    sync.ready.then(
+      () => {
+        if (tab.sync !== sync) return
+        tab.ready = true
+        // Opening rebases a non-empty queue with `_meta` `acked`.
+        this.rebaseKinds.add(`${client.name}|meta`)
+      },
+      () => {},
+    )
+    sync.scopes('notes').set(tab.scopes)
+    tab.sync = sync as AnySync
+  }
+
+  async setup(): Promise<void> {
+    for (let c = 0; c < this.o.clients; c++) {
+      const owner = `u${c}`
+      for (let i = 0; i < 4; i++) {
+        const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'seed', n: Math.floor(this.rand() * 3) }
+        await this.serverPut(doc)
+        this.log.push({ kind: 'put', doc: structuredClone(doc) })
+      }
+    }
+    for (let c = 0; c < this.o.clients; c++) {
+      const client: Client = {
+        index: c,
+        owner: `u${c}`,
+        name: `sim-${this.o.seed}-${c}-${++runCounter}`,
+        tabs: [],
+        inspector: null,
+        clientId: null,
+        maxSeq: 0,
+        obligations: new Set(),
+        online: [],
+        last: null,
+        candidates: null,
+        lost: new Set(),
+      }
+      for (let t = 0; t < this.o.tabsPerClient; t++) {
+        const tab: Tab = {
+          label: `c${c}t${t}`,
+          sync: null,
+          transport: undefined as unknown as Gated,
+          clock: { t: 1_000_000 },
+          scopes: this.randomScopes(),
+          instance: 0,
+          ready: false,
+        }
+        client.tabs.push(tab)
+      }
+      this.clients.push(client)
+    }
+    for (const client of this.clients) {
+      // The first tab creates the database; the others open it after.
+      this.openTab(client, client.tabs[0])
+      await client.tabs[0].sync!.ready
+      for (const tab of client.tabs.slice(1)) this.openTab(client, tab)
+      await Promise.all(client.tabs.map((t) => t.sync!.ready))
+      client.inspector = new Dexie(client.name)
+      await client.inspector.open()
+      client.clientId = (await client.inspector.table('_meta').get('clientId'))?.value ?? null
+    }
+    await settle()
+  }
+
+  randomScopes(): string[] {
+    const s = SCOPES.filter(() => this.chance(0.5))
+    return s.length > 0 ? s : [this.pick(SCOPES)]
+  }
+
+  openTabs(client: Client): Tab[] {
+    return client.tabs.filter((t) => t.sync !== null)
+  }
+
+  async snapshot(client: Client): Promise<Snapshot> {
+    const db = client.inspector!
+    return db.transaction('r', db.tables, async () => {
+      const table = new Map<string, Note>()
+      for (const d of (await db.table('notes').toArray()) as Note[]) table.set(d._id, d)
+      const meta = new Map<string, unknown>()
+      for (const m of await db.table('_meta').toArray()) meta.set(m.key, m.value)
+      return {
+        table,
+        base: await db.table('_base').toArray(),
+        outbox: await db.table('_outbox').toArray(),
+        rejected: await db.table('_rejected').toArray(),
+        members: await db.table('_members').toArray(),
+        streams: await db.table('_streams').toArray(),
+        meta,
+      }
+    })
+  }
+
+  // ---- invariants after every step ----
+
+  /**
+   * The R6b limits the rebases of the step just checked may have used, from the state after it: `_meta` `acked`
+   * for pusher writes and opening, `liveAcked` at the clock of the tab whose round got an answer, and for a
+   * reconciliation's answer `liveAcked` from the state before the step (see `release`). A round start sweeps lapsed doubts with `liveAcked` too, so a stream in doubt before the step
+   * admits `liveAcked` at every tab's clock.
+   */
+  limitsOf(client: Client, s: Snapshot, before: Snapshot | null): Map<number, string> {
+    const limits = new Map<number, string>()
+    const add = (limit: number, from: string) => limits.has(limit) || limits.set(limit, from)
+    if (this.rebaseKinds.has(`${client.name}|meta`)) add((s.meta.get('acked') as number | undefined) ?? 0, 'meta')
+    const sweep = before?.streams.some((r) => r.doubts) ?? false
+    // A scope release queued behind the round lock drops its leases right after the round's rebase, in the
+    // same step: that rebase saw the drained `acked` with the leases from before the step.
+    const leasesBefore: Snapshot | null = before && {
+      ...s,
+      streams: s.streams.map((r) => ({ ...r, leases: before.streams.find((b) => b.key === r.key)?.leases ?? r.leases })),
+    }
+    for (const tab of client.tabs) {
+      if (sweep || this.rebaseKinds.has(`${client.name}|live@${tab.label}`)) {
+        add(liveAckedAt(s, tab.clock.t), `liveAcked@${tab.label}`)
+        if (leasesBefore) add(liveAckedAt(leasesBefore, tab.clock.t), `liveAcked-leases-before@${tab.label}`)
+      }
+      if (before && this.rebaseKinds.has(`${client.name}|before@${tab.label}`)) {
+        add(liveAckedAt(before, tab.clock.t), `liveAcked-before@${tab.label}`)
+      }
+    }
+    return limits
+  }
+
+  /**
+   * The limit for docs no stream holds is the one the library last rebased with, and clocks and leases move
+   * without a rebase. So the candidates change only after a step in which the client's `_base` was rewritten
+   * (every rebase clears it), and are then the limits of the rebases that step can have run (`limitsOf`). A local mutate also writes `_base` but rebases nothing, so mutate and retry steps keep
+   * the candidates.
+   */
+  async checkStep(): Promise<void> {
+    for (const client of this.clients) {
+      const before = client.last
+      const s = await this.snapshot(client)
+      for (const r of s.streams) {
+        const was = before?.streams.find((b) => b.key === r.key)
+        if (!was || (r.gen ?? 0) <= (was.gen ?? 0)) continue
+        this.count('streamReset')
+        // `resetRow` forgets `acked` without a rebase: a sent row the stream had drained, on a doc it still holds.
+        const scope = r.key.slice('notes|'.length)
+        const held = new Set(s.members.filter((m) => m.scope === scope).map((m) => m.id))
+        const drained = s.outbox.filter((o) => o.sent && o.seq <= (was.acked ?? 0) && idsOf(o.args as Args).some((id) => held.has(id)))
+        if (drained.length > 0) this.count('resetWithDrainedHeld')
+      }
+      client.last = s
+      if (!client.clientId) client.clientId = (s.meta.get('clientId') as string | undefined) ?? null
+      if (!client.candidates) {
+        client.candidates = new Map([[(s.meta.get('acked') as number | undefined) ?? 0, 'meta']])
+      } else if (this.rebased.has(client.name) && !this.localOnly) {
+        const limits = this.limitsOf(client, s, before)
+        if (limits.size === 0) throw new Violation(`I1 ${client.name}: a rebase in a step that runs none (${this.steps.at(-1)})`)
+        client.candidates = limits
+      }
+      await this.checkI1(client, s)
+      this.checkI2(client, s)
+      this.checkI3(client, s)
+      if (this.mongo) this.checkI3m(client, s)
+      await this.checkTable(client, s)
+    }
+    this.rebased.clear()
+    this.rebaseKinds.clear()
+    this.localOnly = false
+  }
+
+  /**
+   * I1 with R6b: a doc no stream holds counts as caught up with a sent seq up to the limit the library last
+   * rebased with (`client.candidates`). The whole snapshot must match the replay under one candidate limit.
+   */
+  async checkI1(client: Client, s: Snapshot): Promise<void> {
+    const distinct = [...client.candidates!.entries()]
+    const variants = await Promise.all(distinct.map(([limit]) => replayModel(s, (seq) => seq <= limit)))
+    const ids = [...new Set<string>([...s.table.keys(), ...variants.flatMap((v) => [...v.keys()])])].sort()
+    const mismatch = (v: Map<string, Note>) => ids.find((id) => canon(s.table.get(id) ?? null) !== canon(v.get(id) ?? null))
+    const misses = variants.map(mismatch)
+    const differ = ids.some((id) => variants.some((v) => canon(v.get(id) ?? null) !== canon(variants[0].get(id) ?? null)))
+    // The candidate limits disagree on some doc: the snapshot is decided by which one the library used.
+    if (differ) this.count('i1Ambiguous')
+    if (misses.some((m) => m === undefined)) return
+    const id = misses[0]!
+    const allowed = variants.map((v, i) => `${distinct[i][1]}=${distinct[i][0]}: ${canon(v.get(id) ?? null)}`).join(' | ')
+    throw new Violation(`I1 ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
+  }
+
+  /** The client rows behind one doc, for a violation message. */
+  async explain(client: Client, s: Snapshot, id: string): Promise<string> {
+    const outcomes = s.outbox.map((r) => `#${r.seq}:${canon(this.outcomeOf.get(`${client.clientId}:${r.seq}`) ?? null)}`)
+    return [
+      `  server: ${canon((await this.serverDocs()).get(id) ?? null)}; journal: ${outcomes.join(' ')}`,
+      `  base: ${canon(s.base.filter((b) => b.id === id))}`,
+      `  outbox: ${canon(s.outbox)}`,
+      `  members: ${canon(s.members.filter((m) => m.id === id))}`,
+      `  streams: ${canon(s.streams.map((r) => ({ key: r.key, acked: r.acked, checkpoint: r.checkpoint, leases: r.leases, dirty: r.dirty })))}`,
+      `  meta acked: ${String(s.meta.get('acked'))}`,
+      `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
+    ].join('\n')
+  }
+
+  checkI2(client: Client, s: Snapshot): void {
+    const out = new Set(s.outbox.map((r) => r.seq))
+    for (const r of s.rejected) if (out.has(r.seq)) throw new Violation(`I2 ${client.name}: seq ${r.seq} is both queued and rejected`)
+    const lastSeq = (s.meta.get('lastSeq') as number | undefined) ?? 0
+    for (const seq of [...out, ...s.rejected.map((r) => r.seq)]) {
+      if (seq > lastSeq) throw new Violation(`I2 ${client.name}: seq ${seq} is above lastSeq ${lastSeq}`)
+    }
+    if (lastSeq < client.maxSeq) throw new Violation(`I2 ${client.name}: lastSeq went back from ${client.maxSeq} to ${lastSeq}`)
+    client.maxSeq = lastSeq
+  }
+
+  /**
+   * I3: a stream's `acked` is a seq the server finished, and the stream's checkpoint covers every write made
+   * up to that finish — the premise of dropping confirmed mutations (R6a) and of skipping caught-up docs (R6b).
+   */
+  checkI3(client: Client, s: Snapshot): void {
+    if (!client.clientId) return
+    const finished = this.lastSeqOf.get(client.clientId) ?? 0
+    const checkAck = (what: string, acked: number, checkpoint?: unknown) => {
+      if (acked === 0) return
+      if (acked > finished) throw new Violation(`I3 ${client.name}: ${what} acked ${acked} but the server finished only ${finished}`)
+      const entry = this.finishes.find((f) => f.clientId === client.clientId && f.seq === acked)
+      if (!entry) throw new Violation(`I3 ${client.name}: ${what} acked ${acked}, which the server never finished`)
+      if (checkpoint !== undefined && entry.version !== null && (checkpoint as number) < entry.version) {
+        throw new Violation(`I3 ${client.name}: ${what} acked ${acked} at checkpoint ${checkpoint}, but that finish was at version ${entry.version}`)
+      }
+    }
+    // A reset stream keeps the `acked` of its last drain while it pulls again from null (`sweepPending`):
+    // the checkpoint that covered that finish is gone, and the next drain sets `acked` with a new one.
+    for (const r of s.streams) {
+      if (r.acked !== undefined) checkAck(`stream ${r.key}`, r.acked, r.sweepPending ? undefined : (r.checkpoint ?? 0))
+    }
+    checkAck('_meta acked', (s.meta.get('acked') as number | undefined) ?? 0)
+  }
+
+  /**
+   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data.
+   * A clean stream with `acked` N (not reset since) holds every doc at least as new as the server had it at N's
+   * finish: for each doc, its membership in the stream and its server-truth content (the `_base` copy, else the
+   * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
+   * are skipped.
+   */
+  checkI3m(client: Client, s: Snapshot): void {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id)
+    for (const r of s.streams) {
+      if (!r.acked || r.sweepPending || r.dirty || r.collection !== 'notes') continue
+      const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
+      if (!finish) continue // I3 already failed
+      const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
+      for (const [id, versions] of this.history) {
+        if (skip(id)) continue
+        let k = -1
+        for (let i = 0; i < versions.length && versions[i].order < finish.order; i++) k = i
+        if (k < 0) continue
+        const newer = versions.slice(k)
+        const inStream = (d: Note | null) => !!d && d.owner === client.owner && d.scope === r.scope
+        const isHeld = held.has(id)
+        const view = isHeld ? (baseOf.has(id) ? baseOf.get(id)! : (s.table.get(id) ?? null)) : null
+        const member = newer.some((v) => inStream(v.doc) === isHeld)
+        const content = !isHeld || newer.some((v) => canon(v.doc) === canon(view))
+        if (member && content) continue
+        throw new Violation(
+          `I3m ${client.name}: stream ${r.key} acked ${r.acked}, doc ${id} ${isHeld ? `held as ${canon(view)}` : 'not held'}, but at that finish the server had ${canon(versions[k].doc)}; since: ${canon(newer.slice(1).map((v) => v.doc))}`,
+        )
+      }
+    }
+  }
+
+  /**
+   * No effect twice in the table: a held doc whose `_base` version already includes a sent row's effect must
+   * not get that row replayed. "Includes": the first history version equal to `_base` was written after that
+   * row's (successful) handler run started. Rows the library replays but whose effect the server version
+   * has are skipped in this model; any difference from the table is an effect shown twice.
+   */
+  async checkTable(client: Client, s: Snapshot): Promise<void> {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const held = new Set(s.members.filter((m) => m.collection === 'notes').map((m) => m.id))
+    const checked = (id: string) => held.has(id) && baseOf.has(id) && !this.rawIds.has(id) && !client.lost.has(id)
+    const included = (seq: number, id: string): boolean => {
+      if (!checked(id)) return false
+      // The handler ran to the end (its finish may still be held): its writes are in the history.
+      const start = this.startOrder.get(`${client.clientId}:${seq}`)
+      if (!this.successes.get(`${client.clientId}:${seq}`) || start === undefined) return false
+      const first = this.history.get(id)?.find((v) => canon(v.doc) === canon(baseOf.get(id)))
+      return !!first && first.order > start
+    }
+    const [limit] = client.candidates!.keys()
+    const model = await replayModel(s, (seq) => seq <= limit, included)
+    for (const id of [...baseOf.keys()].sort()) {
+      if (!checked(id) || canon(s.table.get(id) ?? null) === canon(model.get(id) ?? null)) continue
+      throw new Violation(
+        `Table ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, but its server version ${canon(baseOf.get(id))} already has the effect of a replayed row: ${canon(model.get(id) ?? null)}\n${await this.explain(client, s, id)}`,
+      )
+    }
+  }
+
+  // ---- steps ----
+
+  async run(): Promise<void> {
+    Dexie.on('storagemutated', this.onMutated)
+    await this.backend.init()
+    await this.setup()
+    await this.checkStep()
+    for (let i = 0; i < this.o.steps; i++) {
+      await this.step()
+      await settle()
+      await this.checkStep()
+    }
+    await this.quiesce()
+  }
+
+  async step(): Promise<void> {
+    this.stepIndex++
+    // A held finish lives a few steps at most: the claim must not outlive the journal's runTimeout.
+    const stale = this.gated.find((g) => this.stepIndex - g.step > 20)
+    if (stale) return this.openGate(stale)
+    const options: [number, () => Promise<void>][] = [
+      [30, () => this.stepMutate()],
+      [12, () => this.stepPull()],
+      [4, () => this.stepPush()],
+      [this.parked.length > 0 ? 34 : 0, () => this.stepRelease()],
+      [5, () => this.serverWrite()],
+      [4, () => this.stepScopes()],
+      [3, () => this.stepCloseOrOpen()],
+      [3, () => this.stepClock()],
+      [3, () => this.stepResync()],
+      // A jump past the journal's runTimeout would let a held claim lapse: not while a finish is held.
+      [this.mongo && this.gated.length === 0 ? 1 : 0, () => this.stepServerClock()],
+      [this.gated.length > 0 ? 3 : 0, () => this.openGate(this.pick(this.gated))],
+      [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
+    ]
+    const total = options.reduce((a, [w]) => a + w, 0)
+    let r = this.rand() * total
+    for (const [w, run] of options) {
+      if ((r -= w) < 0) return run()
+    }
+  }
+
+  /** An open tab of a random client (a ready one when `ready`); null when there is none, after reopening one. */
+  randomTab(ready = false): { client: Client; tab: Tab } | null {
+    const client = this.pick(this.clients)
+    const open = this.openTabs(client)
+    if (open.length === 0) {
+      const tab = client.tabs[0]
+      this.openTab(client, tab)
+      this.note(`${tab.label} reopened (no open tab)`)
+      return null
+    }
+    const candidates = ready ? open.filter((t) => t.ready) : open
+    if (candidates.length === 0) {
+      this.note(`c${client.index} has no ready tab`)
+      return null
+    }
+    return { client, tab: this.pick(candidates) }
+  }
+
+  targetId(client: Client): string {
+    const local = [...(client.last?.table.keys() ?? [])].sort()
+    const r = this.rand()
+    if (local.length > 0 && r < 0.8) return this.pick(local)
+    if (r < 0.95) return `d${1 + Math.floor(this.rand() * Math.max(1, this.idCounter))}`
+    return `missing${Math.floor(this.rand() * 5)}`
+  }
+
+  async stepMutate(): Promise<void> {
+    const picked = this.randomTab(true)
+    if (!picked) return
+    this.localOnly = true
+    const { client, tab } = picked
+    const sync = tab.sync!
+    const r = this.rand()
+    let name: string
+    let args: Args
+    let call: () => Promise<unknown>
+    if (r < 0.12) {
+      name = 'rename'
+      args = { id: this.targetId(client), title: `t${this.idCounter}-${Math.floor(this.rand() * 100)}` }
+      call = () => sync.mutate.rename(args)
+    } else if (r < 0.27) {
+      name = 'bump'
+      args = { id: this.targetId(client) }
+      call = () => sync.mutate.bump(args)
+    } else if (r < 0.37) {
+      name = 'add'
+      args = { doc: { _id: this.freshId(), owner: client.owner, scope: this.pick(SCOPES), title: 'add', n: 0 } }
+      call = () => sync.mutate.add(args)
+    } else if (r < 0.44) {
+      name = 'drop'
+      args = { id: this.targetId(client) }
+      call = () => sync.mutate.drop(args)
+    } else if (r < 0.52) {
+      name = 'move'
+      args = { id: this.targetId(client), scope: this.pick(SCOPES) }
+      call = () => sync.mutate.move(args)
+    } else if (r < 0.62) {
+      name = 'strict'
+      args = { id: this.targetId(client) }
+      call = () => sync.mutate.strict(args)
+    } else if (r < 0.68) {
+      name = 'claim'
+      args = { id: this.targetId(client) }
+      call = () => sync.mutate.claim(args)
+    } else if (r < 0.78) {
+      name = 'notes/insert'
+      // A foreign owner now and then: the server forbids it.
+      const owner = this.chance(0.1) ? `u${(client.index + 1) % this.o.clients}` : client.owner
+      args = { doc: { _id: this.chance(0.05) ? this.targetId(client) : this.freshId(), owner, scope: this.pick(SCOPES), title: 'ins', n: 1 } }
+      call = () => sync.collections.notes.insertAsync(args.doc)
+    } else if (r < 0.92) {
+      name = 'notes/update'
+      const k = this.rand()
+      const modifier =
+        k < 0.4 ? { $inc: { n: 1 } } : k < 0.7 ? { $set: { title: `u${this.idCounter}` } } : k < 0.95 ? { $set: { scope: this.pick(SCOPES) } } : { $set: { owner: 'someone' } }
+      args = { id: this.targetId(client), modifier }
+      call = () => sync.collections.notes.updateAsync(args.id, modifier)
+    } else {
+      name = 'notes/remove'
+      args = { id: this.targetId(client) }
+      call = () => sync.collections.notes.removeAsync(args.id)
+    }
+    const before = (await this.snapshot(client)).meta.get('lastSeq') as number | undefined
+    let outcome: string = 'pending'
+    let value: unknown
+    const promise = call().then(
+      (v) => {
+        outcome = 'ok'
+        value = v
+      },
+      (e: unknown) => {
+        outcome = 'error'
+        value = e
+      },
+    )
+    await settle()
+    const after = (await this.snapshot(client)).meta.get('lastSeq') as number | undefined
+    const seq = after !== undefined && after !== before ? after : undefined
+    if (seq !== undefined && seq <= client.maxSeq) throw new Violation(`I2 ${client.name}: new seq ${seq} is not above ${client.maxSeq}`)
+    const online = ONLINE.has(name)
+    if (online) {
+      if (seq === undefined) {
+        this.note(`${tab.label} mutate ${name} ${canon(args)} → not queued (${outcome} ${errText(value)})`)
+        return
+      }
+      const entry: Client['online'][number] = { seq, result: 'pending' }
+      client.online.push(entry)
+      promise.then(() => {
+        if (outcome === 'ok') {
+          entry.result = 'ok'
+          entry.value = (value as { result?: unknown }).result
+          return
+        }
+        entry.detail = errText(value)
+        if (value instanceof SyncRejected) entry.result = 'rejected'
+        else if (value instanceof SyncError && value.code === 'outcome_unknown') entry.result = 'unknown'
+        else if (value instanceof SyncError && value.code === 'closed') entry.result = 'closed'
+        else if (value instanceof SyncError && value.code === 'offline') entry.result = 'offline'
+        else entry.result = 'other'
+      })
+      this.note(`${tab.label} mutate ${name} ${canon(args)} → online #${seq}`)
+      this.count('online')
+      return
+    }
+    if (outcome === 'pending') throw new Violation(`mutate ${name} did not resolve with its seq while the network is held`)
+    if (seq === undefined) {
+      if (outcome === 'ok') throw new Violation(`mutate ${name} resolved but nothing was queued`)
+      this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${errText(value)})`)
+      this.count('refused')
+      return
+    }
+    if (outcome !== 'ok') throw new Violation(`mutate ${name} queued #${seq} but rejected: ${errText(value)}`)
+    if (!name.startsWith('notes/') && value !== seq) throw new Violation(`mutate ${name} resolved with ${String(value)}, queued #${seq}`)
+    client.obligations.add(seq)
+    this.count('queued')
+    this.note(`${tab.label} mutate ${name} ${canon(args)} → #${seq}`)
+  }
+
+  async stepPull(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { tab } = picked
+    tab.sync!.pull().catch(() => {})
+    this.note(`${tab.label} pull`)
+  }
+
+  async stepPush(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { tab } = picked
+    tab.sync!.push().catch(() => {})
+    this.note(`${tab.label} push`)
+  }
+
+  async stepRelease(): Promise<void> {
+    const order = [...this.parked].sort((a, b) => a.stamp - b.stamp)
+    const p = this.o.faults.reorder ? this.pick(order) : order[0]
+    let how: 'deliver' | 'drop-request' | 'drop-response' = 'deliver'
+    const r = this.rand()
+    if (!this.quiet) {
+      if (r < this.o.faults.dropRequest) how = 'drop-request'
+      else if (r < this.o.faults.dropRequest + this.o.faults.dropResponse) how = 'drop-response'
+      if (p.op === 'push' && how !== 'drop-request' && this.chance(this.o.faults.serverRetry)) this.failNextHandler = true
+      // The finish window: the handler writes, its finish waits; the client's pulls meanwhile are answered busy.
+      if (p.op === 'push' && how !== 'drop-request' && !this.failNextHandler && this.chance(0.3)) return this.releaseGated(p, how)
+      if (p.op === 'push' && how !== 'drop-request' && this.mongo && this.chance(0.15)) this.skewNextHandler = true
+    }
+    await this.release(p, how)
+    // Unused when the handler did not run (a repeat, a crash).
+    this.skewNextHandler = false
+  }
+
+  /** Releases a push whose finish is held at a gate until `openGate`. */
+  async releaseGated(p: Parked, how: 'deliver' | 'drop-response'): Promise<void> {
+    // A lost answer is lost at once: the client goes on (pulls, repeats) while the finish is held.
+    const key = `${this.clients[p.client].clientId}:${p.seq}`
+    let open!: () => void
+    let reached!: () => void
+    const opened = new Promise<void>((r) => (open = r))
+    const waiting = new Promise<void>((r) => (reached = r))
+    this.nextGate = { key, open, opened, reached, waiting }
+    this.note(`gate the finish of c${p.client} #${p.seq}`)
+    const done = this.release(p, how === 'drop-response' ? 'lose-response' : how)
+    // Either the finish waits at the gate, or the push ended without one (done, busy, rejected before running).
+    const held = await Promise.race([waiting.then(() => true), done.then(() => false)])
+    this.nextGate = null
+    // The push answer, if delivered, comes once the gate opens: its rebase happens in that step.
+    const rebase = how === 'deliver' ? `${this.clients[p.client].name}|meta` : null
+    if (held) this.gated.push({ key, label: `c${p.client} #${p.seq}`, open, done, step: this.stepIndex, rebase })
+  }
+
+  async openGate(g: (typeof this.gated)[number]): Promise<void> {
+    this.gated.splice(this.gated.indexOf(g), 1)
+    this.note(`open the finish of ${g.label}`)
+    if (g.rebase) this.rebaseKinds.add(g.rebase)
+    g.open()
+    await g.done
+  }
+
+  async release(p: Parked, how: 'deliver' | 'drop-request' | 'drop-response' | 'lose-response'): Promise<void> {
+    this.parked.splice(this.parked.indexOf(p), 1)
+    const crash = this.failNextHandler ? ' +crash' : ''
+    this.note(`release c${p.client} ${p.label} ${how}${crash}`)
+    this.count(`release:${how}`)
+    if (p.op === 'push') {
+      const key = `${p.client}:${p.seq}`
+      if (how === 'drop-response' || how === 'lose-response') this.lostResponses.add(key)
+      else if (how === 'deliver' && this.lostResponses.has(key)) this.count('repeatAfterLostResponse')
+    }
+    // Which limit a rebase in this step may use: a push answer rebases in the pusher (`_meta` `acked`), a pull
+    // answer in the round of that tab (`liveAcked` at its clock, with the drain it applies). A digest answer
+    // drops ghosts in the reconciliation, which runs before the round it precedes claims its leases: that
+    // rebase sees the stream rows as they were before the step.
+    const name = this.clients[p.client].name
+    if (how === 'deliver') this.rebaseKinds.add(p.op === 'push' ? `${name}|meta` : `${name}|${p.op === 'digest' ? 'before' : 'live'}@${p.tab}`)
+    // MongoDB: 500 per call, so the lag window spans twenty; once quiet, every call moves the clock past it, so
+    // the last writes reach every pull.
+    this.serverClock.t += !this.mongo ? 10 : this.quiet ? LAG + 1 : 500
+    await p.transport.release(p.id, how)
+    this.failNextHandler = false
+  }
+
+  async stepScopes(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { client, tab } = picked
+    if (client.last?.outbox.some((r) => r.sent)) this.count('scopeChangeWithSentRow')
+    tab.scopes = this.chance(0.1) ? [] : this.randomScopes()
+    tab.sync!.scopes('notes').set(tab.scopes)
+    this.note(`${tab.label} scopes [${tab.scopes.join(',')}]`)
+  }
+
+  async stepCloseOrOpen(): Promise<void> {
+    const client = this.pick(this.clients)
+    const tab = this.pick(client.tabs)
+    if (tab.sync) {
+      const sync = tab.sync
+      tab.sync = null
+      tab.ready = false
+      this.note(`${tab.label} close`)
+      // Not awaited: closing waits for the database, whose opening may wait for a parked round.
+      sync.close().catch(() => {})
+      return
+    }
+    this.openTab(client, tab)
+    this.note(`${tab.label} open (instance ${tab.instance})`)
+  }
+
+  /**
+   * `resync()` on a tab, half of the time after local storage lost a doc one of its active streams holds (doc and
+   * memberships gone, as after an eviction): the digest then misses an id and the stream is reset at once.
+   */
+  async stepResync(): Promise<void> {
+    const picked = this.randomTab(true)
+    if (!picked) return
+    const { client, tab } = picked
+    let lost = ''
+    if (this.chance(0.5) && client.last) {
+      const s = client.last
+      // Never a doc a queued mutation touches: its loss would change what R6b replays, not just the stored data.
+      const based = new Set([
+        ...s.base.map((b) => b.id),
+        ...s.outbox.flatMap((r) => idsOf(r.args as Args)),
+      ])
+      const held = s.members.filter((m) => tab.scopes.includes(m.scope) && !based.has(m.id)).map((m) => m.id)
+      if (held.length > 0) {
+        lost = this.pick([...new Set(held)].sort())
+        const db = client.inspector!
+        await db.transaction('rw', ['notes', '_members'], async () => {
+          await db.table('notes').delete(lost)
+          await db.table('_members').where('[collection+id]').equals(['notes', lost]).delete()
+        })
+        this.count('lostLocally')
+        client.lost.add(lost)
+      }
+    }
+    tab.sync!.resync('notes').catch(() => {})
+    this.note(`${tab.label} resync${lost ? ` after losing ${lost} locally` : ''}`)
+  }
+
+  /**
+   * MongoDB only: the server clock jumps a month. Every checkpoint is now older than the removal log keeps
+   * (`ttlDays - 1`), so the next pull of each stream is answered with `reset` and the stream loads again.
+   */
+  async stepServerClock(): Promise<void> {
+    this.serverClock.t += 30 * 86_400_000
+    this.note('server clock +30d')
+  }
+
+  async stepClock(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { tab } = picked
+    const by = this.chance(0.3) ? LEASE + Math.floor(this.rand() * LEASE) : Math.floor(this.rand() * 100_000)
+    tab.clock.t += by
+    this.note(`${tab.label} clock +${by}`)
+  }
+
+  async stepRejected(): Promise<void> {
+    const client = this.pick(this.clients.filter((c) => (c.last?.rejected.length ?? 0) > 0))
+    const open = this.openTabs(client).filter((t) => t.ready)
+    if (open.length === 0) return
+    const tab = this.pick(open)
+    const row = this.pick(client.last!.rejected)
+    this.localOnly = true
+    if (this.chance(0.6)) {
+      try {
+        const next = await tab.sync!.rejected.retry(row.seq)
+        client.obligations.delete(row.seq)
+        client.obligations.add(next)
+        this.note(`${tab.label} retry #${row.seq} (${row.reason.code}) → #${next}`)
+      } catch (e) {
+        this.note(`${tab.label} retry #${row.seq} failed: ${errText(e)}`)
+      }
+      return
+    }
+    await tab.sync!.rejected.discard(row.seq)
+    client.obligations.delete(row.seq)
+    this.note(`${tab.label} discard #${row.seq} (${row.reason.code})`)
+  }
+
+  // ---- quiescence ----
+
+  /** Releases parked calls (delivered) until `done` settles and nothing is parked. */
+  async drive(done: Promise<unknown>): Promise<void> {
+    let finished = false
+    done.then(
+      () => (finished = true),
+      () => (finished = true),
+    )
+    for (let i = 0; i < 10_000; i++) {
+      await settle()
+      if (this.gated.length > 0) {
+        await this.openGate(this.gated[0])
+        await settle()
+        await this.checkStep()
+        continue
+      }
+      if (this.parked.length === 0) {
+        if (finished) return
+        throw new Violation('quiescence: a call hangs with nothing parked')
+      }
+      const oldest = [...this.parked].sort((a, b) => a.stamp - b.stamp)[0]
+      await this.release(oldest, 'deliver')
+      await settle()
+      await this.checkStep()
+    }
+    throw new Violation('quiescence: too many requests')
+  }
+
+  async stateKey(): Promise<string> {
+    const parts: string[] = []
+    for (const client of this.clients) {
+      const s = await this.snapshot(client)
+      parts.push(
+        canon({
+          table: [...s.table.entries()].sort(),
+          base: s.base,
+          outbox: s.outbox,
+          rejected: s.rejected,
+          members: s.members,
+          // A MongoDB checkpoint follows the server clock (its removal cursor), which every call moves.
+          streams: s.streams.map((r) => ({ ...r, lastPulledAt: null, lastDigestAt: null, ...(this.mongo ? { checkpoint: null } : {}) })),
+        }),
+      )
+    }
+    parts.push(canon([...(await this.serverDocs()).entries()].sort()))
+    return parts.join('\n')
+  }
+
+  async quiesce(): Promise<void> {
+    this.quiet = true
+    this.note('--- quiescence ---')
+    for (const client of this.clients) for (const tab of client.tabs) if (!tab.sync) this.openTab(client, tab)
+    await this.drive(Promise.all(this.clients.flatMap((c) => c.tabs.map((t) => t.sync!.ready))))
+    await this.checkStep()
+    // Every lease stamped so far lapses: only the tabs that pull from now on hold streams.
+    const t = Math.max(...this.clients.flatMap((c) => c.tabs.map((tab) => tab.clock.t))) + LEASE + 1
+    for (const client of this.clients) for (const tab of client.tabs) tab.clock.t = t
+    await this.checkStep()
+    // MongoDB: `resync` passes over a stream still in its first load, and a snapshot may have passed the id of a
+    // raw insert stamped in the past: every stream drains first, then reconciliation sees them all.
+    if (this.mongo) {
+      for (const client of this.clients) {
+        for (const tab of client.tabs) {
+          await this.drive(tab.sync!.pull().catch(() => {}))
+          await this.checkStep()
+        }
+      }
+    }
+    // Local losses (see `stepResync`) are repaired only by reconciliation, which the steps may have cut short.
+    for (const client of this.clients) {
+      for (const tab of client.tabs) {
+        await this.drive(tab.sync!.resync('notes').catch(() => {}))
+        await this.checkStep()
+      }
+    }
+    let previous = ''
+    let stable = 0
+    for (let round = 0; round < 40 && stable < 2; round++) {
+      for (const client of this.clients) {
+        for (const tab of client.tabs) {
+          await this.drive(tab.sync!.pull().catch(() => {}))
+          await this.checkStep()
+        }
+      }
+      const key = await this.stateKey()
+      stable = key === previous ? stable + 1 : 0
+      previous = key
+    }
+    if (stable < 2) throw new Violation('quiescence: the state kept changing')
+    await this.drive(Promise.resolve())
+    await this.checkQuiet()
+  }
+
+  async checkQuiet(): Promise<void> {
+    const server = await this.serverDocs()
+    for (const client of this.clients) {
+      const s = await this.snapshot(client)
+      // Q1
+      if (s.outbox.length > 0) throw new Violation(`Q1 ${client.name}: queue not empty: ${canon(s.outbox)}\n${await this.explain(client, s, '')}\n  tabs: ${client.tabs.map((t) => `${t.label}[${t.scopes}]@${t.clock.t}`).join(' ')}; lastSeq on server ${this.lastSeqOf.get(client.clientId!)}`)
+      if (s.base.length > 0) throw new Violation(`Q1 ${client.name}: _base not empty: ${canon(s.base)}`)
+      // Q2
+      const active = new Set(client.tabs.flatMap((t) => t.scopes))
+      const expected = [...server.values()].filter((d) => d.owner === client.owner && active.has(d.scope))
+      for (const doc of expected) {
+        if (canon(s.table.get(doc._id) ?? null) !== canon(doc)) {
+          throw new Violation(`Q2 ${client.name}: doc ${doc._id} is ${canon(s.table.get(doc._id) ?? null)}, the server has ${canon(doc)}`)
+        }
+      }
+      const shown = new Set(expected.map((d) => d._id))
+      for (const [id, doc] of s.table) {
+        if (shown.has(id)) continue
+        // A doc outside the active scopes may linger only as long as no active stream holds it.
+        const held = s.members.filter((m) => m.id === id && active.has(m.scope))
+        if (held.length > 0) throw new Violation(`Q2 ${client.name}: doc ${id} ${canon(doc)} is held by active scope ${held[0].scope} but not on the server there`)
+        this.count('lingering')
+      }
+      // Q3
+      const cid = client.clientId!
+      for (const seq of client.obligations) {
+        const outcome = this.outcomeOf.get(`${cid}:${seq}`)
+        const ok = outcome !== undefined && 'ok' in outcome
+        const rejected = s.rejected.some((r) => r.seq === seq)
+        if (ok === rejected) throw new Violation(`Q3 ${client.name}: #${seq} ok in the journal: ${ok}, rejected locally: ${rejected}`)
+      }
+      for (const entry of client.online) {
+        const outcome = this.outcomeOf.get(`${cid}:${entry.seq}`)
+        const kind = outcome === undefined ? 'none' : Object.keys(outcome)[0]
+        const fine =
+          (entry.result === 'ok' && kind === 'ok') ||
+          (entry.result === 'rejected' && kind === 'rejected') ||
+          (entry.result === 'unknown' && kind !== 'none') ||
+          // The caller left: the row may have been cancelled, run, or dropped unsent as offline.
+          entry.result === 'closed' ||
+          (entry.result === 'offline' && kind !== 'ok')
+        if (!fine) throw new Violation(`Q3 ${client.name}: online #${entry.seq} ended ${entry.result} (${entry.detail ?? ''}), the journal has ${kind}`)
+        this.count(`online:${entry.result}`)
+        // Q6: an online call that ended ok resolved with the result its journal outcome recorded.
+        if (entry.result !== 'ok') continue
+        const stored = outcome && 'ok' in outcome ? outcome.result : undefined
+        if (stored === undefined) throw new Violation(`Q6 ${client.name}: online #${entry.seq} ended ok with ${canon(entry.value)}, the journal has no result`)
+        const recorded = decode(stored)
+        if (!isDeepStrictEqual(entry.value, recorded)) {
+          throw new Violation(`Q6 ${client.name}: online #${entry.seq} resolved with ${canon(entry.value)}, the journal recorded ${canon(recorded)}`)
+        }
+        this.count('online:result')
+      }
+    }
+    // Q4
+    for (const [key, n] of this.calls) {
+      if (this.o.faults.serverRetry === 0 && n > 1) throw new Violation(`Q4 handler ran ${n} times for ${key}`)
+      if ((this.successes.get(key) ?? 0) > 1) throw new Violation(`Q4 handler succeeded ${this.successes.get(key)} times for ${key}`)
+    }
+    // Q5
+    const model = new Map<string, Note>()
+    for (const entry of this.log) {
+      if (entry.kind === 'put') model.set(entry.doc._id, structuredClone(entry.doc))
+      else if (entry.kind === 'remove') model.delete(entry.id)
+      else if (entry.kind === 'slot') continue
+      else {
+        try {
+          serverEffect(model, entry.owner, entry.name, entry.args)
+        } catch (e) {
+          throw new Violation(`Q5: ${entry.clientId}:${entry.seq} ${entry.name} is ok in the journal, but the model rejects it: ${errText(e)}`)
+        }
+      }
+    }
+    const ids = new Set([...model.keys(), ...server.keys()])
+    for (const id of [...ids].sort()) {
+      if (canon(model.get(id) ?? null) !== canon(server.get(id) ?? null)) {
+        throw new Violation(`Q5: doc ${id} on the server is ${canon(server.get(id) ?? null)}, the model says ${canon(model.get(id) ?? null)}`)
+      }
+    }
+    this.count('serverDocs', server.size)
+  }
+
+  async dispose(): Promise<void> {
+    Dexie.on('storagemutated').unsubscribe(this.onMutated)
+    const closing = this.clients.flatMap((c) => c.tabs.map((t) => t.sync?.close().catch(() => {})))
+    for (let i = 0; i < 1000; i++) {
+      await settle().catch(() => {})
+      if (this.parked.length === 0) break
+      for (const p of [...this.parked]) await this.release(p, 'drop-request').catch(() => {})
+    }
+    await Promise.all(closing)
+    for (const client of this.clients) {
+      client.inspector?.close()
+      await settle().catch(() => {})
+      await Dexie.delete(client.name).catch(() => {})
+    }
+    await this.backend.dispose()
+  }
+}
+
+let runCounter = 0
+
+function errText(e: unknown): string {
+  if (e instanceof SyncRejected) return `SyncRejected(${e.reason.code})`
+  if (e instanceof SyncError) return `SyncError(${e.code}: ${e.message})`
+  if (e instanceof Error) return e.message
+  return String(e)
+}

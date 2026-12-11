@@ -3,6 +3,8 @@ export type StatusValue = {
   syncing: boolean
   lastSyncedAt: number | null
   error: { code: string; message: string } | null
+  /** Queued mutations not yet sent. */
+  pending: number
 }
 
 export interface Status {
@@ -12,7 +14,7 @@ export interface Status {
 }
 
 export function createStatus(online = true): Status & { set(patch: Partial<StatusValue>): void } {
-  let current: StatusValue = { online, syncing: false, lastSyncedAt: null, error: null }
+  let current: StatusValue = { online, syncing: false, lastSyncedAt: null, error: null, pending: 0 }
   const listeners = new Set<(v: StatusValue) => void>()
   return {
     get current() {

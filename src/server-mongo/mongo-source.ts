@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
-import type { Collection, Document, Filter } from 'mongodb'
-import { SyncError, type Change, type Doc, type StreamResponse } from '../protocol'
-import type { Source } from '../server/index'
+import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
+import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
+import type { Source, SourceWrite } from '../server/index'
 import type { RemovalCursor, Removals } from './removals'
-import type { TrackedTarget } from './tracked'
+import { tracked, type TrackedTarget } from './tracked'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
@@ -45,10 +45,25 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   /**
    * How far behind now the checkpoint stays, to catch writes committed late. Default 10000. Must exceed the
    * largest clock skew between app servers plus the longest delay from stamping to commit; it applies to both
-   * `updatedAt` and the removal log's `at`.
+   * `updatedAt` and the removal log's `at`. It delays nothing: a pull sends every doc and removal visible
+   * now, and only the checkpoint a drained stream keeps stays this far behind, so the next round sends the
+   * newer ones again.
    */
   lagMs?: number
   now?(): number
+  /**
+   * Enables the built-in CRUD mutations for this collection; without it the source accepts no writes.
+   * Needs `accessField` + `access`: a source with a filter function and `writes` throws at construction, since
+   * nothing would stop an update or insert from setting the fields its filter reads.
+   * A write reaches only the caller's own docs: `{ _id, accessField ∈ access(ctx) }` (plus a static `filter`,
+   * and with `removedAt` only live docs for update and remove). `allow` runs on the new doc for insert and on
+   * the current doc for update and remove. Updates may not name `_id`, `accessField`, `updatedAt` or
+   * `removedAt`, so an update cannot take a doc out of the caller's access; an insert must carry one of the
+   * caller's access values. Writes go through `tracked()` (stamp `updatedAt`, log removals and scope moves);
+   * `remove` sets `removedAt` when the source has one, deletes otherwise. A MongoDB server error of a write
+   * (a bad value, a unique index) rejects it as `bad_request`, unless it is transient (then it is retried).
+   */
+  writes?: { allow(ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: Document): boolean | Promise<boolean> }
 }
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
@@ -58,7 +73,23 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
     requiredIndexes(): Document[]
   }
 
-type Checkpoint = { t: number; id: string; r: RemovalCursor; a: string }
+/**
+ * The incremental checkpoint. (`t`, `id`) and `r` are durable: they never pass the horizon (`now - lagMs`),
+ * so a write committed late with an older stamp is still read by the next round. Within one round the pages
+ * go on past the horizon from the volatile keysets `v` (docs) and `vr` (removal events), which a page that
+ * ends the stream never returns: the next round starts again from the durable position. `va` is the ack
+ * read before the page that first set a volatile keyset; pages read from them answer it as `ackCap`, since a
+ * write finished after that read may carry a stamp before the keyset and is only read by the next round.
+ */
+type Checkpoint = {
+  t: number
+  id: string
+  r: RemovalCursor
+  a: string
+  v?: { t: number; id: string }
+  vr?: RemovalCursor
+  va?: number
+}
 
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
@@ -101,7 +132,13 @@ function decodeKey(v: unknown): KeyValue | undefined {
 function parseCheckpoint(v: unknown, fields: string[] | null): Checkpoint | SnapshotCheckpoint | null | 'invalid' {
   if (v === null || v === undefined) return null
   if (!isObject(v) || !isTime(v.t) || typeof v.a !== 'string' || !isRemovalCursor(v.r)) return 'invalid'
-  if (!('s' in v)) return typeof v.id === 'string' ? (v as Checkpoint) : 'invalid'
+  if (!('s' in v)) {
+    if (typeof v.id !== 'string') return 'invalid'
+    if (v.v !== undefined && !(isObject(v.v) && isTime(v.v.t) && typeof v.v.id === 'string')) return 'invalid'
+    if (v.vr !== undefined && !isRemovalCursor(v.vr)) return 'invalid'
+    if (v.va !== undefined && !(Number.isSafeInteger(v.va) && (v.va as number) >= 0)) return 'invalid'
+    return v as Checkpoint
+  }
   const keys = Object.keys(v)
   if (!fields || keys.length !== 4 || !Array.isArray(v.s) || v.s.length !== fields.length + 2) return 'invalid'
   const [access, ...rest] = v.s as unknown[]
@@ -119,6 +156,9 @@ const and = (...filters: Query[]): Query => {
   const parts = filters.filter((f) => Object.keys(f).length > 0)
   return parts.length === 0 ? {} : { $and: parts }
 }
+
+/** Later of two removal cursors. */
+const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
 
 /** Later of two (t, id) positions. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
@@ -359,7 +399,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return { changes, checkpoint: { s: like.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
   }
 
-  return {
+  const source: MongoSource<Ctx, T> = {
     options: {
       collection,
       accessField,
@@ -373,7 +413,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       return snapshotKey ? [incremental, snapshotKey] : [incremental]
     },
 
-    async pull(ctx, { scope, checkpoint, limit, memo }) {
+    async pull(ctx, { scope, checkpoint, limit, memo, ackedThrough = 0 }) {
       const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
       const parsed = parseCheckpoint(checkpoint, snapshotFields)
       if (parsed === 'invalid') return reset
@@ -393,7 +433,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const cp = parsed
       const cond = and(accessField ? { [accessField]: { $in: A } } : {}, scopeCond)
 
-      const filter = and(cond, cp ? after(cp.t, cp.id) : alive)
+      // Docs: from the volatile keyset when the round already paged past the horizon, else from the durable one.
+      const from = cp?.v ?? cp
+      const filter = and(cond, from ? after(from.t, from.id) : alive)
       const sort: Record<string, 1> = { [u]: 1, _id: 1 }
       // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
       const docs = snapshotFields
@@ -408,22 +450,32 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const times = page.map(timeOf)
       const lastTime = times.at(-1)
 
-      // The checkpoint never passes the horizon: docs beyond it are sent now and again until it passes them.
-      const prev = { t: cp?.t ?? 0, id: cp?.id ?? '' }
-      let pos = prev
-      if (lastTime !== undefined && lastTime <= horizon) pos = { t: lastTime, id: page[page.length - 1]._id }
-      if (lastTime !== undefined && lastTime > horizon) {
-        pos = later({ t: horizon, id: '' }, prev)
-        hasMore = false
+      // Everything visible is sent, past the horizon too. The durable position moves only up to the horizon,
+      // and only on a page read from it; past the horizon the round goes on from `v`.
+      let pos = { t: cp?.t ?? 0, id: cp?.id ?? '' }
+      let v = cp?.v
+      if (lastTime !== undefined) {
+        const last = { t: lastTime, id: String(page[page.length - 1]._id) }
+        if (v) v = last
+        else if (lastTime <= horizon) pos = last
+        else {
+          // Sorted by time: every doc up to the horizon after `pos` is in this page.
+          pos = later({ t: horizon, id: '' }, pos)
+          v = last
+        }
       }
 
       const changes = await toChanges(page, ctx)
 
+      // Removal events are read up to now; the durable cursor `r` stops at the horizon, `vr` goes on past it.
       let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
+      let vr = cp?.vr
       if (!hasMore && removals && accessField) {
-        const ev = await removals.read(collection.collectionName, A, { after: r, untilMs: horizon, limit: REMOVALS_PER_PULL })
-        r = ev.next ?? r
+        const ev = await removals.read(collection.collectionName, A, { after: vr ?? r, untilMs: at, limit: REMOVALS_PER_PULL })
         hasMore = ev.more
+        const next = ev.next ?? vr ?? r
+        if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
+        vr = next
         const sent = new Set(changes.map((c) => c.id))
         const ids = ev.ids.filter((id) => !sent.has(id))
         if (ids.length > 0) {
@@ -436,7 +488,15 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       }
       if (!hasMore && !(removals && accessField) && horizon > r.at) r = { at: horizon, id: MAX_ID }
 
-      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
+      // The ack before the first volatile read caps the stream's ack (a keyset from before `va` existed: 0).
+      const volatile = !!(cp?.v || cp?.vr)
+      const va = volatile ? (cp?.va ?? 0) : ackedThrough
+      const cap = volatile ? { ackCap: va } : {}
+      // A page that ends the stream returns the durable position only: the next round reads again from it,
+      // which catches a write committed late with a stamp before the horizon.
+      if (!hasMore) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore, ...cap }
+      if (!v && !vr) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
+      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a, ...(v ? { v } : {}), ...(vr ? { vr } : {}), va }, hasMore, ...cap }
     },
 
     async *ids(ctx, { scope, memo }) {
@@ -444,4 +504,82 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
     },
   }
+  if (o.writes && !byAccess) {
+    // A filter function cannot tell which fields decide access, so an update could move a doc to another tenant.
+    throw new SyncError('bad_request', 'mongoSource: CRUD writes need accessField + access, not a filter function')
+  }
+  if (o.writes) source.write = crudWrites(source, o.writes.allow)
+  return source
+
+  /** The CRUD writes; see `writes` in the options. */
+  function crudWrites(target: TrackedTarget, allow: NonNullable<MongoSourceOptions<Ctx, T>['writes']>['allow']): SourceWrite<Ctx> {
+    /** The caller's own docs with this id, removed ones included. */
+    const own = async (ctx: Ctx, id: string): Promise<Query> => and({ _id: id }, await condition(ctx, null, await accessOf(ctx)))
+    const forbidden = (op: string) => new SyncRejected({ code: 'forbidden', message: `${op} not allowed` })
+    const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
+
+    return {
+      protectedFields: [...(accessField ? [accessField] : []), u, ...(removedAt ? [removedAt] : [])],
+
+      async insert(ctx, doc, w) {
+        if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {
+          throw new SyncRejected({ code: 'forbidden_field', message: `field not allowed: ${removedAt}` })
+        }
+        const exists = async () => {
+          if (await collection.findOne(await own(ctx, doc._id), { projection: { _id: 1 } })) return
+          throw new SyncRejected({ code: 'conflict', message: `id already exists: ${doc._id}` })
+        }
+        if (await collection.findOne({ _id: doc._id } as Query, { projection: { _id: 1 } })) return exists()
+        if (accessField && !(await accessOf(ctx)).includes(doc[accessField] as string)) throw forbidden('insert')
+        if (!(await allow(ctx, 'insert', doc))) throw forbidden('insert')
+        try {
+          await writer(w?.signal).insertOne(doc)
+        } catch (e) {
+          // Inserted meanwhile by someone else: answered as if it had been there before.
+          if ((e as { code?: unknown }).code === 11000) return exists()
+          throw rejection(e)
+        }
+      },
+
+      async update(ctx, id, modifier, w) {
+        const filter = and(await own(ctx, id), alive)
+        const doc = await collection.findOne(filter)
+        if (!doc) return
+        if (!(await allow(ctx, 'update', doc))) throw forbidden('update')
+        try {
+          await writer(w?.signal).updateOne(filter, modifier)
+        } catch (e) {
+          throw rejection(e)
+        }
+      },
+
+      async remove(ctx, id, w) {
+        const filter = and(await own(ctx, id), alive)
+        const doc = await collection.findOne(filter)
+        if (!doc) return
+        if (!(await allow(ctx, 'remove', doc))) throw forbidden('remove')
+        try {
+          if (removedAt) await writer(w?.signal).updateOne(filter, { $set: { [removedAt]: new Date(now()) } })
+          else await writer(w?.signal).deleteOne(filter)
+        } catch (e) {
+          throw rejection(e)
+        }
+      },
+    }
+  }
+}
+
+/** Server errors that may pass by themselves: network, primary stepdown, interruption, timeouts. */
+const TRANSIENT_CODES = new Set([6, 7, 50, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436])
+
+/**
+ * A MongoDB server error of a CRUD write is the client's doing (a bad value, a unique index, a schema
+ * validator) and is rejected for good as `bad_request`, unless it is transient: a retryable or transient
+ * transaction label or a code of `TRANSIENT_CODES`. Anything else (network errors) is thrown as is, to retry.
+ */
+function rejection(e: unknown): unknown {
+  if (!(e instanceof MongoServerError)) return e
+  if (e.hasErrorLabel('RetryableWriteError') || e.hasErrorLabel('TransientTransactionError')) return e
+  if (typeof e.code === 'number' && TRANSIENT_CODES.has(e.code)) return e
+  return new SyncRejected({ code: 'bad_request', message: e.message })
 }

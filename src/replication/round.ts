@@ -3,7 +3,8 @@ import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
-import { applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
+import { rebase, type OutboxRow, type WriteDeps } from '../write/overlay'
+import { ackedLimit, applyResponse, claimStreams, liveAcked, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
   db: Dexie
@@ -22,6 +23,8 @@ export interface RoundContext {
   reconcileAfter?: number
   /** Every pull and digest request rejects with `internal` after this many ms; unset = no limit. */
   requestTimeout?: number
+  /** The write path: server data is applied under the queued mutations, acknowledged ones leave the queue. */
+  write?: WriteDeps
 }
 
 export type RoundError = { key: StreamKey; code: string; message: string }
@@ -31,7 +34,8 @@ const MAX_REQUESTS = 1000
 /**
  * Pulls every stream in `keys` until none has more, under a lock shared by all tabs on the database.
  * First, before any request, it stamps this tab's lease on them (a dirty one is reset), then settles
- * doubted docs of streams whose leases lapsed.
+ * doubted docs of streams whose leases lapsed. With no streams but sent mutations queued, it sends one
+ * pull without streams to learn `ackedThrough`, so those mutations still leave the queue.
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
  * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
@@ -48,10 +52,21 @@ export function runRound(
     let pending = keys
     let requests = 0
     let movedAt = 0
+    /** The ack of the pull without streams (no stream to pull, sent mutations queued). */
+    let ackedThrough: number | undefined
+    /** Some response came back: the queue may shrink. */
+    let answered = false
     if (ctx.isClosed()) return { errors }
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
-    await sweepLapsed(ctx.db, clock)
+    await sweepLapsed(ctx.db, clock, ctx.write)
+    // No stream to pull, yet sent mutations wait for their ack: one pull without streams learns `ackedThrough`.
+    if (keys.length === 0 && ctx.write && (await ctx.db.table('_outbox').filter((row: OutboxRow) => row.sent === true).count()) > 0) {
+      const response = await timed(ctx.transport.pull({ clientId: ctx.clientId, limit: ctx.limit, streams: [] }), ctx.requestTimeout)
+      if (ctx.isClosed()) return { errors }
+      ackedThrough = response.ackedThrough
+      answered = true
+    }
     while (pending.length > 0) {
       const empty: StreamKey[] = []
       const fed: StreamKey[] = []
@@ -78,11 +93,16 @@ export function runRound(
         if (response.streams.length !== batch.length) {
           throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
         }
+        answered = true
+        // The page holds the effect of every mutation of this client up to its ack and of none above it: the
+        // server answers `busy` while one runs (or keeps finishing) and re-reads when one finished during the query. A stream that
+        // drains here holds them all, up to `ackCap` when it paged on from an earlier read (a lagged source).
         await applyResponse(
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
-          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId },
+          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough: response.ackedThrough },
+          ctx.write,
         )
         batch.forEach((key, j) => {
           const stream = response.streams[j]
@@ -102,7 +122,19 @@ export function runRound(
       // Streams that got nothing (the server ran out of budget before them) go first next time.
       pending = [...empty, ...fed]
     }
-    if (ctx.reconcileAfter === undefined || ctx.isClosed()) return { errors }
+    if (ctx.isClosed()) return { errors }
+    // The round drained: acknowledged mutations leave the queue once every live stream caught up with them;
+    // with no live stream, the ack of the pull without streams.
+    if (ctx.write && answered) {
+      const clock = { now: ctx.now(), lease: ctx.scopeLease }
+      const fallback = ackedThrough ?? (((await ctx.db.table('_meta').get('acked'))?.value as number | undefined) ?? 0)
+      await ctx.db.table('_meta').put({ key: 'acked', value: await ackedLimit(ctx.db, clock, fallback) })
+      await rebase(ctx.write, {
+        ackedThrough: () => ackedLimit(ctx.db, clock, fallback),
+        limit: () => liveAcked(ctx.db, clock),
+      })
+    }
+    if (ctx.reconcileAfter === undefined) return { errors }
     const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)
     return { errors, reset: result === 'reset' }
   })

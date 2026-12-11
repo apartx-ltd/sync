@@ -1,4 +1,5 @@
 import Dexie, { liveQuery, type Collection as DexieCollection, type Table } from 'dexie'
+import { checkModifier, isPlainObject, type CrudOp } from '../crud'
 import type { CollectionDef } from '../define'
 import { SyncError, type Doc } from '../protocol'
 import type { FieldsSpec, QueryEngine, Selector, SortSpec } from './engine'
@@ -26,6 +27,8 @@ export interface CollectionDeps<T extends Doc> {
   db: () => Promise<Dexie>
   engine: QueryEngine
   hooks?: ReactivityHooks
+  /** Queues the CRUD mutation `<collection>/<op>` and resolves with what its local effect returned. */
+  crud?(op: CrudOp, args: unknown): Promise<unknown>
 }
 
 /** Deterministic JSON: object keys sorted, dates by time value, undefined dropped. */
@@ -222,5 +225,44 @@ export class Collection<T extends Doc> {
 
   findOne(selectorOrId?: Selector | string, options?: FindOptions): T | undefined {
     return this.one(selectorOrId, options).fetch()[0]
+  }
+
+  /** The queueing function of a CRUD collection; throws `not_available` for any other. */
+  private crud(): (op: CrudOp, args: unknown) => Promise<unknown> {
+    const { crud, def } = this.deps
+    if (def.writes !== 'crud' || !crud) throw new SyncError('not_available', `collection "${this.name}" has no CRUD writes`)
+    return crud
+  }
+
+  /**
+   * Inserts `doc` locally and queues it as `<collection>/insert`; resolves with its `_id` once queued.
+   * `_id` is required: `sync.id()` makes one.
+   */
+  async insertAsync(doc: T): Promise<string> {
+    const crud = this.crud()
+    if (!isPlainObject(doc) || typeof doc._id !== 'string' || doc._id === '') {
+      throw new SyncError('bad_request', `Insert into "${this.name}" needs a document with a string _id`)
+    }
+    return (await crud('insert', { doc })) as string
+  }
+
+  /**
+   * Applies `modifier` to the doc `id` locally and queues it as `<collection>/update`; resolves with the
+   * number of local docs it changed (0 or 1) once queued. Allowed operators: `$set`, `$unset`, `$inc`,
+   * `$push`, `$pull`, `$addToSet`; `_id` cannot change. Like an untrusted client, it takes a string id only.
+   */
+  async updateAsync(id: string, modifier: Record<string, unknown>): Promise<number> {
+    const crud = this.crud()
+    if (typeof id !== 'string' || id === '') throw new SyncError('bad_request', `Update of "${this.name}" takes a string id`)
+    const problem = checkModifier(modifier, [])
+    if (problem) throw new SyncError('bad_request', `Update of "${this.name}": ${problem.message}`)
+    return (await crud('update', { id, modifier })) as number
+  }
+
+  /** Removes the doc `id` locally and queues it as `<collection>/remove`; resolves with the local count once queued. */
+  async removeAsync(id: string): Promise<number> {
+    const crud = this.crud()
+    if (typeof id !== 'string' || id === '') throw new SyncError('bad_request', `Remove from "${this.name}" takes a string id`)
+    return (await crud('remove', { id })) as number
   }
 }

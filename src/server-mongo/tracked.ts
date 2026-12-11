@@ -1,7 +1,7 @@
 import type { Collection, Document, Filter, UpdateFilter } from 'mongodb'
-import { isDeepStrictEqual } from 'node:util'
-import { SyncError } from '../protocol'
+import type { Doc } from '../protocol'
 import type { Removals } from './removals'
+import { writeHooks } from './write-hooks'
 
 /** What `tracked()` needs from a source; `mongoSource` provides it. */
 export interface TrackedTarget {
@@ -31,72 +31,24 @@ export interface Tracked {
  *   reconciliation repairs the missing event.
  */
 export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): Tracked {
-  const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
-  const projection: Document = { _id: 1 }
-  for (const f of [accessField, ...membershipFields]) if (f) projection[f] = 1
+  const { collection, accessField } = target.options
+  const hooks = writeHooks(target, o)
+  const projection = hooks.projection
 
-  const keyOf = (doc: Document | null | undefined): string | undefined => {
-    const v = accessField ? doc?.[accessField] : undefined
-    return v === undefined || v === null ? undefined : String(v)
-  }
+  const stamp = (update: UpdateFilter<Document>) => hooks.update(update as Record<string, unknown>) as UpdateFilter<Document>
 
-  const emit = (docs: Document[]) => {
-    if (!o.signal) return
-    const keys = [...new Set(docs.map(keyOf).filter((k): k is string => k !== undefined))]
-    if (keys.length > 0) o.signal(keys)
-  }
-
-  const log = async (entries: { id: string; access: string }[]) => {
-    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries)
-  }
-
-  const stamp = (update: UpdateFilter<Document>): UpdateFilter<Document> => {
-    if (Array.isArray(update)) throw new Error('operator update required')
-    const keys = Object.keys(update as object)
-    if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
-    const set = (update as { $set?: Document }).$set
-    return { ...update, $set: { ...set, [updatedAt]: new Date(now()) } }
-  }
-
-  const removed = async (docs: Document[]) => {
-    if (!accessField) return
-    await log(
-      docs.flatMap((d) => {
-        const access = keyOf(d)
-        return access === undefined ? [] : [{ id: String(d._id), access }]
-      }),
-    )
-  }
-
-  /** Compares pre-images with the current documents, logs moves, signals every touched access key. */
   const afterWrite = async (before: Document[], matched: number) => {
     if (!accessField) return matched
-    const after = new Map(
-      (await collection.find({ _id: { $in: before.map((d) => d._id) } }, { projection }).toArray()).map((d) => [d._id, d]),
-    )
-    const moved: { id: string; access: string }[] = []
-    const touched: Document[] = []
-    for (const b of before) {
-      const a = after.get(b._id)
-      touched.push(b)
-      if (a) touched.push(a)
-      const access = keyOf(b)
-      if (access === undefined || !a) continue
-      if ([accessField, ...membershipFields].some((f) => !isDeepStrictEqual(b[f], a[f]))) {
-        moved.push({ id: String(b._id), access })
-      }
-    }
-    await log(moved)
-    emit(touched)
+    const after = await collection.find({ _id: { $in: before.map((d) => d._id) } }, { projection }).toArray()
+    await hooks.updated(before as Doc[], after as Doc[])
     return matched
   }
 
   return {
     async insertOne(doc) {
-      if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
-      const stamped = { ...doc, [updatedAt]: new Date(now()) }
+      const stamped = hooks.insert(doc as Doc)
       await collection.insertOne(stamped)
-      emit([stamped])
+      hooks.inserted(stamped)
     },
 
     async updateOne(filter, u) {
@@ -116,8 +68,7 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
     async deleteOne(filter) {
       const doc = await collection.findOneAndDelete(filter, { projection })
       if (!doc) return 0
-      await removed([doc])
-      emit([doc])
+      await hooks.removed([doc as Doc])
       return 1
     },
 
@@ -132,8 +83,7 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
               const left = new Set(alive.map((d) => d._id))
               return docs.filter((d) => !left.has(d._id))
             })
-      await removed(gone)
-      emit(gone)
+      await hooks.removed(gone as Doc[])
       return res.deletedCount
     },
   }

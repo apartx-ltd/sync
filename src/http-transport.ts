@@ -1,10 +1,13 @@
 import { decode, encode } from './wire'
 import {
   SyncError,
+  SyncRejected,
   type DigestRequest,
   type DigestResponse,
   type PullRequest,
   type PullResponse,
+  type PushRequest,
+  type PushResponse,
   type SyncErrorCode,
   type Transport,
 } from './protocol'
@@ -26,16 +29,26 @@ const CODES: ReadonlySet<string> = new Set<SyncErrorCode>([
   'reactive_context_required',
   'not_available',
   'closed',
+  'retry',
+  'busy',
+  'result_too_large',
   'internal',
 ])
 
-function errorFrom(status: number, text: string): SyncError {
+function errorFrom(status: number, text: string, op: string): SyncError | SyncRejected {
   const fallback = new SyncError('bad_request', `HTTP ${status}`)
   let body: unknown
   try {
     body = decode(text)
   } catch {
     return fallback
+  }
+  if (op === 'push' && status === 409) {
+    const reason = (body as { reason?: { code?: unknown; message?: unknown } } | null)?.reason
+    if (reason !== null && typeof reason === 'object' && typeof reason.code === 'string' && typeof reason.message === 'string') {
+      return new SyncRejected({ code: reason.code, message: reason.message })
+    }
+    return new SyncError('internal', 'internal error')
   }
   const error = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error
   if (error === null || typeof error !== 'object') return fallback
@@ -54,7 +67,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
     throw new SyncError('bad_request', 'timeout must be a positive number of at most 2147483647 ms')
   }
 
-  async function call<T>(op: 'pull' | 'digest', req: PullRequest | DigestRequest): Promise<T> {
+  async function call<T>(op: 'pull' | 'digest' | 'push', req: PullRequest | DigestRequest | PushRequest): Promise<T> {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
@@ -74,7 +87,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
         signal: controller.signal,
       })
       const text = await response.text()
-      if (!response.ok) throw errorFrom(response.status, text)
+      if (!response.ok) throw errorFrom(response.status, text, op)
       return decode(text) as T
     }
     const work = run()
@@ -91,6 +104,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
   return {
     pull: (req): Promise<PullResponse> => call('pull', req),
+    push: (req): Promise<PushResponse> => call('push', req),
     digest: (req): Promise<DigestResponse> => call('digest', req),
   }
 }

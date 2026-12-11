@@ -1,6 +1,6 @@
 {
   "name": "@apartx/sync",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Offline-first sync: Dexie on the client, pluggable server sources",
   "license": "MIT",
   "type": "module",
@@ -46,7 +46,8 @@
   "scripts": {
     "build": "sh scripts/build.sh",
     "check": "sh scripts/check-runes.sh && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:sim": "SIM_SEEDS=${SIM_SEEDS:-200} vitest run test/sim.test.ts test/sim-mongo.test.ts"
   },
   "peerDependencies": {
     "dexie": "^4",

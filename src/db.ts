@@ -6,6 +6,9 @@ const SERVICE_STORES: Record<string, string> = {
   _meta: 'key',
   _streams: 'key',
   _members: '[collection+scope+id], [collection+id]',
+  _outbox: 'seq',
+  _rejected: 'seq',
+  _base: '[collection+id], collection',
 }
 
 export function dexieIndex(spec: IndexSpec): string {
@@ -39,7 +42,7 @@ async function readCurrent(name: string): Promise<{ verno: number; stores: Recor
 }
 
 /**
- * Drops a collection's docs and memberships. Its stream rows stay, reset with a new `gen`, so a round
+ * Drops a collection's docs, memberships and base versions. Its stream rows stay, reset with a new `gen`, so a round
  * another tab started before the clear is recognised as stale and skipped.
  */
 async function clearCollection(tx: Transaction, collection: string, dropped = false): Promise<void> {
@@ -48,6 +51,7 @@ async function clearCollection(tx: Transaction, collection: string, dropped = fa
     .where('[collection+id]')
     .between([collection, Dexie.minKey], [collection, Dexie.maxKey])
     .delete()
+  await tx.table('_base').where('collection').equals(collection).delete()
   const streams = tx.table('_streams').where('key').startsWith(`${collection}|`)
   if (dropped) {
     await streams.delete()
@@ -65,6 +69,7 @@ async function clearCollection(tx: Transaction, collection: string, dropped = fa
     delete row.leases
     delete row.dirty
     delete row.doubts
+    delete row.acked
   })
 }
 

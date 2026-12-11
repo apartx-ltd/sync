@@ -3,8 +3,8 @@ import { createSync } from '../src/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { httpTransport } from '../src/http-transport'
-import { SyncError } from '../src/protocol'
-import { createSyncServer } from '../src/server/index'
+import { SyncError, SyncRejected } from '../src/protocol'
+import { createSyncServer, memoryJournal } from '../src/server/index'
 import { fetchHandler } from '../src/server/fetch-handler'
 import { memorySource } from '../src/server/memory-source'
 
@@ -173,6 +173,126 @@ describe('http', () => {
     const err = await t.pull(pullReq()).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(SyncError)
     expect(err).toMatchObject({ code: 'internal', message: 'request timed out' })
+  })
+
+  describe('push', () => {
+    const pushReq = { clientId: 'c', seq: 1, name: 'addNote', args: { at: new Date(7) } }
+
+    it('round-trips ok and cancelled', async () => {
+      const { server, transport } = setup()
+      const spy = vi.spyOn(server, 'push').mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ cancelled: true })
+      expect(await transport.push!(pushReq)).toEqual({ ok: true })
+      expect(spy.mock.calls[0][1].args).toEqual({ at: new Date(7) })
+      expect(await transport.push!({ ...pushReq, cancel: true })).toEqual({ cancelled: true })
+    })
+
+    it('SyncRejected becomes 409 with a reason and back to SyncRejected', async () => {
+      const { server, handler, transport } = setup()
+      vi.spyOn(server, 'push').mockRejectedValue(new SyncRejected({ code: 'too_long', message: 'note too long' }))
+      const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'push', req: pushReq }) }))
+      expect(res.status).toBe(409)
+      expect(await res.json()).toEqual({
+        error: { code: 'rejected', message: 'note too long' },
+        reason: { code: 'too_long', message: 'note too long' },
+      })
+      const err = await transport.push!(pushReq).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(SyncRejected)
+      expect((err as SyncRejected).reason).toEqual({ code: 'too_long', message: 'note too long' })
+    })
+
+    it('retry is 503 and maps back to SyncError retry', async () => {
+      const { server, handler, transport } = setup()
+      vi.spyOn(server, 'push').mockRejectedValue(new SyncError('retry', 'try later'))
+      const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'push', req: pushReq }) }))
+      expect(res.status).toBe(503)
+      await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'retry' })
+    })
+
+    it('busy is 503 and maps back to SyncError busy', async () => {
+      const { server, handler, transport } = setup()
+      vi.spyOn(server, 'push').mockRejectedValue(new SyncError('busy', 'still running'))
+      const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'push', req: pushReq }) }))
+      expect(res.status).toBe(503)
+      expect(await res.json()).toEqual({ error: { code: 'busy', message: 'still running' } })
+      await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'busy' })
+    })
+
+    it('times out with SyncError internal', async () => {
+      const t = httpTransport({ url: 'http://x', timeout: 20, fetch: () => new Promise<Response>(() => {}) })
+      await expect(t.push!(pushReq)).rejects.toMatchObject({ code: 'internal', message: 'request timed out' })
+    })
+
+    it('a 409 without a valid reason is SyncError internal', async () => {
+      const t = (body: unknown) =>
+        httpTransport({ url: 'http://x', fetch: async () => new Response(JSON.stringify(body), { status: 409 }) })
+      await expect(t({ error: { code: 'rejected', message: 'm' } }).push!(pushReq)).rejects.toMatchObject({ code: 'internal' })
+      await expect(t({ reason: { code: 1, message: 'm' } }).push!(pushReq)).rejects.toMatchObject({ code: 'internal' })
+    })
+  })
+
+  describe('push end to end', () => {
+    it('carries a push result with a Date over HTTP', async () => {
+      const server = createSyncServer<Ctx>({
+        identify: (c) => c.user,
+        sources: {},
+        journal: memoryJournal(),
+        mutations: { stamp: async () => ({ at: new Date(7) }) },
+        onError: () => {},
+      })
+      const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }), onError: () => {} })
+      const t = httpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+      const res = (await t.push!({ clientId: 'c', seq: 1, name: 'stamp', args: {}, online: true })) as { result: { at: Date } }
+      expect(res.result.at).toBeInstanceOf(Date)
+      expect(res.result.at.getTime()).toBe(7)
+    })
+
+    it('runs real mutations behind fetchHandler and httpTransport', async () => {
+      const notes = memorySource<Ctx, Note>({ visible: () => true })
+      const calls = { good: 0, bad: 0, flaky: 0, cancelled: 0 }
+      const server = createSyncServer<Ctx>({
+        identify: (c) => c.user,
+        sources: { notes },
+        journal: memoryJournal(),
+        mutations: {
+          good: async () => {
+            calls.good++
+          },
+          bad: async () => {
+            calls.bad++
+            throw new SyncRejected({ code: 'nope', message: 'not allowed' })
+          },
+          flaky: async () => {
+            calls.flaky++
+            throw new Error('db down')
+          },
+          never: async () => {
+            calls.cancelled++
+          },
+        },
+        onError: () => {},
+      })
+      const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }), onError: () => {} })
+      const t = httpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+      const req = (seq: number, name: string, cancel?: true) => ({ clientId: 'c', seq, name, args: {}, ...(cancel && { cancel }) })
+
+      expect(await t.push!(req(1, 'good'))).toEqual({ ok: true })
+      expect(await t.push!(req(1, 'good'))).toEqual({ ok: true })
+      expect(calls.good).toBe(1)
+
+      for (let n = 0; n < 2; n++) {
+        const err = await t.push!(req(2, 'bad')).catch((e: unknown) => e)
+        expect(err).toBeInstanceOf(SyncRejected)
+        expect((err as SyncRejected).reason).toEqual({ code: 'nope', message: 'not allowed' })
+      }
+      expect(calls.bad).toBe(1)
+
+      await expect(t.push!(req(3, 'flaky'))).rejects.toMatchObject({ name: 'SyncError', code: 'retry' })
+      await expect(t.push!(req(3, 'flaky'))).rejects.toMatchObject({ code: 'retry' })
+      expect(calls.flaky).toBe(2)
+
+      expect(await t.push!(req(4, 'never', true))).toEqual({ cancelled: true })
+      expect(calls.cancelled).toBe(0)
+    })
   })
 
   it('a full createSync over httpTransport syncs end to end', async () => {
