@@ -11,6 +11,8 @@ import {
 
 export { memorySource } from './memory-source'
 export { fetchHandler } from './fetch-handler'
+export { memoryJournal } from './journal'
+export type { Journal, Outcome, Begin } from './journal'
 export type { FetchHandlerOptions } from './fetch-handler'
 // Server entries' declarations refer to Doc; without a public re-export it stays in a private chunk.
 export type { Doc } from '../protocol'
