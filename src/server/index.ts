@@ -1,9 +1,11 @@
 import { bucketOf, digestIds } from '../digest'
+import { crudHandlers } from './crud'
 import type { Journal, Outcome } from './journal'
 import {
   SyncError,
   SyncRejected,
   type DigestRequest,
+  type Doc,
   type DigestResponse,
   type PullRequest,
   type PullResponse,
@@ -34,6 +36,30 @@ export interface Source<Ctx> {
   pull(ctx: Ctx, req: { scope: string | null; checkpoint: unknown; limit: number; memo?: object }): Promise<StreamResponse>
   /** Ids visible to `ctx` in `scope` right now; enables reconciliation via `digest`. */
   ids?(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
+  /** Enables the built-in CRUD mutations `<collection>/insert|update|remove` for this source. */
+  write?: SourceWrite<Ctx>
+}
+
+/**
+ * The writes behind the built-in CRUD mutations. The server checks the arguments and the update modifier
+ * (operators, `_id` and `protectedFields`) before calling these. Throw `SyncRejected` to reject a write for good.
+ * - `insert`: a doc with this `_id` that the caller can see → success without effect; one it cannot see →
+ *   `SyncRejected({ code: 'conflict' })`, the only answer that shows a foreign id exists (ids are random UUIDs).
+ * - `update` / `remove`: a doc that is missing or that the caller cannot see → success without effect, the
+ *   same answer for both, so a foreign id is never disclosed (and a repeat after execution is harmless).
+ * - a write the source's rules forbid → `SyncRejected({ code: 'forbidden' })`.
+ * `signal` reports the access keys a write touched (none: the whole collection).
+ */
+export interface SourceWrite<Ctx> {
+  /** Top-level fields an update may not name besides `_id`, e.g. the access field and bookkeeping fields. */
+  protectedFields: string[]
+  insert(ctx: Ctx, doc: Doc, o?: WriteOptions): Promise<void>
+  update(ctx: Ctx, id: string, modifier: Record<string, unknown>, o?: WriteOptions): Promise<void>
+  remove(ctx: Ctx, id: string, o?: WriteOptions): Promise<void>
+}
+
+export interface WriteOptions {
+  signal?(keys?: string[]): void
 }
 
 export interface SyncServerOptions<Ctx> {
@@ -108,9 +134,14 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
 
   const onError = options.onError ?? ((error: unknown) => console.error(error))
   const { journal } = options
-  const mutations = options.mutations ?? {}
   const classify = options.classify ?? defaultClassify
   if (options.mutations && !journal) throw new Error('createSyncServer: mutations need a journal')
+  const changed = (collection: string, keys?: string[]) => options.signal?.(keys ? { collection, keys } : { collection })
+  // A user mutation named like a built-in CRUD one wins: it is spread last.
+  const mutations: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {
+    ...crudHandlers(options.sources, changed),
+    ...options.mutations,
+  }
 
   /** The caller's owner id; unauthenticated callers are refused. */
   async function authorize(ctx: Ctx): Promise<string> {
@@ -237,8 +268,6 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       return { ok: true }
     },
 
-    changed(collection, keys) {
-      options.signal?.(keys ? { collection, keys } : { collection })
-    },
+    changed,
   }
 }

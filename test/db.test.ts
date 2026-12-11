@@ -50,10 +50,6 @@ describe('defineCollection', () => {
     expect(() => defineCollection({ name: '' })).toThrow(SyncError)
     expect(() => defineCollection({ name: 'notes', indexes: [{ _id: 1 }] })).toThrow(SyncError)
     expect(() => defineCollection({ name: 'notes', indexes: [{}] })).toThrow(SyncError)
-    expect(() => defineCollection({ name: 'notes', writes: 'crud' })).toThrow(/not available/)
-    expect(() => defineCollection({ name: 'notes', writes: 'crud' })).toThrowError(
-      expect.objectContaining({ code: 'not_available' }),
-    )
     expect(() => defineCollection({ name: '_x' })).toThrowError(expect.objectContaining({ code: 'bad_request' }))
   })
 

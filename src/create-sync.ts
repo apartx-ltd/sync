@@ -1,6 +1,7 @@
 import { liveQuery } from 'dexie'
 import type Dexie from 'dexie'
 import { clientId as readClientId, openDatabase, randomId } from './db'
+import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef } from './define'
 import { SyncError, type Doc, type StreamKey, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
@@ -55,6 +56,8 @@ export type ArgsOf<D> = D extends MutationDef<infer A> ? A : never
 export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   collections: { [K in keyof C]: Collection<DocOf<C[K]>> }
   scopes(collection: keyof C & string): { set(scopes: string[]): void; get(): string[] }
+  /** A new random id (a v4 UUID) for `insertAsync`. */
+  id(): string
   /** Queues a mutation, applies its local effect at once and resolves with its `seq`. */
   mutate: { [K in keyof M]: (args: ArgsOf<M[K]>) => Promise<number> }
   /** Sends the queue until it is empty or a row cannot go now; rejects with the error that stopped it. */
@@ -111,7 +114,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   const mutationDefs: Mutations = options.mutations ?? {}
   /** The mutations by their name on the wire. */
   const byName: Mutations = {}
-  for (const def of Object.values(mutationDefs)) {
+  // The CRUD mutations of `writes: 'crud'` collections share the map; `defineMutation` keeps their names free.
+  for (const def of [...Object.values(mutationDefs), ...Object.values(crudMutations(defs))]) {
     if (Object.hasOwn(byName, def.name)) throw new SyncError('bad_request', `Duplicate mutation name "${def.name}"`)
     byName[def.name] = def
   }
@@ -211,6 +215,11 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       db: () => database,
       engine: options.engine,
       hooks: options.reactivity,
+      crud: async (op, args) => {
+        let value: unknown
+        await queue(`${String(name)}/${op}`, args, (v) => (value = v))
+        return value
+      },
     }) as Sync<C>['collections'][typeof name]
   }
 
@@ -430,8 +439,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     return opened
   }
 
-  async function queue(name: string, args: unknown): Promise<number> {
-    const seq = await enqueue(await writeDeps(), name, args)
+  async function queue(name: string, args: unknown, applied?: (value: unknown) => void): Promise<number> {
+    const seq = await enqueue(await writeDeps(), name, args, applied ? { applied } : {})
     scheduler.kick()
     return seq
   }
@@ -494,6 +503,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   return {
     collections,
     scopes,
+    id: randomId,
     mutate,
     push,
     outbox,

@@ -27,13 +27,14 @@ export type WriteDeps = {
 /**
  * Queues a mutation and returns its `seq`. Unless the mutation is online-only, its `apply` runs at once
  * against the local tables, saving the server version of every doc it touches in `_base`. One `rw`
- * transaction: if `apply` throws, nothing is written.
+ * transaction: if `apply` throws, nothing is written. `flags.applied` receives what `apply` resolved with,
+ * after the transaction committed.
  */
 export async function enqueue(
   deps: WriteDeps,
   name: string,
   args: unknown,
-  flags: { online?: true } = {},
+  flags: { online?: true; applied?(value: unknown): void } = {},
 ): Promise<number> {
   const def = Object.hasOwn(deps.mutations, name) ? deps.mutations[name] : undefined
   if (!def) throw new SyncError('bad_request', `Unknown mutation "${name}"`)
@@ -45,8 +46,9 @@ export async function enqueue(
   }
   const online = flags.online === true || def.online === true
   const { db } = deps
+  let applied: unknown
 
-  return db.transaction('rw', db.tables, async () => {
+  const seq = await db.transaction('rw', db.tables, async () => {
     const last: OutboxRow | undefined = await db.table('_outbox').toCollection().last()
     const meta = await db.table('_meta').get('lastSeq')
     const seq = Math.max(last?.seq ?? 0, (meta?.value as number | undefined) ?? 0) + 1
@@ -54,8 +56,10 @@ export async function enqueue(
 
     if (def.apply && !online) {
       const { tx, flush } = createTx(db, deps.defs, deps.engine)
-      await def.apply(tx, structuredClone(stored))
+      // The value `apply` resolves with (CRUD mutations return one), handed out only once the row is queued.
+      const value: unknown = await def.apply(tx, structuredClone(stored))
       await flush()
+      applied = value
     }
 
     const row: OutboxRow = { seq, name, args: stored, at: deps.now() }
@@ -63,6 +67,8 @@ export async function enqueue(
     await db.table('_outbox').add(row)
     return seq
   })
+  flags.applied?.(applied)
+  return seq
 }
 
 /** Whether the write path is in use: any mutation, or any collection with CRUD writes. */

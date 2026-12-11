@@ -1,5 +1,5 @@
-import type { Change, Doc } from '../protocol'
-import type { Source } from './index'
+import { SyncRejected, type Change, type Doc } from '../protocol'
+import type { Source, SourceWrite } from './index'
 
 /** One state of a doc: `doc` is null once removed. */
 type State<T> = { version: number; doc: T | null }
@@ -12,7 +12,19 @@ type State<T> = { version: number; doc: T | null }
  */
 export function memorySource<Ctx, T extends Doc>(o: {
   visible(ctx: Ctx, scope: string | null, doc: T): boolean
+  /**
+   * CRUD writes: whether the caller may write `doc` at all, i.e. sees it in some scope. Whether a doc is
+   * visible in any scope cannot be computed from `visible`, so this is its own rule; the default is
+   * `visible(ctx, null, doc)`. A doc the caller does not own is treated as missing by update and remove, a
+   * conflict by insert of its id, and an insert of a new doc it would not own is forbidden.
+   */
+  owns?(ctx: Ctx, doc: T): boolean
+  /** CRUD writes: whether `op` on `doc` (the new doc for insert, the current one otherwise) is allowed. Default: all. */
+  allow?(ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: T): boolean
+  /** Applies an update modifier for CRUD updates, e.g. `(doc, m) => mingoEngine().modify(doc, m)`. Without it updates are rejected. */
+  modify?(doc: T, modifier: Record<string, unknown>): T
 }): Source<Ctx> & {
+  write: SourceWrite<Ctx>
   put(doc: T): void
   remove(id: string): void
   /** Drops a doc without a version bump or a deleted event (simulates a lost removal). */
@@ -27,6 +39,11 @@ export function memorySource<Ctx, T extends Doc>(o: {
     states.push({ version: ++version, doc })
     history.set(id, states)
   }
+
+  const current = (id: string): T | null => history.get(id)?.at(-1)?.doc ?? null
+  const owns = (ctx: Ctx, doc: T) => (o.owns ? o.owns(ctx, doc) : o.visible(ctx, null, doc))
+  const allow = (ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: T) => (o.allow ? o.allow(ctx, op, doc) : true)
+  const forbidden = (op: string) => new SyncRejected({ code: 'forbidden', message: `${op} not allowed` })
 
   function changeFor(ctx: Ctx, scope: string | null, id: string, states: State<T>[]): Change | null {
     const now = states.at(-1)!.doc
@@ -81,6 +98,40 @@ export function memorySource<Ctx, T extends Doc>(o: {
 
     removeSilently(id) {
       history.delete(id)
+    },
+
+    write: {
+      protectedFields: [],
+
+      async insert(ctx, doc, w) {
+        const existing = current(doc._id)
+        if (existing) {
+          if (owns(ctx, existing)) return
+          throw new SyncRejected({ code: 'conflict', message: `id already exists: ${doc._id}` })
+        }
+        if (!owns(ctx, doc as T) || !allow(ctx, 'insert', doc as T)) throw forbidden('insert')
+        write(doc._id, structuredClone(doc) as T)
+        w?.signal?.()
+      },
+
+      async update(ctx, id, modifier, w) {
+        const existing = current(id)
+        if (!existing || !owns(ctx, existing)) return
+        if (!allow(ctx, 'update', existing)) throw forbidden('update')
+        if (!o.modify) throw new SyncRejected({ code: 'not_available', message: 'this source has no modify for updates' })
+        const next = o.modify(structuredClone(existing), modifier)
+        if (next._id !== id) throw forbidden('update')
+        write(id, structuredClone(next))
+        w?.signal?.()
+      },
+
+      async remove(ctx, id, w) {
+        const existing = current(id)
+        if (!existing || !owns(ctx, existing)) return
+        if (!allow(ctx, 'remove', existing)) throw forbidden('remove')
+        write(id, null)
+        w?.signal?.()
+      },
     },
   }
 }

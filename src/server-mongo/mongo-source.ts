@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import type { Collection, Document, Filter } from 'mongodb'
-import { SyncError, type Change, type Doc, type StreamResponse } from '../protocol'
-import type { Source } from '../server/index'
+import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
+import type { Source, SourceWrite } from '../server/index'
 import type { RemovalCursor, Removals } from './removals'
-import type { TrackedTarget } from './tracked'
+import { tracked, type TrackedTarget } from './tracked'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
@@ -49,6 +49,17 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
    */
   lagMs?: number
   now?(): number
+  /**
+   * Enables the built-in CRUD mutations for this collection; without it the source accepts no writes.
+   * A write reaches only the caller's own docs: `{ _id, accessField ∈ access(ctx) }`, or with a filter function
+   * `filter(ctx, null)` (plus a static `filter`, and with `removedAt` only live docs for update and remove).
+   * `allow` runs on the new doc for insert and on the current doc for update and remove. Updates may not name
+   * `_id`, `accessField`, `updatedAt` or `removedAt`, so an update cannot take a doc out of the caller's access;
+   * in access mode an insert must carry one of the caller's access values (with a filter function, `allow`
+   * alone decides what a new doc may hold). Writes go through `tracked()` (stamp `updatedAt`,
+   * log removals and scope moves); `remove` sets `removedAt` when the source has one, deletes otherwise.
+   */
+  writes?: { allow(ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: Document): boolean | Promise<boolean> }
 }
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
@@ -359,7 +370,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return { changes, checkpoint: { s: like.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
   }
 
-  return {
+  const source: MongoSource<Ctx, T> = {
     options: {
       collection,
       accessField,
@@ -444,4 +455,68 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
     },
   }
+  if (o.writes) source.write = crudWrites(source, o.writes.allow)
+  return source
+
+  /** The CRUD writes; see `writes` in the options. */
+  function crudWrites(target: TrackedTarget, allow: NonNullable<MongoSourceOptions<Ctx, T>['writes']>['allow']): SourceWrite<Ctx> {
+    /** The caller's own docs with this id, removed ones included. */
+    const own = async (ctx: Ctx, id: string): Promise<Query> => and({ _id: id }, await condition(ctx, null, await accessOf(ctx)))
+    const forbidden = (op: string) => new SyncRejected({ code: 'forbidden', message: `${op} not allowed` })
+    const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
+
+    return {
+      protectedFields: [...(accessField ? [accessField] : []), u, ...(removedAt ? [removedAt] : [])],
+
+      async insert(ctx, doc, w) {
+        if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {
+          throw new SyncRejected({ code: 'forbidden_field', message: `field not allowed: ${removedAt}` })
+        }
+        const exists = async () => {
+          if (await collection.findOne(await own(ctx, doc._id), { projection: { _id: 1 } })) return
+          throw new SyncRejected({ code: 'conflict', message: `id already exists: ${doc._id}` })
+        }
+        if (await collection.findOne({ _id: doc._id } as Query, { projection: { _id: 1 } })) return exists()
+        if (accessField && !(await accessOf(ctx)).includes(doc[accessField] as string)) throw forbidden('insert')
+        if (!(await allow(ctx, 'insert', doc))) throw forbidden('insert')
+        try {
+          await writer(w?.signal).insertOne(doc)
+        } catch (e) {
+          // Inserted meanwhile by someone else: answered as if it had been there before.
+          if ((e as { code?: unknown }).code === 11000) return exists()
+          throw e
+        }
+      },
+
+      async update(ctx, id, modifier, w) {
+        const filter = and(await own(ctx, id), alive)
+        const doc = await collection.findOne(filter)
+        if (!doc) return
+        if (!(await allow(ctx, 'update', doc))) throw forbidden('update')
+        try {
+          await writer(w?.signal).updateOne(filter, modifier)
+        } catch (e) {
+          throw badUpdate(e) ?? e
+        }
+      },
+
+      async remove(ctx, id, w) {
+        const filter = and(await own(ctx, id), alive)
+        const doc = await collection.findOne(filter)
+        if (!doc) return
+        if (!(await allow(ctx, 'remove', doc))) throw forbidden('remove')
+        if (removedAt) await writer(w?.signal).updateOne(filter, { $set: { [removedAt]: new Date(now()) } })
+        else await writer(w?.signal).deleteOne(filter)
+      },
+    }
+  }
+}
+
+/** MongoDB errors of an update that cannot apply to the doc (say `$inc` on a string): a client error for good. */
+const BAD_UPDATE_CODES = new Set([2, 9, 14, 40, 52, 56, 57])
+
+function badUpdate(e: unknown): SyncRejected | null {
+  const code = (e as { code?: unknown } | null)?.code
+  if (typeof code !== 'number' || !BAD_UPDATE_CODES.has(code)) return null
+  return new SyncRejected({ code: 'bad_request', message: (e as Error).message })
 }

@@ -11,6 +11,10 @@ export interface CollectionDef<T extends Doc = Doc> {
   scope?: true
   /** Bump to drop the local copy and refetch everything. Defaults to 1. */
   version?: number
+  /**
+   * `'crud'` gives the collection `insertAsync`, `updateAsync` and `removeAsync`, queued as the mutations
+   * `<name>/insert`, `<name>/update` and `<name>/remove`. Default `'none'`.
+   */
   writes?: 'none' | 'crud'
 }
 
@@ -31,8 +35,8 @@ export function defineCollection<T extends Doc>(def: CollectionDef<T>): Collecti
   if (def.version !== undefined && (!Number.isInteger(def.version) || def.version < 1)) {
     throw new SyncError('bad_request', `Invalid version in collection "${def.name}"`)
   }
-  if (def.writes === 'crud') {
-    throw new SyncError('not_available', 'writes: "crud" is not available until the write path lands')
+  if (def.writes !== undefined && def.writes !== 'none' && def.writes !== 'crud') {
+    throw new SyncError('bad_request', `Invalid writes in collection "${def.name}"`)
   }
   return def
 }
