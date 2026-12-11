@@ -69,6 +69,7 @@ async function clearCollection(tx: Transaction, collection: string, dropped = fa
     delete row.leases
     delete row.dirty
     delete row.doubts
+    delete row.acked
   })
 }
 

@@ -4,7 +4,7 @@ import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
 import { rebase, type WriteDeps } from '../write/overlay'
-import { applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
+import { ackedLimit, applyResponse, claimStreams, readStreams, sweepLapsed, type StreamState } from './store'
 
 export interface RoundContext {
   db: Dexie
@@ -88,7 +88,7 @@ export function runRound(
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
-          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId },
+          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough },
           ctx.write,
         )
         batch.forEach((key, j) => {
@@ -110,8 +110,12 @@ export function runRound(
       pending = [...empty, ...fed]
     }
     if (ctx.isClosed()) return { errors }
-    // The round drained: the server state applied covers every mutation it acknowledged.
-    if (ctx.write && ackedThrough !== undefined) await rebase(ctx.write, { ackedThrough })
+    // The round drained: acknowledged mutations leave the queue once every live stream caught up with them.
+    if (ctx.write && ackedThrough !== undefined) {
+      const acked = ackedThrough
+      const clock = { now: ctx.now(), lease: ctx.scopeLease }
+      await rebase(ctx.write, { ackedThrough: () => ackedLimit(ctx.db, acked, clock) })
+    }
     if (ctx.reconcileAfter === undefined) return { errors }
     const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)
     return { errors, reset: result === 'reset' }

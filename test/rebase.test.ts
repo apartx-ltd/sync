@@ -275,7 +275,7 @@ describe('rebase in a round', () => {
     deps.db.close()
   })
 
-  it('a stream error does not keep acked mutations from being dropped', async () => {
+  it('a live stream that errors keeps an acked mutation queued until a round drains it', async () => {
     const deps = await setup()
     await serve(deps, [doc('a', { title: 'old' })])
     await enqueue(deps, 'rename', { id: 'a', title: 'new' })
@@ -283,8 +283,48 @@ describe('rebase in a round', () => {
     const failed = resp([], { checkpoint: null, error: { code: 'invalid_scope', message: 'bad' } })
     const result = await round(deps, [{ ackedThrough: 1, streams: [failed, resp([])] }], [s2, s1])
     expect(result.errors).toHaveLength(1)
+    expect(await queued(deps.db)).toEqual([1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', title: 'new' }])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([]), resp([doc('a', { title: 'new' })])] }], [s2, s1])
     expect(await queued(deps.db)).toEqual([])
-    expect(await notes(deps.db)).toEqual([{ _id: 'a', title: 'old' }])
+    expect(await deps.db.table('_base').count()).toBe(0)
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', title: 'new' }])
+    deps.db.close()
+  })
+
+  it("another tab's live stream not drained since the ack keeps the mutation queued and its doc edited", async () => {
+    const deps = await setup()
+    await claimStreams(deps.db, [s2], 'other', clock)
+    await applyResponse(deps.db, [{ key: s2, gen: 0, response: resp([doc('b', { title: 'old' })]) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    await serve(deps, [doc('a', { title: 'A' })])
+    await enqueue(deps, 'rename', { id: 'b', title: 'new' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s1])
+    expect(await queued(deps.db)).toEqual([1])
+    expect(await notes(deps.db)).toEqual([
+      { _id: 'a', title: 'A' },
+      { _id: 'b', title: 'new' },
+    ])
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('b', { title: 'new', n: 1 })])] }], [s2])
+    expect(await queued(deps.db)).toEqual([])
+    expect(await notes(deps.db)).toEqual([
+      { _id: 'a', title: 'A' },
+      { _id: 'b', title: 'new', n: 1 },
+    ])
+    deps.db.close()
+  })
+
+  it('a lapsed stream with an old acked does not keep the mutation queued', async () => {
+    const deps = await setup()
+    await claimStreams(deps.db, [s2], 'other', { now: T - LEASE, lease: LEASE })
+    await applyResponse(deps.db, [{ key: s2, gen: 0, response: resp([doc('b', { title: 'B' })]) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    expect((await readStreams(deps.db, [s2]))[0].acked).toBe(0)
+    await serve(deps, [doc('a', { title: 'old' })])
+    await enqueue(deps, 'rename', { id: 'a', title: 'new' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('a', { title: 'new' })])] }], [s1])
+    expect(await queued(deps.db)).toEqual([])
+    expect((await readStreams(deps.db, [s1]))[0].acked).toBe(1)
     deps.db.close()
   })
 

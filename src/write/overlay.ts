@@ -71,8 +71,11 @@ export function hasWrites(deps: Pick<WriteDeps, 'defs' | 'mutations'>): boolean 
 }
 
 export type RebaseOptions = {
-  /** Sent mutations up to this `seq` are executed by the server: their rows leave the queue. */
-  ackedThrough?: number
+  /**
+   * Sent mutations up to this `seq` are executed by the server: their rows leave the queue. A function
+   * is called inside the rebase transaction, so what it reads is consistent with the drop.
+   */
+  ackedThrough?: number | (() => Promise<number>)
   /** Further `seq`s to take off the queue. */
   drop?: number[]
 }
@@ -119,7 +122,7 @@ async function restoreTruth(db: Dexie): Promise<void> {
 async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
   const outbox = deps.db.table('_outbox')
   const drop = new Set(o.drop ?? [])
-  const acked = o.ackedThrough ?? 0
+  const acked = typeof o.ackedThrough === 'function' ? await o.ackedThrough() : (o.ackedThrough ?? 0)
   const rows = (await outbox.toArray()) as OutboxRow[]
   const gone = new Set(rows.filter((row) => drop.has(row.seq) || (row.sent === true && row.seq <= acked)).map((row) => row.seq))
   if (gone.size > 0) await outbox.bulkDelete([...gone])

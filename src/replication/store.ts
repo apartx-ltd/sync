@@ -18,13 +18,16 @@ export type StreamState = StreamKey & {
   dirty?: boolean
   /** Some membership of the stream may be in doubt: checked once the stream is no longer live. */
   doubts?: boolean
+  /** The first `ackedThrough` of the last round that drained the stream: its docs include every mutation up to it. */
+  acked?: number
 }
 
 /**
  * The time and the lease duration that decide which streams are live; `tabId` names the instance that
- * applies a change, whose own fresh leases need no doubt.
+ * applies a change, whose own fresh leases need no doubt. `ackedThrough` (the round's first) is recorded
+ * as `acked` on every stream the change drains.
  */
-export type Clock = { now: number; lease: number; tabId?: string }
+export type Clock = { now: number; lease: number; tabId?: string; ackedThrough?: number }
 
 type StreamRow = StreamState & { key: string }
 
@@ -183,7 +186,20 @@ function resetRow(row: StreamRow): void {
   row.checkpoint = null
   row.gen += 1
   row.sweepPending = true
+  delete row.acked
   clearSuspects(row)
+}
+
+/**
+ * How far sent mutations may leave the queue: `ackedThrough`, but no further than any live, clean
+ * stream has drained since an ack (a stream never drained counts as 0). Otherwise a confirmed edit to a
+ * doc only such a stream holds would show its pre-mutation version until that stream is pulled.
+ */
+export async function ackedLimit(db: Dexie, ackedThrough: number, clock: Clock): Promise<number> {
+  const rows = (await db.table('_streams').toArray()) as StreamRow[]
+  return rows
+    .filter((row) => isLive(row, clock) && !row.dirty)
+    .reduce((limit, row) => Math.min(limit, row.acked ?? 0), ackedThrough)
 }
 
 export function markReset(db: Dexie, key: StreamKey): Promise<void> {
@@ -370,6 +386,7 @@ export async function applyResponse(
         clearSuspects(row)
       }
       row.lastPulledAt = Date.now()
+      if (clock.ackedThrough !== undefined) row.acked = clock.ackedThrough
       if (!row.sweepPending) continue
       await sweep(db, rows, key, row.gen, clock)
       row.sweepPending = false
