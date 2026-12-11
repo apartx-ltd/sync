@@ -45,7 +45,9 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   /**
    * How far behind now the checkpoint stays, to catch writes committed late. Default 10000. Must exceed the
    * largest clock skew between app servers plus the longest delay from stamping to commit; it applies to both
-   * `updatedAt` and the removal log's `at`.
+   * `updatedAt` and the removal log's `at`. It delays nothing: a pull sends every doc and removal visible
+   * now, and only the checkpoint a drained stream keeps stays this far behind, so the next round sends the
+   * newer ones again.
    */
   lagMs?: number
   now?(): number
@@ -71,7 +73,13 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
     requiredIndexes(): Document[]
   }
 
-type Checkpoint = { t: number; id: string; r: RemovalCursor; a: string }
+/**
+ * The incremental checkpoint. (`t`, `id`) and `r` are durable: they never pass the horizon (`now - lagMs`),
+ * so a write committed late with an older stamp is still read by the next round. Within one round the pages
+ * go on past the horizon from the volatile keysets `v` (docs) and `vr` (removal events), which a page that
+ * ends the stream never returns: the next round starts again from the durable position.
+ */
+type Checkpoint = { t: number; id: string; r: RemovalCursor; a: string; v?: { t: number; id: string }; vr?: RemovalCursor }
 
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
@@ -114,7 +122,12 @@ function decodeKey(v: unknown): KeyValue | undefined {
 function parseCheckpoint(v: unknown, fields: string[] | null): Checkpoint | SnapshotCheckpoint | null | 'invalid' {
   if (v === null || v === undefined) return null
   if (!isObject(v) || !isTime(v.t) || typeof v.a !== 'string' || !isRemovalCursor(v.r)) return 'invalid'
-  if (!('s' in v)) return typeof v.id === 'string' ? (v as Checkpoint) : 'invalid'
+  if (!('s' in v)) {
+    if (typeof v.id !== 'string') return 'invalid'
+    if (v.v !== undefined && !(isObject(v.v) && isTime(v.v.t) && typeof v.v.id === 'string')) return 'invalid'
+    if (v.vr !== undefined && !isRemovalCursor(v.vr)) return 'invalid'
+    return v as Checkpoint
+  }
   const keys = Object.keys(v)
   if (!fields || keys.length !== 4 || !Array.isArray(v.s) || v.s.length !== fields.length + 2) return 'invalid'
   const [access, ...rest] = v.s as unknown[]
@@ -132,6 +145,9 @@ const and = (...filters: Query[]): Query => {
   const parts = filters.filter((f) => Object.keys(f).length > 0)
   return parts.length === 0 ? {} : { $and: parts }
 }
+
+/** Later of two removal cursors. */
+const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
 
 /** Later of two (t, id) positions. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
@@ -406,7 +422,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const cp = parsed
       const cond = and(accessField ? { [accessField]: { $in: A } } : {}, scopeCond)
 
-      const filter = and(cond, cp ? after(cp.t, cp.id) : alive)
+      // Docs: from the volatile keyset when the round already paged past the horizon, else from the durable one.
+      const from = cp?.v ?? cp
+      const filter = and(cond, from ? after(from.t, from.id) : alive)
       const sort: Record<string, 1> = { [u]: 1, _id: 1 }
       // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
       const docs = snapshotFields
@@ -421,22 +439,32 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const times = page.map(timeOf)
       const lastTime = times.at(-1)
 
-      // The checkpoint never passes the horizon: docs beyond it are sent now and again until it passes them.
-      const prev = { t: cp?.t ?? 0, id: cp?.id ?? '' }
-      let pos = prev
-      if (lastTime !== undefined && lastTime <= horizon) pos = { t: lastTime, id: page[page.length - 1]._id }
-      if (lastTime !== undefined && lastTime > horizon) {
-        pos = later({ t: horizon, id: '' }, prev)
-        hasMore = false
+      // Everything visible is sent, past the horizon too. The durable position moves only up to the horizon,
+      // and only on a page read from it; past the horizon the round goes on from `v`.
+      let pos = { t: cp?.t ?? 0, id: cp?.id ?? '' }
+      let v = cp?.v
+      if (lastTime !== undefined) {
+        const last = { t: lastTime, id: String(page[page.length - 1]._id) }
+        if (v) v = last
+        else if (lastTime <= horizon) pos = last
+        else {
+          // Sorted by time: every doc up to the horizon after `pos` is in this page.
+          pos = later({ t: horizon, id: '' }, pos)
+          v = last
+        }
       }
 
       const changes = await toChanges(page, ctx)
 
+      // Removal events are read up to now; the durable cursor `r` stops at the horizon, `vr` goes on past it.
       let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
+      let vr = cp?.vr
       if (!hasMore && removals && accessField) {
-        const ev = await removals.read(collection.collectionName, A, { after: r, untilMs: horizon, limit: REMOVALS_PER_PULL })
-        r = ev.next ?? r
+        const ev = await removals.read(collection.collectionName, A, { after: vr ?? r, untilMs: at, limit: REMOVALS_PER_PULL })
         hasMore = ev.more
+        const next = ev.next ?? vr ?? r
+        if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
+        vr = next
         const sent = new Set(changes.map((c) => c.id))
         const ids = ev.ids.filter((id) => !sent.has(id))
         if (ids.length > 0) {
@@ -449,7 +477,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       }
       if (!hasMore && !(removals && accessField) && horizon > r.at) r = { at: horizon, id: MAX_ID }
 
-      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
+      // A page that ends the stream returns the durable position only: the next round reads again from it,
+      // which catches a write committed late with a stamp before the horizon.
+      if (!hasMore) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
+      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a, ...(v ? { v } : {}), ...(vr ? { vr } : {}) }, hasMore }
     },
 
     async *ids(ctx, { scope, memo }) {

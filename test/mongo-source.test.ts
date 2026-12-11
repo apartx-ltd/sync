@@ -418,7 +418,7 @@ describe('mongoSource', () => {
     expect(stages).not.toContain('SORT')
   })
 
-  it('never moves the checkpoint past the horizon, even when a page inside the lag window is full', async () => {
+  it('never moves the durable checkpoint past the horizon; a full page inside the lag window pages on past it', async () => {
     const { source, put, clock, collection } = await setup()
     await put(note('a'))
     await put(note('b'))
@@ -432,12 +432,19 @@ describe('mongoSource', () => {
     // the incremental phase starts at t0 = now - lag, before the writes: it re-reads them inside the lag window
     const first = await pull(source, snap2.checkpoint, 's1', ctx, 2)
     expect(ids(first.changes)).toEqual(['a', 'b'])
-    expect(first.hasMore).toBe(false)
-    expect((first.checkpoint as { t: number }).t).toBe(clock.now - LAG)
+    expect(first.hasMore).toBe(true)
+    expect(first.checkpoint).toMatchObject({ t: clock.now - LAG, v: { t: stampedAt, id: 'b' } })
+    // The page that ends the stream returns the durable position only.
+    const second = await pull(source, first.checkpoint, 's1', ctx, 2)
+    expect(ids(second.changes)).toEqual(['c'])
+    expect(second.hasMore).toBe(false)
+    expect(second.checkpoint).toMatchObject({ t: clock.now - LAG })
+    expect(second.checkpoint).not.toHaveProperty('v')
+    expect(second.checkpoint).not.toHaveProperty('vr')
     await collection.insertOne({ ...note('late'), updatedAt: new Date(stampedAt - 500) } as Document)
     clock.now += LAG
     const seen: string[] = []
-    let cp = first.checkpoint
+    let cp = second.checkpoint
     for (let i = 0; i < 5; i++) {
       const res = await pull(source, cp, 's1', ctx, 2)
       seen.push(...live(res.changes))
