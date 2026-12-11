@@ -243,3 +243,83 @@ describe('createSync write path', () => {
     }
   })
 })
+
+describe('createSync write path: confirmations found by the simulator', () => {
+  type Counter = { _id: string; scope: string; n: number }
+  const counters = defineCollection<Counter>({ name: 'counters', scope: true })
+  const counterMutations = {
+    bump: defineMutation<{ id: string }>({
+      name: 'bump',
+      async apply(tx, args) {
+        await tx.counters.updateAsync(args.id, { $inc: { n: 1 } })
+      },
+    }),
+  }
+
+  function counterSetup() {
+    const source = memorySource<Ctx, Counter>({ visible: (_ctx, scope, doc) => doc.scope === scope })
+    const docs = new Map<string, Counter>()
+    const put = (doc: Counter) => {
+      docs.set(doc._id, doc)
+      source.put(doc)
+    }
+    const server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.user,
+      sources: { counters: source },
+      journal: memoryJournal(),
+      onError: () => {},
+      mutations: {
+        async bump(_ctx, args) {
+          const doc = docs.get((args as { id: string }).id)
+          if (doc) put({ ...doc, n: doc.n + 1 })
+        },
+      },
+    })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = createSync({
+      name: uniqueName(),
+      collections: { counters },
+      mutations: counterMutations,
+      transport,
+      engine: mingoEngine(),
+      autoStart: false,
+    })
+    return { put, transport, sync }
+  }
+
+  /** Lets parked calls reach the gate. */
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
+
+  it('a push confirmed after its lost response rebases: a caught-up doc shows the effect once', async () => {
+    const { put, transport, sync } = counterSetup()
+    put({ _id: 'x', scope: 'a', n: 0 })
+    sync.scopes('counters').set(['a'])
+    await sync.pull()
+    await sync.mutate.bump({ id: 'x' })
+
+    // The push runs on the server, but its response is lost.
+    transport.hold()
+    const lost = sync.push().catch(() => {})
+    await tick()
+    await transport.release(transport.pending()[0].id, 'drop-response')
+    await lost
+
+    // A round drains with the server doc (n = 1) and acked = 1; the row looks unsent, so it is replayed on top.
+    const round = sync.pull().catch(() => {})
+    await tick()
+    await transport.release(transport.pending()[0].id, 'drop-request') // the push before the round
+    await tick()
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await round
+    expect((await sync.collections.counters.findOneAsync('x'))?.n).toBe(2)
+
+    // The repeated push is answered ok: the row is sent and its doc caught up, so the effect is not replayed.
+    const again = sync.push()
+    await tick()
+    await transport.release(transport.pending()[0].id, 'deliver')
+    await again
+    expect((await sync.outbox.list()).map((r) => r.sent)).toEqual([true])
+    expect((await sync.collections.counters.findOneAsync('x'))?.n).toBe(1)
+    await sync.close()
+  })
+})

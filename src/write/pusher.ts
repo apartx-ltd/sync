@@ -179,7 +179,9 @@ export async function pushQueue(ctx: PushContext): Promise<PushResult> {
         sent++
         continue
       }
-      await db.table('_outbox').update(row.seq, { sent: true })
+      // Rebased in the same transaction: a doc a stream already delivered with this row's effect must not
+      // keep the replay of it (the row may have run earlier, its answer lost).
+      await withTruth(db, write, ['_outbox'], () => db.table('_outbox').update(row.seq, { sent: true }))
       sent++
     }
   })
