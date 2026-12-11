@@ -143,7 +143,8 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
     try {
       await def.apply(tx, structuredClone(row.args))
     } catch (error) {
-      warnReplay(deps, row, error)
+      // A sent mutation may fail over server truth that already holds its effect (a delivered insert): expected.
+      if (!row.sent) warnReplay(deps, row, error)
       continue
     }
     // A sent mutation still queued is not replayed onto docs whose server version already holds its effect.

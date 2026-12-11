@@ -109,6 +109,18 @@ describe('rebase over server writes', () => {
     deps.db.close()
   })
 
+  it('a sent insert whose doc a stream already delivered replays without a warning', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const deps = await setup()
+    await enqueue(deps, 'add', { id: 'x', title: 'X' })
+    await markSent(deps.db, 1)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('x', { title: 'X' })]) }], defs, { ...clock, ackedThrough: 1 }, deps)
+    expect(await notes(deps.db)).toEqual([{ _id: 'x', title: 'X' }])
+    expect(await queued(deps.db)).toEqual([1])
+    expect(warn).not.toHaveBeenCalled()
+    deps.db.close()
+  })
+
   it('a stream reset keeps a locally created doc the server has not seen yet', async () => {
     const deps = await setup()
     await serve(deps, [doc('b', { title: 'B' })])
