@@ -308,3 +308,82 @@ describe('holdLock', () => {
     await vi.waitFor(() => expect(done).toBe(true))
   })
 })
+
+describe('a pull while a mutation of the client runs', () => {
+  it('ends quietly: no error, the round runs again once the push settles', async () => {
+    const source = memorySource<Ctx, Note>({ visible: () => true })
+    let open!: () => void
+    const running = new Promise<void>((r) => (open = r))
+    let started = false
+    const server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.user,
+      sources: { notes: source },
+      journal: memoryJournal(),
+      onError: () => {},
+      mutations: {
+        async 'notes/pay'() {
+          started = true
+          await running
+          source.put({ _id: 'paid', title: 'paid' })
+        },
+      },
+    })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = createSync({ name: uniqueName(), collections: { notes }, mutations, transport, engine: mingoEngine(), autoStart: false, pollInterval: 200_000 })
+    sync.start()
+    await vi.waitFor(() => expect(sync.status.current.lastSyncedAt).not.toBeNull())
+    const before = sync.status.current.lastSyncedAt
+    transport.hold()
+    // A scheduled round (a server signal) sends its pull; the online mutation's push starts its handler first.
+    transport.signal()
+    await vi.waitFor(() => expect(transport.pending().some((c) => c.op === 'pull')).toBe(true))
+    const paying = sync.mutate.pay({ amount: 7 })
+    await vi.waitFor(() => expect(transport.pending().some((c) => c.op === 'push')).toBe(true))
+    const release = (op: string) => transport.release(transport.pending().find((c) => c.op === op)!.id, 'deliver')
+    const pushed = release('push')
+    await vi.waitFor(() => expect(started).toBe(true))
+    await release('pull') // answered busy
+    await new Promise((r) => setTimeout(r, 20))
+    expect(sync.status.current.error).toBeNull()
+    expect(sync.status.current.syncing).toBe(false)
+    expect(sync.status.current.lastSyncedAt).toBe(before)
+    expect(await sync.collections.notes.findOneAsync('paid')).toBeUndefined()
+    open()
+    await pushed
+    await paying
+    // The round runs again after the push settles, without waiting for the poll.
+    await vi.waitFor(async () => {
+      for (const call of transport.pending()) await transport.release(call.id, 'deliver')
+      expect(await sync.collections.notes.findOneAsync('paid')).toBeDefined()
+    })
+    expect(sync.status.current.error).toBeNull()
+    expect(sync.status.current.lastSyncedAt).not.toBe(before)
+    await sync.close()
+  })
+
+  it('a manual pull that meets it resolves', async () => {
+    const source = memorySource<Ctx, Note>({ visible: () => true })
+    let open!: () => void
+    const running = new Promise<void>((r) => (open = r))
+    const journal = memoryJournal()
+    const server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.user,
+      sources: { notes: source },
+      journal,
+      onError: () => {},
+      mutations: { 'notes/pay': () => running },
+    })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = createSync({ name: uniqueName(), collections: { notes }, mutations, transport, engine: mingoEngine(), autoStart: false })
+    await sync.pull()
+    // Another instance of this client runs a mutation (its claim is in the journal).
+    const outbox = (await sync.outbox.list()) as unknown[]
+    expect(outbox).toEqual([])
+    const clientId = transport.calls[0].clientId
+    expect(await journal.begin(clientId, 'u1', 1)).toEqual({ state: 'run' })
+    await expect(sync.pull()).resolves.toBeUndefined()
+    expect(sync.status.current.error).toBeNull()
+    open()
+    await sync.close()
+  })
+})

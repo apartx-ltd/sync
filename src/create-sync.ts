@@ -82,7 +82,8 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   pending(collection: keyof C & string, id: string): Promise<boolean>
   /**
    * Sends the queue, then runs one round now (after the current one, if any); rejects when the transport
-   * fails or the queue is stuck. The round runs even when the queue is stuck.
+   * fails or the queue is stuck. The round runs even when the queue is stuck. While a mutation of this
+   * client runs on the server the round ends early and resolves; it runs again once that push settles.
    */
   pull(): Promise<void>
   resync(collection: keyof C & string): Promise<void>
@@ -322,9 +323,37 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     } catch (error) {
       // A round cut short by close() ends quietly; its writes were already stopped.
       if (closed) return
+      // A mutation of this client runs on the server: the round ends early, without an error, and runs again
+      // once this instance's push settles, or shortly when the push is another instance's.
+      if (error instanceof SyncError && error.code === 'busy') {
+        status.set({ syncing: false })
+        afterBusy()
+        return
+      }
       status.set({ syncing: false, error: errorValue(error) })
       throw error
     }
+  }
+
+  let sending = 0
+  let busyWaiting = false
+  let busyTimer: ReturnType<typeof setTimeout> | undefined
+
+  function afterBusy(): void {
+    busyWaiting = true
+    if (sending > 0 || busyTimer) return
+    busyTimer = setTimeout(() => {
+      busyTimer = undefined
+      retryAfterBusy()
+    }, 1000)
+  }
+
+  function retryAfterBusy(): void {
+    if (!busyWaiting || closed) return
+    busyWaiting = false
+    clearTimeout(busyTimer)
+    busyTimer = undefined
+    scheduler.kick()
   }
 
   /** Sends the queue; a stop short of empty comes back as `blocked` with its error. */
@@ -333,6 +362,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     const write = await opened
     const clientId = await id
     if (closed) return { sent: 0 }
+    sending++
     try {
       return await pushQueue({
         write,
@@ -345,6 +375,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     } finally {
       // Whichever tab sent them, the outcomes of this instance's online rows are on the rows by now.
       await settleWaiting(write.db).catch(() => {})
+      sending--
+      if (sending === 0) retryAfterBusy()
     }
   }
 
@@ -450,6 +482,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
 
   function stop(): void {
     scheduler.stop()
+    clearTimeout(busyTimer)
+    busyTimer = undefined
     clearTimeout(signalTimer)
     signalTimer = undefined
   }

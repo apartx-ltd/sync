@@ -92,7 +92,9 @@ added, and on `sync.pull()`. A round makes at most 1000 requests; a backlog bigg
 the next round, which a running scheduler starts at once, and `lastSyncedAt` is set when it is drained. Without a
 running scheduler (`autoStart: false`, or after `stop()`), `sync.pull()` resolves with the backlog unfinished and
 `lastSyncedAt` unchanged: call it again until `lastSyncedAt` moves. A round fails with `pull round did not
-converge` only when no stream's checkpoint moved in its last hundred requests. `sync.resync(name)` checks the local copy of a collection against the server and
+converge` only when no stream's checkpoint moved in its last hundred requests. While a mutation of this client
+runs on the server, the server answers pulls `busy`: the round ends early without an error (`lastSyncedAt`
+unchanged, `sync.pull()` resolves) and runs again once this instance's push settles, or after a second. `sync.resync(name)` checks the local copy of a collection against the server and
 refetches a stream that misses server docs; a lighter check also runs on its own about once a day per stream
 (`reconcileAfter`). Bumping a collection's `version` drops its local copy
 and refetches it. `sync.stop()` / `sync.start()` pause and resume the scheduler; `sync.close()` shuts down.
