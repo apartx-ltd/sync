@@ -393,12 +393,12 @@ describe('rebase in a round', () => {
     deps.db.close()
   })
 
-  it('a reset in a response clears the stream acked', async () => {
+  it('a reset in a response keeps the stream acked', async () => {
     const deps = await setup()
     await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([]) }], defs, { ...clock, ackedThrough: 3 }, deps)
     expect((await readStreams(deps.db, [s1]))[0].acked).toBe(3)
     await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([], { reset: true, hasMore: true }) }], defs, clock, deps)
-    expect((await readStreams(deps.db, [s1]))[0].acked).toBeUndefined()
+    expect((await readStreams(deps.db, [s1]))[0].acked).toBe(3)
     deps.db.close()
   })
 

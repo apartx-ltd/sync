@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineCollection, defineMutation } from '../src/define'
 import { createSync } from '../src/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
-import { SyncError, SyncRejected, type Transport } from '../src/protocol'
+import { SyncError, SyncRejected, type PullResponse, type Transport } from '../src/protocol'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
 import type { OutboxRow, RejectedRow } from '../src/write/overlay'
@@ -371,6 +371,67 @@ describe('createSync write path: confirmations found by the simulator', () => {
     for (const c of transport.pending()) await transport.release(c.id, 'deliver')
     await resync
     expect(await n()).toBe(2)
+    await sync.close()
+  })
+
+  it('a server reset keeps acked: a confirmed effect is not replayed before the stream drains again', async () => {
+    // A scripted server: one counter x in scope a; pushes apply once per seq.
+    let n = 0
+    const applied = new Set<number>()
+    const pushModes: ('ok' | 'lost' | 'fail')[] = ['lost', 'fail', 'ok', 'ok']
+    const x = () => ({ id: 'x', doc: { _id: 'x', scope: 'a', n } })
+    const pulls: (() => PullResponse)[] = [
+      () => ({ ackedThrough: 0, streams: [{ changes: [x()], checkpoint: 1, hasMore: false }] }),
+      () => ({ ackedThrough: 1, streams: [{ changes: [x()], checkpoint: 2, hasMore: false }] }),
+      // The server resets stream a; the first page of the pull from null does not drain it.
+      () => ({ ackedThrough: 1, streams: [{ changes: [], checkpoint: null, hasMore: true, reset: true }] }),
+    ]
+    const transport: Transport = {
+      async pull() {
+        const next = pulls.shift()
+        if (!next) throw new Error('network')
+        return next()
+      },
+      async push(req) {
+        const mode = pushModes.shift() ?? 'ok'
+        if (mode === 'fail') throw new Error('network')
+        if (!applied.has(req.seq)) {
+          applied.add(req.seq)
+          n += 1
+        }
+        if (mode === 'lost') throw new Error('network')
+        return { ok: true }
+      },
+    }
+    const sync = createSync({
+      name: uniqueName(),
+      collections: { counters },
+      mutations: counterMutations,
+      transport,
+      engine: mingoEngine(),
+      autoStart: false,
+    })
+    const shown = async () => (await sync.collections.counters.findOneAsync('x'))?.n
+    sync.scopes('counters').set(['a'])
+    await sync.pull()
+
+    // Bump #1 runs on the server but its response is lost; a round drains stream a (acked = 1) with the row
+    // unsent; the repeated push confirms it. The row stays queued and x is caught up.
+    await sync.mutate.bump({ id: 'x' })
+    await sync.push().catch(() => {})
+    await sync.pull().catch(() => {})
+    await sync.push()
+    expect(await shown()).toBe(1)
+
+    // The reset page is a rebase; the round's next page fails, so stream a does not drain again.
+    await sync.pull().catch(() => {})
+    expect(await shown()).toBe(1)
+
+    // A later rebase before the drain: bump #2 is confirmed (server n = 2).
+    await sync.mutate.bump({ id: 'x' })
+    await sync.push()
+    expect(n).toBe(2)
+    expect(await shown()).toBe(2)
     await sync.close()
   })
 

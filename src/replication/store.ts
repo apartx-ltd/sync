@@ -355,9 +355,9 @@ export async function applyResponse(
       if (entry.gen !== storedGen.get(id)) continue
       active.push(entry)
       if (!entry.response.reset) continue
+      // `acked` stays, as in `resetRow`: what the server delivers from now on still holds those effects.
       row.gen += 1
       row.sweepPending = true
-      delete row.acked
     }
 
     const upserted = new Map<string, Set<string>>()
