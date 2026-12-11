@@ -1,0 +1,362 @@
+import { describe, it, expect, vi } from 'vitest'
+import { createSyncServer, memoryJournal, type Journal, type Source, type SyncServerOptions } from '../src/server/index'
+import { memorySource } from '../src/server/memory-source'
+import { SyncError, SyncRejected, type PushRequest } from '../src/protocol'
+import { inProcessTransport } from './support/in-process-transport'
+
+type Ctx = { user: string | null }
+type Note = { _id: string; n: number }
+
+const identify = (ctx: Ctx) => ctx.user
+const u1: Ctx = { user: 'u1' }
+const u2: Ctx = { user: 'u2' }
+
+function setup(extra: Partial<SyncServerOptions<Ctx>> = {}) {
+  const calls: { ctx: Ctx; args: unknown }[] = []
+  const add = vi.fn(async (ctx: Ctx, args: unknown) => {
+    calls.push({ ctx, args })
+  })
+  const journal = memoryJournal()
+  const server = createSyncServer<Ctx>({
+    identify,
+    sources: { notes: memorySource<Ctx, Note>({ visible: () => true }) },
+    mutations: { add },
+    journal,
+    onError: () => {},
+    ...extra,
+  })
+  return { server, add, calls, journal }
+}
+
+const req = (seq: number, more: Partial<PushRequest> = {}): PushRequest => ({
+  clientId: 'c1',
+  seq,
+  name: 'add',
+  args: { title: 'a' },
+  ...more,
+})
+
+const acked = async (server: ReturnType<typeof setup>['server'], ctx: Ctx = u1, clientId = 'c1') =>
+  (await server.pull(ctx, { clientId, limit: 10, streams: [] })).ackedThrough
+
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => (resolve = r))
+  return { promise, resolve }
+}
+
+describe('server.push', () => {
+  it('requires a journal when mutations are given', () => {
+    expect(() =>
+      createSyncServer<Ctx>({ identify, sources: {}, mutations: { add: async () => {} } }),
+    ).toThrow(/journal/)
+  })
+
+  it('rejects an unauthenticated caller before touching the journal', async () => {
+    const { server, add, journal } = setup()
+    const begin = vi.spyOn(journal, 'begin')
+    await expect(server.push({ user: null }, req(1))).rejects.toMatchObject({ code: 'unauthorized' })
+    expect(begin).not.toHaveBeenCalled()
+    expect(add).not.toHaveBeenCalled()
+  })
+
+  it('rejects a malformed request as bad_request before touching the journal', async () => {
+    const { server, add, journal } = setup()
+    const begin = vi.spyOn(journal, 'begin')
+    const bad = (v: unknown) => v as PushRequest
+    for (const r of [
+      null,
+      [],
+      'x',
+      { seq: 1, name: 'add', args: null },
+      { ...req(1), clientId: '' },
+      { ...req(1), clientId: 7 },
+      { ...req(1), seq: 0 },
+      { ...req(1), seq: -1 },
+      { ...req(1), seq: 1.5 },
+      { ...req(1), seq: '1' },
+      { ...req(1), seq: Number.NaN },
+      { ...req(1), name: 3 },
+      { clientId: 'c1', seq: 1, args: null },
+    ]) {
+      await expect(server.push(u1, bad(r))).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(begin).not.toHaveBeenCalled()
+    expect(add).not.toHaveBeenCalled()
+  })
+
+  it('runs the handler with ctx and any JSON args and answers ok', async () => {
+    const { server, calls } = setup()
+    expect(await server.push(u1, req(1, { args: null }))).toEqual({ ok: true })
+    expect(await server.push(u1, req(2, { args: [1, 'two'] }))).toEqual({ ok: true })
+    expect(await server.push(u1, req(3, { args: 'x' }))).toEqual({ ok: true })
+    expect(calls).toEqual([
+      { ctx: u1, args: null },
+      { ctx: u1, args: [1, 'two'] },
+      { ctx: u1, args: 'x' },
+    ])
+  })
+
+  it('answers a repeat of a finished seq with its outcome and never runs the handler again', async () => {
+    const { server, add } = setup()
+    await server.push(u1, req(1))
+    expect(await server.push(u1, req(1))).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers ok for a finished seq whose outcome was evicted', async () => {
+    const { server, add } = setup({ journal: memoryJournal({ keep: 1 }) })
+    await server.push(u1, req(1))
+    await server.push(u1, req(2))
+    expect(await server.push(u1, req(1))).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses a client that belongs to another owner', async () => {
+    const { server, add } = setup()
+    await server.push(u1, req(1))
+    const err = await server.push(u2, req(2)).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'unauthorized', message: 'client belongs to another owner' })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers retry while the same seq is running', async () => {
+    const gate = deferred()
+    const add = vi.fn(async () => gate.promise)
+    const { server } = setup({ mutations: { add } })
+    const first = server.push(u1, req(1))
+    await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(1))
+    await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'retry' })
+    gate.resolve()
+    expect(await first).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels a seq that has not run without calling the handler, and repeats the cancellation', async () => {
+    const { server, add } = setup()
+    expect(await server.push(u1, req(1, { cancel: true }))).toEqual({ cancelled: true })
+    expect(add).not.toHaveBeenCalled()
+    expect(await acked(server)).toBe(1)
+    expect(await server.push(u1, req(1, { cancel: true }))).toEqual({ cancelled: true })
+    expect(await server.push(u1, req(1))).toEqual({ cancelled: true })
+    expect(add).not.toHaveBeenCalled()
+  })
+
+  it('a cancel of a seq that already ran answers its recorded outcome', async () => {
+    const { server, add } = setup()
+    await server.push(u1, req(1))
+    expect(await server.push(u1, req(1, { cancel: true }))).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects an unknown mutation for good and records it', async () => {
+    const { server, add } = setup()
+    const err = await server.push(u1, req(1, { name: 'nope' })).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncRejected)
+    expect((err as SyncRejected).reason).toMatchObject({ code: 'unknown_mutation' })
+    expect(typeof (err as SyncRejected).reason.message).toBe('string')
+    expect(await acked(server)).toBe(1)
+    const again = await server.push(u1, req(1, { name: 'nope' })).catch((e: unknown) => e)
+    expect((again as SyncRejected).reason).toEqual((err as SyncRejected).reason)
+    expect(add).not.toHaveBeenCalled()
+  })
+
+  it('does not treat inherited properties as mutation names', async () => {
+    const { server } = setup()
+    const err = await server.push(u1, req(1, { name: 'toString' })).catch((e: unknown) => e)
+    expect((err as SyncRejected).reason.code).toBe('unknown_mutation')
+  })
+
+  it('records a SyncRejected thrown by the handler with its reason and repeats it', async () => {
+    const add = vi.fn(async () => {
+      throw new SyncRejected({ code: 'too_long', message: 'title too long' })
+    })
+    const { server } = setup({ mutations: { add } })
+    const err = await server.push(u1, req(1)).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncRejected)
+    expect((err as SyncRejected).reason).toEqual({ code: 'too_long', message: 'title too long' })
+    const again = await server.push(u1, req(1)).catch((e: unknown) => e)
+    expect(again).toBeInstanceOf(SyncRejected)
+    expect((again as SyncRejected).reason).toEqual({ code: 'too_long', message: 'title too long' })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects any error classified as reject with code rejected and its message', async () => {
+    const add = vi.fn(async () => {
+      throw new Error('boom')
+    })
+    const classify = vi.fn(() => 'reject' as const)
+    const { server } = setup({ mutations: { add }, classify })
+    const err = await server.push(u1, req(1)).catch((e: unknown) => e)
+    expect((err as SyncRejected).reason).toEqual({ code: 'rejected', message: 'boom' })
+    expect(classify).toHaveBeenCalledWith(expect.objectContaining({ message: 'boom' }))
+    expect(await acked(server)).toBe(1)
+  })
+
+  it('classify may turn a SyncRejected into a retry', async () => {
+    const add = vi.fn(async () => {
+      throw new SyncRejected({ code: 'x', message: 'x' })
+    })
+    const { server } = setup({ mutations: { add }, classify: () => 'retry' })
+    await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'retry' })
+    expect(await acked(server)).toBe(0)
+  })
+
+  it('on retry releases the claim, reports the error and runs the handler again on a repeat', async () => {
+    const boom = new Error('db down')
+    let fail = true
+    const add = vi.fn(async () => {
+      if (fail) throw boom
+    })
+    const onError = vi.fn()
+    const { server } = setup({ mutations: { add }, onError })
+    const err = await server.push(u1, req(1)).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'retry' })
+    expect(onError).toHaveBeenCalledWith(boom, {})
+    expect(await acked(server)).toBe(0)
+    fail = false
+    expect(await server.push(u1, req(1))).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(2)
+    expect(await acked(server)).toBe(1)
+  })
+
+  it('without a journal push is not available', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: {} })
+    await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'not_available' })
+  })
+
+  it('with a journal and no mutations every name is unknown', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: {}, journal: memoryJournal() })
+    const err = await server.push(u1, req(1)).catch((e: unknown) => e)
+    expect((err as SyncRejected).reason.code).toBe('unknown_mutation')
+  })
+})
+
+describe('pull ackedThrough', () => {
+  it('is 0 without a journal', async () => {
+    const server = createSyncServer<Ctx>({ identify, sources: {} })
+    expect((await server.pull(u1, { clientId: 'c1', limit: 10, streams: [] })).ackedThrough).toBe(0)
+  })
+
+  it('grows after an accepted and after a rejected push, and is 0 for another owner or client', async () => {
+    const add = vi.fn(async (_ctx: Ctx, args: unknown) => {
+      if (args === 'bad') throw new SyncRejected({ code: 'bad', message: 'bad' })
+    })
+    const { server } = setup({ mutations: { add } })
+    expect(await acked(server)).toBe(0)
+    await server.push(u1, req(1))
+    expect(await acked(server)).toBe(1)
+    await server.push(u1, req(2, { args: 'bad' })).catch(() => {})
+    expect(await acked(server)).toBe(2)
+    expect(await acked(server, u2)).toBe(0)
+    expect(await acked(server, u1, 'c2')).toBe(0)
+  })
+
+  it('is read before any source is queried', async () => {
+    let server!: ReturnType<typeof setup>['server']
+    const source: Source<Ctx> = {
+      async pull(ctx, r) {
+        await server.push(ctx, req(2))
+        return { changes: [], checkpoint: r.checkpoint, hasMore: false }
+      },
+    }
+    ;({ server } = setup({ sources: { notes: source } }))
+    await server.push(u1, req(1))
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    const res = await server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })
+    expect(res.ackedThrough).toBe(1)
+    expect(await acked(server)).toBe(2)
+  })
+
+  it('a journal failure in pull is not hidden as a stream error', async () => {
+    const journal: Journal = { ...memoryJournal(), lastSeq: async () => Promise.reject(new Error('journal down')) }
+    const pull = vi.fn(async () => ({ changes: [], checkpoint: null, hasMore: false }))
+    const server = createSyncServer<Ctx>({ identify, sources: { notes: { pull } }, journal })
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    await expect(server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })).rejects.toThrow('journal down')
+    expect(pull).not.toHaveBeenCalled()
+  })
+})
+
+describe('inProcessTransport push and gates', () => {
+  it('pushes through the server and counts push calls', async () => {
+    const { server, add } = setup()
+    const t = inProcessTransport(server, u1)
+    expect(await t.push!(req(1))).toEqual({ ok: true })
+    expect(t.pushCalls).toHaveLength(1)
+    expect(add).toHaveBeenCalledTimes(1)
+    expect(t.sequence).toEqual(['push'])
+  })
+
+  it('passes a rejection through as SyncRejected', async () => {
+    const { server } = setup()
+    const t = inProcessTransport(server, u1)
+    const err = await t.push!(req(1, { name: 'nope' })).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncRejected)
+  })
+
+  it('parks every call after hold() and lists them in arrival order', async () => {
+    const { server, add } = setup()
+    const t = inProcessTransport(server, u1)
+    t.hold()
+    const pulled = t.pull({ clientId: 'c1', limit: 10, streams: [] })
+    const pushed = t.push!(req(1))
+    const digested = t.digest!({ collection: 'notes', scope: null, want: 'total' })
+    await Promise.resolve()
+    const parked = t.pending()
+    expect(parked.map((p) => p.op)).toEqual(['pull', 'push', 'digest'])
+    expect(parked[0]!.id).toBeLessThan(parked[1]!.id)
+    expect(parked[1]!.id).toBeLessThan(parked[2]!.id)
+    expect(add).not.toHaveBeenCalled()
+
+    await t.release(parked[1]!.id, 'deliver')
+    expect(await pushed).toEqual({ ok: true })
+    expect(t.pending().map((p) => p.op)).toEqual(['pull', 'digest'])
+    await t.release(parked[0]!.id, 'deliver')
+    expect((await pulled).ackedThrough).toBe(1)
+    await t.release(parked[2]!.id, 'deliver')
+    expect((await digested).total.count).toBe(0)
+    expect(t.pending()).toEqual([])
+  })
+
+  it('drop-request does not execute, drop-response executes, both throw network', async () => {
+    const { server, add } = setup()
+    const t = inProcessTransport(server, u1)
+    t.hold()
+    const lost = t.push!(req(1))
+    const [a] = t.pending()
+    await t.release(a!.id, 'drop-request')
+    await expect(lost).rejects.toThrow('network')
+    expect(add).not.toHaveBeenCalled()
+
+    const unanswered = t.push!(req(1))
+    const [b] = t.pending()
+    await t.release(b!.id, 'drop-response')
+    await expect(unanswered).rejects.toThrow('network')
+    expect(add).toHaveBeenCalledTimes(1)
+
+    const repeat = t.push!(req(1))
+    const [c] = t.pending()
+    expect(c!.id).toBeGreaterThan(b!.id)
+    await t.release(c!.id, 'deliver')
+    expect(await repeat).toEqual({ ok: true })
+    expect(add).toHaveBeenCalledTimes(1)
+  })
+
+  it('delivers a server error of a released call to the caller', async () => {
+    const { server } = setup()
+    const t = inProcessTransport(server, { user: null })
+    t.hold()
+    const p = t.push!(req(1))
+    await t.release(t.pending()[0]!.id, 'deliver')
+    await expect(p).rejects.toMatchObject({ code: 'unauthorized' })
+  })
+
+  it('release of an unknown id throws', async () => {
+    const { server } = setup()
+    const t = inProcessTransport(server, u1)
+    await expect(t.release(42, 'deliver')).rejects.toThrow()
+  })
+})

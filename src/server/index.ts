@@ -1,10 +1,15 @@
 import { bucketOf, digestIds } from '../digest'
+import type { Journal, Outcome } from './journal'
 import {
   SyncError,
+  SyncRejected,
   type DigestRequest,
   type DigestResponse,
   type PullRequest,
   type PullResponse,
+  type PushRequest,
+  type PushResponse,
+  type Reason,
   type StreamRequest,
   type StreamResponse,
 } from '../protocol'
@@ -40,11 +45,19 @@ export interface SyncServerOptions<Ctx> {
   signal?(event: { collection: string; keys?: string[] }): void
   /** Receives errors that are hidden from the client as `internal`. Default: `console.error`. */
   onError?(error: unknown, info: { collection?: string }): void
+  /** Handlers of client mutations by name. A handler that writes through `tracked()` signals by itself. */
+  mutations?: Record<string, (ctx: Ctx, args: unknown) => Promise<void>>
+  /** Record of executed mutations; required when `mutations` is given. Enables `ackedThrough` in pull. */
+  journal?: Journal
+  /** How a handler error ends: `reject` for good, or `retry` later. Default: `SyncRejected` rejects, anything else retries. */
+  classify?(error: unknown): 'reject' | 'retry'
 }
 
 export interface SyncServer<Ctx> {
   pull(ctx: Ctx, req: PullRequest): Promise<PullResponse>
   digest(ctx: Ctx, req: DigestRequest): Promise<DigestResponse>
+  /** Runs one client mutation at most once per recorded outcome. Throws `SyncRejected` when it is rejected for good. */
+  push(ctx: Ctx, req: PushRequest): Promise<PushResponse>
   changed(collection: string, keys?: string[]): void
 }
 
@@ -71,6 +84,22 @@ function validateDigest(req: unknown): void {
   throw new SyncError('bad_request', 'malformed want')
 }
 
+function validatePush(req: unknown): void {
+  if (!isObject(req)) throw new SyncError('bad_request', 'push request must be an object')
+  if (typeof req.clientId !== 'string' || req.clientId === '') throw new SyncError('bad_request', 'clientId must be a non-empty string')
+  if (!Number.isInteger(req.seq) || (req.seq as number) < 1) throw new SyncError('bad_request', 'seq must be an integer >= 1')
+  if (typeof req.name !== 'string') throw new SyncError('bad_request', 'name must be a string')
+}
+
+const defaultClassify = (error: unknown): 'reject' | 'retry' => (error instanceof SyncRejected ? 'reject' : 'retry')
+
+/** The response a finished mutation's outcome stands for; an evicted outcome (null) was accepted or is moot. */
+function answer(outcome: Outcome | null): PushResponse {
+  if (outcome === null || 'ok' in outcome) return { ok: true }
+  if ('cancelled' in outcome) return { cancelled: true }
+  throw new SyncRejected(outcome.rejected)
+}
+
 /** A stateless sync server: routes each stream of a request to its collection's source. */
 export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServer<Ctx> {
   const maxStreams = options.limits?.streams ?? 500
@@ -78,9 +107,16 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   const perRequest = options.limits?.perRequest ?? 5000
 
   const onError = options.onError ?? ((error: unknown) => console.error(error))
+  const { journal } = options
+  const mutations = options.mutations ?? {}
+  const classify = options.classify ?? defaultClassify
+  if (options.mutations && !journal) throw new Error('createSyncServer: mutations need a journal')
 
-  async function authorize(ctx: Ctx): Promise<void> {
-    if ((await options.identify(ctx)) == null) throw new SyncError('unauthorized')
+  /** The caller's owner id; unauthenticated callers are refused. */
+  async function authorize(ctx: Ctx): Promise<string> {
+    const owner = await options.identify(ctx)
+    if (owner == null) throw new SyncError('unauthorized')
+    return owner
   }
 
   /** SyncErrors reach the client as they are; anything else is reported and hidden as `internal`. */
@@ -108,7 +144,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
 
   return {
     async pull(ctx, req) {
-      await authorize(ctx)
+      const owner = await authorize(ctx)
       validatePull(req)
       if (req.streams.length > maxStreams) {
         throw new SyncError('limit_exceeded', `at most ${maxStreams} streams per request`)
@@ -116,6 +152,8 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (!Number.isInteger(req.limit) || req.limit <= 0) {
         throw new SyncError('bad_request', 'limit must be a positive integer')
       }
+      // Read before any source: a mutation finished while sources run may not be visible in their changes yet.
+      const ackedThrough = journal ? await journal.lastSeq(req.clientId, owner) : 0
       const memo = {}
       const limit = Math.min(req.limit, perStream)
       const streams: StreamResponse[] = []
@@ -130,7 +168,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         for (const r of results) delivered += r.changes.length
         streams.push(...results)
       }
-      return { ackedThrough: 0, streams }
+      return { ackedThrough, streams }
     },
 
     async digest(ctx, req) {
@@ -154,6 +192,46 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       }
       for (const id of ids) byBucket[bucketOf(id)]?.push(id)
       return { total, ids: byBucket }
+    },
+
+    async push(ctx, req) {
+      const owner = await authorize(ctx)
+      validatePush(req)
+      if (!journal) throw new SyncError('not_available', 'this server accepts no mutations')
+      const { clientId, seq, name } = req
+      const begin = await journal.begin(clientId, owner, seq)
+      if (begin.state === 'foreign') throw new SyncError('unauthorized', 'client belongs to another owner')
+      if (begin.state === 'busy') throw new SyncError('retry')
+      if (begin.state === 'done') return answer(begin.outcome)
+
+      if (req.cancel === true) {
+        await journal.finish(clientId, seq, { cancelled: true })
+        return { cancelled: true }
+      }
+      const handler = Object.hasOwn(mutations, name) ? mutations[name] : undefined
+      if (!handler) {
+        const reason: Reason = { code: 'unknown_mutation', message: `unknown mutation: ${name}` }
+        await journal.finish(clientId, seq, { rejected: reason })
+        throw new SyncRejected(reason)
+      }
+      try {
+        await handler(ctx, req.args)
+      } catch (err) {
+        if (classify(err) === 'reject') {
+          const reason: Reason =
+            err instanceof SyncRejected
+              ? err.reason
+              : { code: 'rejected', message: err instanceof Error ? err.message : String(err) }
+          await journal.finish(clientId, seq, { rejected: reason })
+          throw new SyncRejected(reason)
+        }
+        await journal.release(clientId, seq)
+        onError(err, {})
+        throw new SyncError('retry')
+      }
+      await journal.finish(clientId, seq, { ok: true })
+      // No signal here: handlers that write through `tracked()` signal their collections themselves.
+      return { ok: true }
     },
 
     changed(collection, keys) {
