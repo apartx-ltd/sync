@@ -18,7 +18,7 @@ export function canon(value: unknown): string {
 // The domain: notes owned by a user, each in one scope
 
 export type Note = Doc & { owner: string; scope: string; title: string; n: number }
-export type Ctx = { owner: string; god?: true; clientId?: string; seq?: number }
+export type Ctx = { owner: string; god?: true }
 
 export const SCOPES = ['a', 'b', 'c']
 export const LEASE = 400_000
@@ -107,6 +107,16 @@ export function serverEffect(docs: Map<string, Note>, owner: string, name: strin
     default:
       serverCrud(docs, owner, name, a)
   }
+}
+
+/**
+ * What an online mutation's handler answers, from the docs as its effect left them: depends on the `seq`, on the
+ * doc and on the server clock, so running the handler again would answer differently. `undefined`: no result.
+ */
+export function serverResult(docs: Map<string, Note>, owner: string, name: string, a: Args, at: { seq: number; now: number }): unknown {
+  if (name !== 'claim') return undefined
+  const d = docs.get(a.id)
+  return { seq: at.seq, owner, n: d && d.owner === owner ? d.n : null, at: new Date(at.now) }
 }
 
 /** memorySource's CRUD rules, as a model: what an `ok` CRUD outcome must have done. */

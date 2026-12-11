@@ -22,10 +22,11 @@ export type OutboxRow = {
 }
 
 /**
- * How an online row ended: run, rejected for good, unknown (the push stopped at it; a cancel follows),
- * or not sent because the network went away before its turn.
+ * How an online row ended: run (with the server's `result` when it sent one, or `tooLarge` when the
+ * result was not stored), rejected for good, unknown (the push stopped at it; a cancel follows), or not
+ * sent because the network went away before its turn.
  */
-export type OnlineOutcome = { ok: true } | { rejected: Reason } | { unknown: true } | { offline: true }
+export type OnlineOutcome = { ok: true; result?: unknown; tooLarge?: true } | { rejected: Reason } | { unknown: true } | { offline: true }
 export type RejectedRow = OutboxRow & { reason: Reason; rejectedAt: number }
 
 export type WriteDeps = {

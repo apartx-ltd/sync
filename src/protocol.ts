@@ -25,8 +25,9 @@ export type DigestResponse = {
 }
 export type Signal = { collection?: string }
 
-export type PushRequest = { clientId: string; seq: number; name: string; args: unknown; cancel?: true }
-export type PushResponse = { ok: true } | { cancelled: true }
+export type PushRequest = { clientId: string; seq: number; name: string; args: unknown; cancel?: true; online?: true }
+/** `tooLarge`: the result was not stored: longer than `limits.result` or not encodable. */
+export type PushResponse = { ok: true; result?: unknown; tooLarge?: true } | { cancelled: true }
 export type Reason = { code: string; message: string }
 
 /** Thrown by a transport's `push` when the server rejects a mutation for good. */
@@ -58,6 +59,7 @@ export type SyncErrorCode =
   | 'busy'
   | 'offline'
   | 'outcome_unknown'
+  | 'result_too_large'
   | 'internal'
 
 export class SyncError extends Error {

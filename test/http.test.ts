@@ -231,6 +231,21 @@ describe('http', () => {
   })
 
   describe('push end to end', () => {
+    it('carries a push result with a Date over HTTP', async () => {
+      const server = createSyncServer<Ctx>({
+        identify: (c) => c.user,
+        sources: {},
+        journal: memoryJournal(),
+        mutations: { stamp: async () => ({ at: new Date(7) }) },
+        onError: () => {},
+      })
+      const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }), onError: () => {} })
+      const t = httpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+      const res = (await t.push!({ clientId: 'c', seq: 1, name: 'stamp', args: {}, online: true })) as { result: { at: Date } }
+      expect(res.result.at).toBeInstanceOf(Date)
+      expect(res.result.at.getTime()).toBe(7)
+    })
+
     it('runs real mutations behind fetchHandler and httpTransport', async () => {
       const notes = memorySource<Ctx, Note>({ visible: () => true })
       const calls = { good: 0, bad: 0, flaky: 0, cancelled: 0 }

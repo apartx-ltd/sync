@@ -114,7 +114,8 @@ function cancelDone(write: WriteDeps, seq: number): Promise<unknown> {
  * server errors is rejected as `server_error`. Network failures and `unauthorized` leave the row as it is.
  *
  * Online rows never reach `_rejected` and are never settled here: their end is written onto the row as
- * `outcome` for the owning instance to read, whichever tab sent them. A stop at an online head makes it a
+ * `outcome` for the owning instance to read, whichever tab sent them. An online row goes with
+ * `online: true`; the `result` or `tooLarge` of its answer is kept in the outcome. A stop at an online head makes it a
  * cancel with an unknown outcome; a `network` or `unauthorized` stop marks the online rows behind it
  * `offline` (they were never sent). A cancel row goes with `cancel: true`, is retried without a limit and
  * loses its cancel on any answer. Orphaned online rows are claimed first (see `claimOrphans`).
@@ -136,7 +137,13 @@ export async function pushQueue(ctx: PushContext): Promise<PushResult> {
       let answer: PushResponse
       try {
         answer = await timed(
-          push({ clientId: ctx.clientId, seq: row.seq, name: row.name, args: row.args, ...(row.cancel ? { cancel: true as const } : {}) }),
+          push({
+            clientId: ctx.clientId,
+            seq: row.seq,
+            name: row.name,
+            args: row.args,
+            ...(row.cancel ? { cancel: true as const } : row.online ? { online: true as const } : {}),
+          }),
           ctx.requestTimeout,
         )
       } catch (error) {
@@ -175,7 +182,7 @@ export async function pushQueue(ctx: PushContext): Promise<PushResult> {
         continue
       }
       if (row.online) {
-        await record(write, row, { ok: true })
+        await record(write, row, answer.tooLarge ? { ok: true, tooLarge: true } : 'result' in answer ? { ok: true, result: answer.result } : { ok: true })
         sent++
         continue
       }

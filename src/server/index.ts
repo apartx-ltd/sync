@@ -1,4 +1,5 @@
 import { bucketOf, digestIds } from '../digest'
+import { decode, encode } from '../wire'
 import { crudHandlers } from './crud'
 import type { Journal, Outcome } from './journal'
 import {
@@ -70,17 +71,23 @@ export interface WriteOptions {
   signal?(keys?: string[]): void
 }
 
+/** Identifies one push; stable across retries, so a handler may use it as an idempotency key. */
+export type PushInfo = { clientId: string; seq: number }
+
+/** A client mutation's handler. Its resolved value is returned to the caller of an online mutation. */
+export type MutationHandler<Ctx> = (ctx: Ctx, args: unknown, info: PushInfo) => Promise<unknown>
+
 export interface SyncServerOptions<Ctx> {
   /** The caller's identity, or null when unauthenticated (undefined is treated as null). */
   identify(ctx: Ctx): string | null | Promise<string | null>
   sources: Record<string, Source<Ctx>>
-  /** Defaults: 500 streams per request, 500 changes per stream, 5000 changes per request. */
-  limits?: { streams?: number; perStream?: number; perRequest?: number }
+  /** Defaults: 500 streams per request, 500 changes per stream, 5000 changes per request, 16384 characters of an encoded online result. */
+  limits?: { streams?: number; perStream?: number; perRequest?: number; result?: number }
   signal?(event: { collection: string; keys?: string[] }): void
   /** Receives errors that are hidden from the client as `internal`. Default: `console.error`. */
   onError?(error: unknown, info: { collection?: string }): void
   /** Handlers of client mutations by name. A handler that writes through `tracked()` signals by itself. */
-  mutations?: Record<string, (ctx: Ctx, args: unknown) => Promise<void>>
+  mutations?: Record<string, MutationHandler<Ctx>>
   /** Record of executed mutations; required when `mutations` is given. Enables `ackedThrough` in pull. */
   journal?: Journal
   /** How a handler error ends: `reject` for good, or `retry` later. Default: `SyncRejected` rejects, anything else retries. */
@@ -123,13 +130,18 @@ function validatePush(req: unknown): void {
   if (typeof req.clientId !== 'string' || req.clientId === '') throw new SyncError('bad_request', 'clientId must be a non-empty string')
   if (!Number.isInteger(req.seq) || (req.seq as number) < 1) throw new SyncError('bad_request', 'seq must be an integer >= 1')
   if (typeof req.name !== 'string') throw new SyncError('bad_request', 'name must be a string')
+  if (req.online !== undefined && req.online !== true) throw new SyncError('bad_request', 'online must be true when given')
 }
 
 const defaultClassify = (error: unknown): 'reject' | 'retry' => (error instanceof SyncRejected ? 'reject' : 'retry')
 
 /** The response a finished mutation's outcome stands for; an evicted outcome (null) was accepted or is moot. */
 function answer(outcome: Outcome | null): PushResponse {
-  if (outcome === null || 'ok' in outcome) return { ok: true }
+  if (outcome === null) return { ok: true }
+  if ('ok' in outcome) {
+    if (outcome.tooLarge) return { ok: true, tooLarge: true }
+    return outcome.result === undefined ? { ok: true } : { ok: true, result: decode(outcome.result) }
+  }
   if ('cancelled' in outcome) return { cancelled: true }
   throw new SyncRejected(outcome.rejected)
 }
@@ -139,6 +151,8 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   const maxStreams = options.limits?.streams ?? 500
   const perStream = options.limits?.perStream ?? 500
   const perRequest = options.limits?.perRequest ?? 5000
+  const maxResult = options.limits?.result ?? 16_384
+  if (!Number.isInteger(maxResult) || maxResult < 1) throw new Error('createSyncServer: limits.result must be a positive integer')
 
   const onError = options.onError ?? ((error: unknown) => console.error(error))
   const { journal } = options
@@ -146,7 +160,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   if (options.mutations && !journal) throw new Error('createSyncServer: mutations need a journal')
   const changed = (collection: string, keys?: string[]) => options.signal?.(keys ? { collection, keys } : { collection })
   // A user mutation named like a built-in CRUD one wins: it is spread last.
-  const mutations: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {
+  const mutations: Record<string, MutationHandler<Ctx>> = {
     ...crudHandlers(options.sources, changed),
     ...options.mutations,
   }
@@ -280,8 +294,9 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         await journal.finish(clientId, seq, { rejected: reason })
         throw new SyncRejected(reason)
       }
+      let value: unknown
       try {
-        await handler(ctx, req.args)
+        value = await handler(ctx, req.args, { clientId, seq })
       } catch (err) {
         // A classify that throws is no verdict: the claim must not stay held, so it counts as a retry.
         let verdict: 'reject' | 'retry' = 'retry'
@@ -302,9 +317,39 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
         onError(err, {})
         throw new SyncError('retry')
       }
-      await journal.finish(clientId, seq, { ok: true })
+      // Only an online push has a caller waiting for the value; `undefined` means no result.
+      let outcome: Outcome = { ok: true }
+      if (req.online === true && value !== undefined) {
+        let encoded: unknown
+        let failure: unknown
+        try {
+          encoded = encode(value)
+        } catch (err) {
+          failure = err
+        }
+        if (typeof encoded !== 'string') {
+          // The effect stands: record it as done and tell the caller the value is missing.
+          outcome = { ok: true, tooLarge: true }
+          onError(new Error(`result of ${name} could not be encoded`, { cause: failure }), {})
+        } else if (encoded.length > maxResult) {
+          outcome = { ok: true, tooLarge: true }
+          onError(new Error(`result of ${name} is longer than ${maxResult}`), {})
+        } else {
+          outcome = { ok: true, result: encoded }
+        }
+      }
+      try {
+        await journal.finish(clientId, seq, outcome)
+      } catch (err) {
+        // The effect stands; a journal that cannot store the result (a document size limit) records it as
+        // done without the value. A second failure propagates as any other journal failure.
+        if (!('result' in outcome)) throw err
+        onError(err, {})
+        outcome = { ok: true, tooLarge: true }
+        await journal.finish(clientId, seq, outcome)
+      }
       // No signal here: handlers that write through `tracked()` signal their collections themselves.
-      return { ok: true }
+      return answer(outcome)
     },
 
     changed,

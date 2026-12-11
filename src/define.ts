@@ -51,7 +51,8 @@ export interface TxCollection<T extends Doc = Doc> {
 
 export type MutationTx = Record<string, TxCollection>
 
-export interface MutationDef<A = unknown> {
+/** `R`: what the server handler of an online mutation resolves with; only typing, never checked. */
+export interface MutationDef<A = unknown, R = void> {
   /** Non-empty, no whitespace; `a/b/c` is fine. Names ending in /insert, /update, /remove are reserved for CRUD. */
   name: string
   /** Optimistic local effect, replayed over server truth while the mutation is queued. */
@@ -59,6 +60,19 @@ export interface MutationDef<A = unknown> {
   online?: true
 }
 
+/** An online mutation; `__result` only carries the type of its result. */
+export type OnlineMutationDef<A, R> = MutationDef<A, R> & { online: true; readonly __result?: R }
+
+/** The result an online mutation resolves with; `never` for a queued one. */
+export type ResultOf<D> = D extends OnlineMutationDef<any, infer R> ? R : never
+
+/** A queued mutation: `online` is known to be absent. */
+export type QueuedMutationDef<A> = MutationDef<A> & { online?: undefined }
+
+export function defineMutation<A, R = void>(def: MutationDef<A, R> & { online: true }): OnlineMutationDef<A, R>
+export function defineMutation<A>(def: QueuedMutationDef<A>): QueuedMutationDef<A>
+/** A def whose `online` is not known at compile time stays undetermined: `mutate` resolves with a union. */
+export function defineMutation<A>(def: MutationDef<A>): MutationDef<A>
 export function defineMutation<A>(def: MutationDef<A>): MutationDef<A> {
   if (!def.name || /\s/.test(def.name)) {
     throw new SyncError('bad_request', `Invalid mutation name: "${def.name}"`)

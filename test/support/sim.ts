@@ -9,14 +9,16 @@
  * fake-indexeddb schedules, and every clock is a simulated one.
  */
 import { appendFileSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import Dexie from 'dexie'
 import type { Collection, Db, Filter } from 'mongodb'
 import { createSync, type Sync } from '../../src/create-sync'
 import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
-import { createSyncServer, memoryJournal, type Journal, type Outcome, type Source, type SyncServer } from '../../src/server/index'
+import { createSyncServer, memoryJournal, type Journal, type MutationHandler, type Outcome, type Source, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
-import { mongoJournal, mongoRemovals, mongoSource, tracked, type MongoSource } from '../../src/server-mongo/index'
+import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource } from '../../src/server-mongo/index'
+import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
 import {
   LEASE,
@@ -29,6 +31,7 @@ import {
   notesDef,
   replayModel,
   serverEffect,
+  serverResult,
   type Args,
   type Ctx,
   type Note,
@@ -50,9 +53,12 @@ export type SimOptions = {
    * - `future-ack`: the first pull response of a round carries a future `ackedThrough` (the client's highest queued seq);
    * - `stale-ack`: a pull response carries the pages as of its request but the `ackedThrough` as of its answer;
    * - `skip-handler`: the server records `ok` for a push without running its handler;
-   * - `under-ack`: pull responses carry `ackedThrough - 1`, so a delivered effect is replayed again.
+   * - `under-ack`: pull responses carry `ackedThrough - 1`, so a delivered effect is replayed again;
+   * - `fresh-result`: an online push whose `seq` is recorded `ok` (checked once the server answered, since the client
+   *   never repeats an online push: a stopped one becomes a cancel) answers what running the handler again would
+   *   answer, not the recorded result.
    */
-  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack'
+  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack' | 'fresh-result'
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -138,7 +144,8 @@ type Client = {
   maxSeq: number
   /** Seqs that must end as `ok` in the journal or as a row in `_rejected`. */
   obligations: Set<number>
-  online: { seq: number; result: 'pending' | 'ok' | 'rejected' | 'unknown' | 'closed' | 'offline' | 'other'; detail?: string }[]
+  /** `value`: what an `ok` call resolved with (its `result`), for Q6. */
+  online: { seq: number; result: 'pending' | 'ok' | 'rejected' | 'unknown' | 'closed' | 'offline' | 'other'; detail?: string; value?: unknown }[]
   last: Snapshot | null
   /** The R6b limits (value → where it comes from) the library may have last rebased with; see `checkStep`. */
   candidates: Map<number, string> | null
@@ -241,9 +248,10 @@ type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource
 
 /**
  * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1 }`, the removal log,
- * `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through `tracked()`; `raw` bypasses it.
+ * `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through `tracked()`, or through `writeHooks`
+ * around driver calls when `hooked()` says so; `raw` bypasses both.
  */
-function mongoBackend(db: Db, clock: { t: number }): MongoBackend {
+function mongoBackend(db: Db, clock: { t: number }, hooked: () => boolean): MongoBackend {
   const raw = db.collection<StoredNote>('notes')
   const removals = mongoRemovals(db, { now: () => clock.t })
   const source = mongoSource<Ctx, Note>({
@@ -281,11 +289,31 @@ function mongoBackend(db: Db, clock: { t: number }): MongoBackend {
       return docs
     },
     async put(doc) {
-      const w = tracked(source)
       const { _id, ...rest } = doc
+      if (hooked()) {
+        // An application's own write layer: driver calls on `raw`, with the `tracked()` rules as hooks around them.
+        const hooks = writeHooks(source)
+        const before = await raw.findOne(byId(_id), { projection: hooks.projection })
+        if (!before) {
+          const stamped = hooks.insert(doc)
+          await raw.insertOne(stamped as StoredNote)
+          hooks.inserted(stamped)
+          return
+        }
+        const after = await raw.findOneAndUpdate(byId(_id), hooks.update({ $set: rest }), { projection: hooks.projection, returnDocument: 'after' })
+        await hooks.updated([before as Note], after ? [after as Note] : [])
+        return
+      }
+      const w = tracked(source)
       if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
     },
     async remove(id) {
+      if (hooked()) {
+        const hooks = writeHooks(source)
+        const gone = await raw.findOneAndDelete(byId(id), { projection: hooks.projection })
+        if (gone) await hooks.removed([gone as Note])
+        return
+      }
       await tracked(source).deleteOne(byId(id))
     },
     async version() {
@@ -355,7 +383,7 @@ class Simulation {
   requests = new Map<string, { owner: string; name: string; args: Args }>()
   calls = new Map<string, number>()
   successes = new Map<string, number>()
-  handlers: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {}
+  handlers: Record<string, MutationHandler<Ctx>> = {}
   server!: SyncServer<Ctx>
   simServer!: SyncServer<Ctx>
 
@@ -367,7 +395,11 @@ class Simulation {
     this.rand = mulberry32(o.seed)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
-      this.mongo = mongoBackend(o.mongo!(), this.serverClock)
+      this.mongo = mongoBackend(o.mongo!(), this.serverClock, () => {
+        if (!this.chance(0.5)) return false
+        this.count('hookedWrite')
+        return true
+      })
       this.backend = this.mongo
     } else this.backend = memoryBackend(this.serverClock)
     this.inner = this.backend.journal
@@ -455,20 +487,21 @@ class Simulation {
       },
     }
     const crud = crudHandlers<Ctx>({ notes: this.source }, () => {})
-    const own: Record<string, (ctx: Ctx, args: unknown) => Promise<void>> = {}
+    const own: Record<string, MutationHandler<Ctx>> = {}
     for (const name of ['rename', 'bump', 'add', 'drop', 'move', 'strict', 'claim']) {
-      own[name] = async (ctx, args) => {
+      own[name] = async (ctx, args, info) => {
         const docs = await this.serverDocs()
         const before = new Map(docs)
         serverEffect(docs, ctx.owner, name, args as Args)
         if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `handler ${name} ${canon(args)} ${canon(ctx)} → ${canon(docs.get((args as Args).id))} before ${canon(before.get((args as Args).id))}\n`)
         for (const [id, doc] of docs) if (canon(before.get(id)) !== canon(doc)) await this.backend.put(doc)
         for (const id of before.keys()) if (!docs.has(id)) await this.backend.remove(id)
+        return serverResult(docs, ctx.owner, name, args as Args, { seq: info.seq, now: this.serverClock.t })
       }
     }
     for (const [name, handler] of Object.entries({ ...crud, ...own })) {
-      this.handlers[name] = async (ctx, args) => {
-        const key = `${ctx.clientId}:${ctx.seq}`
+      this.handlers[name] = async (ctx, args, info) => {
+        const key = `${info.clientId}:${info.seq}`
         this.calls.set(key, (this.calls.get(key) ?? 0) + 1)
         if (this.failNextHandler) {
           this.failNextHandler = false
@@ -483,14 +516,16 @@ class Simulation {
         this.skewNextHandler = false
         if (skew) this.count('skewedHandler')
         this.serverClock.t -= skew
+        let result: unknown
         try {
-          await handler(ctx, args)
+          result = await handler(ctx, args, info)
         } finally {
           this.serverClock.t += skew
           this.recordDiff(before, await this.serverDocs())
         }
         this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
         this.log.push({ kind: 'slot', key })
+        return result
       }
     }
     this.server = createSyncServer<Ctx>({
@@ -515,7 +550,6 @@ class Simulation {
       digest: (ctx, req) => real.digest(ctx, req),
       changed: real.changed,
       push: async (ctx, req) => {
-        const full: Ctx = { ...ctx, clientId: req.clientId, seq: req.seq }
         if (!req.cancel) this.requests.set(`${req.clientId}:${req.seq}`, { owner: ctx.owner, name: req.name, args: req.args as Args })
         if (this.o.breakage === 'skip-handler' && !req.cancel) {
           const begin = await journal.begin(req.clientId, ctx.owner, req.seq)
@@ -524,9 +558,20 @@ class Simulation {
             return { ok: true }
           }
         }
-        const answer = await real.push(full, req)
+        const answer = await real.push(ctx, req)
+        const recorded = this.outcomeOf.get(`${req.clientId}:${req.seq}`)
+        if (this.o.breakage === 'fresh-result' && req.online && recorded && 'ok' in recorded && 'ok' in answer) {
+          // The handler's logic run again on a copy of the docs, without writing: what a fresh execution answers.
+          const docs = await this.serverDocs()
+          try {
+            serverEffect(docs, ctx.owner, req.name, req.args as Args)
+          } catch {
+            return answer
+          }
+          return { ok: true, result: serverResult(docs, ctx.owner, req.name, req.args as Args, { seq: req.seq, now: this.serverClock.t }) }
+        }
         if (this.o.breakage === 'duplicate-push' && !req.cancel && 'ok' in answer) {
-          await this.handlers[req.name]?.(full, req.args).catch(() => {})
+          await this.handlers[req.name]?.(ctx, req.args, { clientId: req.clientId, seq: req.seq }).catch(() => {})
         }
         return answer
       },
@@ -1121,6 +1166,7 @@ class Simulation {
       promise.then(() => {
         if (outcome === 'ok') {
           entry.result = 'ok'
+          entry.value = (value as { result?: unknown }).result
           return
         }
         entry.detail = errText(value)
@@ -1468,6 +1514,15 @@ class Simulation {
           (entry.result === 'offline' && kind !== 'ok')
         if (!fine) throw new Violation(`Q3 ${client.name}: online #${entry.seq} ended ${entry.result} (${entry.detail ?? ''}), the journal has ${kind}`)
         this.count(`online:${entry.result}`)
+        // Q6: an online call that ended ok resolved with the result its journal outcome recorded.
+        if (entry.result !== 'ok') continue
+        const stored = outcome && 'ok' in outcome ? outcome.result : undefined
+        if (stored === undefined) throw new Violation(`Q6 ${client.name}: online #${entry.seq} ended ok with ${canon(entry.value)}, the journal has no result`)
+        const recorded = decode(stored)
+        if (!isDeepStrictEqual(entry.value, recorded)) {
+          throw new Violation(`Q6 ${client.name}: online #${entry.seq} resolved with ${canon(entry.value)}, the journal recorded ${canon(recorded)}`)
+        }
+        this.count('online:result')
       }
     }
     // Q4
