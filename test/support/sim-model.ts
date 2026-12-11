@@ -196,7 +196,7 @@ export type Snapshot = {
   base: { collection: string; id: string; doc: Note | null }[]
   outbox: { seq: number; name: string; args: unknown; sent?: true; online?: true; cancel?: true }[]
   rejected: { seq: number; name: string; reason: { code: string } }[]
-  members: { collection: string; scope: string; id: string }[]
+  members: { collection: string; scope: string; id: string; ack?: number }[]
   streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean; doubts?: boolean; gen?: number; sweepPending?: boolean }[]
   meta: Map<string, unknown>
 }
@@ -216,7 +216,8 @@ export async function replayModel(s: Snapshot, noHolder: (seq: number) => boolea
   const ackedOf = new Map(s.streams.map((r) => [r.key, r.acked]))
   const caughtUp = (seq: number, id: string): boolean => {
     const holders = s.members.filter((m) => m.collection === 'notes' && m.id === id)
-    if (holders.length > 0) return holders.some((m) => (ackedOf.get(`notes|${m.scope}`) ?? 0) >= seq)
+    // Held: a membership delivered on a page whose ack covers seq, or a holder stream drained past it.
+    if (holders.length > 0) return holders.some((m) => (m.ack ?? 0) >= seq || (ackedOf.get(`notes|${m.scope}`) ?? 0) >= seq)
     return noHolder(seq)
   }
   for (const row of [...s.outbox].sort((a, b) => a.seq - b.seq)) {
