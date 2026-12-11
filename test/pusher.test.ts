@@ -178,6 +178,43 @@ describe('pushQueue', () => {
     expect((await outbox(write.db))[0].attempts).toBeUndefined()
   })
 
+  it('busy (a handler slower than the timeout) stops as network without an attempt; the row goes once it finishes', async () => {
+    const write = await setup()
+    const notes = memorySource<Ctx, Note>({ visible: () => true })
+    let finish!: () => void
+    const slow = new Promise<void>((r) => (finish = r))
+    let runs = 0
+    const server = createSyncServer<Ctx>({
+      identify: (ctx) => ctx.user,
+      sources: { notes },
+      journal: memoryJournal(),
+      onError: () => {},
+      mutations: {
+        async add() {
+          runs++
+          await slow
+        },
+      },
+    })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    await enqueue(write, 'add', { id: 'a', title: 'A' })
+    const ctx = { ...ctxFor(write, transport, { attempts: 2 }), requestTimeout: 20 }
+
+    expect(await pushQueue(ctx)).toMatchObject({ sent: 0, blocked: 'network' })
+    for (let n = 0; n < 3; n++) {
+      const result = await pushQueue(ctx)
+      expect(result).toMatchObject({ sent: 0, blocked: 'network' })
+      expect(result.error).toMatchObject({ code: 'busy' })
+    }
+    expect((await outbox(write.db))[0].attempts).toBeUndefined()
+    expect(await rejected(write.db)).toEqual([])
+
+    finish()
+    await vi.waitFor(async () => expect(await pushQueue(ctx)).toEqual({ sent: 1 }))
+    expect(runs).toBe(1)
+    expect(await rejected(write.db)).toEqual([])
+  })
+
   it('drop-response: the repeat of the same seq is answered from the journal, the handler ran once', async () => {
     const write = await setup()
     const { transport, handled } = serverSetup()

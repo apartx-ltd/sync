@@ -235,7 +235,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       const { clientId, seq, name } = req
       const begin = await journal.begin(clientId, owner, seq)
       if (begin.state === 'foreign') throw new SyncError('unauthorized', 'client belongs to another owner')
-      if (begin.state === 'busy') throw new SyncError('retry')
+      if (begin.state === 'busy') throw new SyncError('busy', 'this mutation is still running')
       if (begin.state === 'done') return answer(begin.outcome)
 
       if (req.cancel === true) {

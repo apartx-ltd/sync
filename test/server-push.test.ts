@@ -121,13 +121,13 @@ describe('server.push', () => {
     expect(add).toHaveBeenCalledTimes(1)
   })
 
-  it('answers retry while the same seq is running', async () => {
+  it('answers busy while the same seq is running', async () => {
     const gate = deferred()
     const add = vi.fn(async () => gate.promise)
     const { server } = setup({ mutations: { add } })
     const first = server.push(u1, req(1))
     await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(1))
-    await expect(server.push(u1, req(1))).rejects.toMatchObject({ code: 'retry' })
+    await expect(server.push(u1, req(1))).rejects.toMatchObject({ name: 'SyncError', code: 'busy' })
     gate.resolve()
     expect(await first).toEqual({ ok: true })
     expect(add).toHaveBeenCalledTimes(1)

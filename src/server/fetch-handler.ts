@@ -13,6 +13,7 @@ const STATUS = new Map<string, number>([
   ['unauthorized', 401],
   ['rejected', 409],
   ['retry', 503],
+  ['busy', 503],
   ['internal', 500],
 ])
 

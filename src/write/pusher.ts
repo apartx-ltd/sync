@@ -22,10 +22,14 @@ export type PushResult = {
   error?: unknown
 }
 
-/** A failure of the request itself rather than an answer of the server. */
+/**
+ * A failure of the request itself rather than an answer of the server. `busy` counts too: the server is
+ * still running this very row (its earlier request timed out here), which says nothing against the row.
+ */
 function isNetwork(error: unknown): boolean {
   if (!(error instanceof SyncError)) return true
-  return error.code === 'offline' || (error.code === 'internal' && error.message === 'request timed out')
+  if (error.code === 'offline' || error.code === 'busy') return true
+  return error.code === 'internal' && error.message === 'request timed out'
 }
 
 /** Moves a row to `_rejected` and takes its local effect off the tables, in one transaction. */

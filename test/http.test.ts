@@ -208,6 +208,15 @@ describe('http', () => {
       await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'retry' })
     })
 
+    it('busy is 503 and maps back to SyncError busy', async () => {
+      const { server, handler, transport } = setup()
+      vi.spyOn(server, 'push').mockRejectedValue(new SyncError('busy', 'still running'))
+      const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'push', req: pushReq }) }))
+      expect(res.status).toBe(503)
+      expect(await res.json()).toEqual({ error: { code: 'busy', message: 'still running' } })
+      await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'busy' })
+    })
+
     it('times out with SyncError internal', async () => {
       const t = httpTransport({ url: 'http://x', timeout: 20, fetch: () => new Promise<Response>(() => {}) })
       await expect(t.push!(pushReq)).rejects.toMatchObject({ code: 'internal', message: 'request timed out' })

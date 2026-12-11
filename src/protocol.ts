@@ -50,6 +50,7 @@ export type SyncErrorCode =
   | 'not_available'
   | 'closed'
   | 'retry'
+  | 'busy'
   | 'offline'
   | 'outcome_unknown'
   | 'internal'

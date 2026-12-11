@@ -30,6 +30,7 @@ const CODES: ReadonlySet<string> = new Set<SyncErrorCode>([
   'not_available',
   'closed',
   'retry',
+  'busy',
   'internal',
 ])
 
