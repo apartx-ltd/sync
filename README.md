@@ -33,7 +33,7 @@ are optional peers. `mongodb` `^6 || ^7` is accepted; the test suite runs agains
 | `@apartx/sync/tracker` | `trackerReactivity(Tracker)` — reactive sync reads for Meteor's Tracker, passed in |
 | `@apartx/sync/svelte` | `live()` — a Svelte 5 rune |
 | `@apartx/sync/server` | `createSyncServer`, `fetchHandler`, `memorySource`, `memoryJournal`, the `Source` and `Journal` interfaces, `SyncError`, `SyncRejected` |
-| `@apartx/sync/server-mongo` | `mongoSource`, `mongoRemovals`, `mongoJournal`, `tracked` |
+| `@apartx/sync/server-mongo` | `mongoSource`, `mongoRemovals`, `mongoJournal`, `tracked`, `writeHooks` |
 
 ## Client
 
@@ -353,18 +353,26 @@ await sync.collections.notes.removeAsync(id)
 `online: true` marks a mutation that must not wait offline (a payment, an invite):
 
 ```ts
-const shareNote = defineMutation<{ id: string; email: string }>({ name: 'notes/share', online: true })
+const shareNote = defineMutation<{ id: string; email: string }, { url: string }>({
+  name: 'notes/share',
+  online: true,
+})
 
 try {
-  await sync.mutate.shareNote({ id: 'note-1', email })
+  const { seq, result } = await sync.mutate.shareNote({ id: 'note-1', email })
+  openLink(result?.url) // what the handler returned; `undefined` if it returned nothing
 } catch (error) {
   // SyncError 'offline' | 'outcome_unknown' | 'closed', or SyncRejected with the server's reason
 }
 ```
 
 It has no local effect (`apply` is ignored) and never waits in the queue for the network. It is sent at once, after the
-mutations queued before it, and the promise resolves with its `seq` when the server has run it; the data it
-wrote arrives with the round that follows. It rejects:
+mutations queued before it, and the promise resolves with `{ seq, result }` when the server has run it; the
+data it wrote arrives with the round that follows. (A queued mutation's `mutate` still resolves with the bare
+`seq`.) `result` is the value the handler returned, `undefined` when it returned nothing. The second type
+parameter of `defineMutation<Args, Result>` types it; the library does not check it, so validate what you
+need. `Date`s arrive as `Date`s. Only online mutations get a result: a queued mutation's return value is
+neither stored nor sent. It rejects:
 
 - `offline` — offline when called, or the network went away before its turn (it was never sent);
 - `SyncRejected` — the server rejected it (`error.reason`);
@@ -373,7 +381,10 @@ wrote arrives with the round that follows. It rejects:
   the client sends a cancel for that `seq`, and the server either records it as cancelled, so the handler
   never runs for it, or, if it had already run, keeps its outcome. Which of the two happened is not reported
   back; look at the data after the next round;
-- `closed` — `sync.close()` was called, or the tab went away. Its row is cancelled by the next push of any tab.
+- `closed` — `sync.close()` was called, or the tab went away. Its row is cancelled by the next push of any tab;
+- `result_too_large` — the mutation **ran**, but its result was longer than the server's `limits.result` (16 384
+  characters of the encoded value by default) or could not be encoded, so it was not stored and not sent.
+  Do not retry blindly: read the data after the next round. A repeat of that `seq` gets the same answer.
 
 ### The queue
 
@@ -428,6 +439,14 @@ const server = createSyncServer<Ctx>({
 })
 ```
 
+- **Handler arguments and result.** A handler is `(ctx, args, info) => result`. `info` is `{ clientId, seq }`
+  (`PushInfo`; the type of a handler is `MutationHandler`): the same pair for every repeat of one mutation, so
+  `` `${clientId}:${seq}` `` is an idempotency key to pass to an external service (a payment, an email). What
+  the handler returns is the mutation's result: for an online push the server stores it, encoded, in the
+  journal outcome and answers it, and a repeat of the `seq` answers the recorded result without running the
+  handler. For a queued push nothing is stored. `limits.result` caps the encoded result (default 16 384
+  characters); a longer or unencodable one is not stored, the mutation still counts as run, the answer is
+  `{ ok: true, tooLarge: true }`, and `onError` is called.
 - **The journal** records, per client, which `seq`s have run and how they ended, so a mutation repeated
   after a lost answer gets its recorded answer instead of running again. `mutations` require one.
   `mongoJournal(collection, { keep?, runTimeout?, ttlDays? })` keeps one document per client; create
@@ -449,11 +468,68 @@ const server = createSyncServer<Ctx>({
   name is rejected as `unknown_mutation`.
 - **Signals.** A push sends no change signal by itself. A handler that writes through `tracked()` signals the
   collections it touched; one that writes another way must keep the source's obligations itself (stamp
-  `updatedAt`, log removals) and call `server.changed(collection, keys?)`.
+  `updatedAt`, log removals) and call `server.changed(collection, keys?)`. An application's own write layer can use `writeHooks` instead (see
+  below).
 - **One user per client.** The journal ties a client id to the first user that pushed with it; the same client
   id under another user gets `unauthorized`. Use a database `name` per user.
 - While a mutation of a client runs, the server answers that client's pulls `busy` (see the Client section): a
   page read meanwhile could hold the mutation's effect before it is recorded as finished.
+
+### Delegating to an existing operation layer
+
+If the application already has functions that do the writes (with their own validation, permissions and
+errors), the `mutations` map can delegate to them instead of repeating that logic:
+
+```ts
+import { createSyncServer, type MutationHandler } from '@apartx/sync/server'
+
+// The application's own layer: name -> function. It throws its own errors.
+const operations: Record<string, (user: User, args: any, key: string) => Promise<unknown>> = {
+  'notes/pin': pinNote,
+  'notes/share': shareNote,
+}
+
+const delegate = (name: string): MutationHandler<Ctx> => (ctx, args, { clientId, seq }) =>
+  operations[name](ctx.user, args, `${clientId}:${seq}`) // the key makes an external effect idempotent
+
+const server = createSyncServer<Ctx>({
+  /* identify, sources, journal ... */
+  mutations: Object.fromEntries(Object.keys(operations).map((name) => [name, delegate(name)])),
+  classify: (error) => (error instanceof NotesError && error.permanent ? 'reject' : 'retry'),
+})
+```
+
+- The returned value becomes the result of an online mutation, so `online: true` mutations get the
+  function's answer.
+- `classify` maps the layer's errors: `'reject'` moves the mutation to the client's rejected list (with the
+  code `rejected` for an error that is not a `SyncRejected`; throw `SyncRejected` from the delegate to pick
+  the code and message yourself), `'retry'` sends it again later. Unclassified errors are retried, so map every
+  permanent one.
+- The layer's writes must still keep the source's obligations. `writeHooks(source, { signal })` from
+  `@apartx/sync/server-mongo` is `tracked()` split into steps, for a write layer that makes its own driver
+  calls:
+
+```ts
+const hooks = writeHooks(notes, { signal: (keys) => server.changed('notes', keys) })
+
+// insert: stamp updatedAt, then signal
+const doc = hooks.insert({ _id: id, projectId, title })
+await col.insertOne(doc)
+hooks.inserted(doc)
+
+// update: read `hooks.projection` first, write the stamped modifier, read it again
+const before = await col.find(filter, { projection: hooks.projection }).toArray()
+await col.updateMany(filter, hooks.update({ $set: { pinned } }))
+const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
+await hooks.updated(before, after) // logs moves out of an access key or membership, signals
+
+// delete: read the projection, delete, then log
+const gone = await col.find(filter, { projection: hooks.projection }).toArray()
+await col.deleteMany(filter)
+await hooks.removed(gone)
+```
+
+  `tracked()` is built on these steps, so the two cannot drift apart.
 
 ### CRUD on the server
 
@@ -499,6 +575,8 @@ const notes = mongoSource<Ctx, Note>({
 | Answer | Meaning |
 | --- | --- |
 | `200 { ok: true }` / `200 { cancelled: true }` | run (or already run) / cancelled |
+| `200 { ok: true, result }` | an online mutation ran; `result` is what the handler returned (encoded for the wire) |
+| `200 { ok: true, tooLarge: true }` | an online mutation ran but its result was too large to keep; the client rejects with `result_too_large` |
 | `409 { error: { code: 'rejected', ... }, reason: { code, message } }` | rejected for good; the client gets `SyncRejected(reason)` |
 | `503 { error: { code: 'retry' } }` | the handler failed; send it again later |
 | `503 { error: { code: 'busy' } }` | this mutation (or, for a pull, one of this client) is still running |
@@ -556,6 +634,18 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.2
+
+- The promise of an **online** `mutate` now resolves with `{ seq, result }` instead of the bare `seq`; read
+  `.seq` where you used the number. A queued `mutate` still resolves with the `seq`.
+- `SyncErrorCode` gained `result_too_large`: an exhaustive `switch` over it must handle it.
+- `PushResponse` (`{ ok: true, result?, tooLarge? }`) and the journal's `Outcome` gained fields. A journal of
+  your own must store and return an `ok` outcome's `result` and `tooLarge`; a custom transport must pass the
+  `online` flag of a push request and the extra answer fields through.
+- A server handler receives a third argument, `{ clientId, seq }`. Existing two-argument handlers keep
+  working, and what they return is now the result of an online mutation (it used to be ignored).
+- `createSyncServer` has a new `limits.result`.
 
 ## Upgrading from 0.1
 
