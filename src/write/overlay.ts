@@ -100,7 +100,7 @@ export type RebaseOptions = {
   /**
    * The `seq` up to which a doc no stream holds counts as caught up with a sent mutation: the lowest
    * `acked` of the live streams (see `liveAcked` in the store). Called inside the transaction, only when
-   * needed. Without it, the `_meta` value `acked` (the last drained round's first `ackedThrough`) is used.
+   * needed. Without it, the `_meta` value `acked` (the limit the last round dropped with) is used.
    */
   limit?: () => Promise<number>
 }

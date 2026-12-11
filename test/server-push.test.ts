@@ -254,7 +254,7 @@ describe('pull ackedThrough', () => {
     expect(await acked(server, u1, 'c2')).toBe(0)
   })
 
-  it('is read before any source is queried', async () => {
+  it('is read before the sources and checked after them: a finish during the query is in the ack of the re-run', async () => {
     let server!: ReturnType<typeof setup>['server']
     const source: Source<Ctx> = {
       async pull(ctx, r) {
@@ -266,8 +266,47 @@ describe('pull ackedThrough', () => {
     await server.push(u1, req(1))
     const stream = { collection: 'notes', scope: null, checkpoint: null }
     const res = await server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })
-    expect(res.ackedThrough).toBe(1)
+    expect(res.ackedThrough).toBe(2)
     expect(await acked(server)).toBe(2)
+  })
+
+  it('re-runs the sources when a mutation of the client finishes during their query, and acks the stable value', async () => {
+    let server!: ReturnType<typeof setup>['server']
+    let runs = 0
+    const source: Source<Ctx> = {
+      async pull(ctx) {
+        // The first query is held while seq 2 finishes: its pages may or may not hold that effect.
+        if (++runs === 1) await server.push(ctx, req(2))
+        return { changes: [{ id: `run${runs}`, doc: { _id: `run${runs}` } }], checkpoint: runs, hasMore: false }
+      },
+    }
+    ;({ server } = setup({ sources: { notes: source } }))
+    await server.push(u1, req(1))
+    const stream = { collection: 'notes', scope: null, checkpoint: null }
+    const res = await server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream] })
+    expect(runs).toBe(2)
+    expect(res.ackedThrough).toBe(2)
+    expect(res.streams).toEqual([{ changes: [{ id: 'run2', doc: { _id: 'run2' } }], checkpoint: 2, hasMore: false }])
+  })
+
+  it('after three unstable re-runs answers the last pages with the ack read before them and drains no stream', async () => {
+    let server!: ReturnType<typeof setup>['server']
+    let runs = 0
+    const source: Source<Ctx> = {
+      async pull(ctx) {
+        runs++
+        await server.push(ctx, req(runs + 1)) // every query sees a finish
+        return { changes: [], checkpoint: runs, hasMore: false }
+      },
+    }
+    ;({ server } = setup({ sources: { notes: source } }))
+    await server.push(u1, req(1))
+    const stream = (collection: string) => ({ collection, scope: null, checkpoint: null })
+    const res = await server.pull(u1, { clientId: 'c1', limit: 10, streams: [stream('notes')] })
+    expect(runs).toBe(4) // the first query and three re-runs
+    expect(res.ackedThrough).toBe(4) // read before the last run, which finished seq 5
+    expect(res.streams).toEqual([{ changes: [], checkpoint: 4, hasMore: true }])
+    expect(await acked(server)).toBe(5)
   })
 
   it('rejects a clientId that is not a non-empty string as bad_request when a journal is configured', async () => {

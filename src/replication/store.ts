@@ -18,13 +18,13 @@ export type StreamState = StreamKey & {
   dirty?: boolean
   /** Some membership of the stream may be in doubt: checked once the stream is no longer live. */
   doubts?: boolean
-  /** The first `ackedThrough` of the last round that drained the stream: its docs include every mutation up to it. */
+  /** The `ackedThrough` of the page that last drained the stream: its docs include every mutation up to it. */
   acked?: number
 }
 
 /**
  * The time and the lease duration that decide which streams are live; `tabId` names the instance that
- * applies a change, whose own fresh leases need no doubt. `ackedThrough` (the round's first) is recorded
+ * applies a change, whose own fresh leases need no doubt. `ackedThrough` (that response's) is recorded
  * as `acked` on every stream the change drains.
  */
 export type Clock = { now: number; lease: number; tabId?: string; ackedThrough?: number }
@@ -193,20 +193,20 @@ function resetRow(row: StreamRow): void {
 }
 
 /**
- * How far sent mutations may leave the queue: `ackedThrough`, but no further than any live, clean
- * stream has drained since an ack (a stream never drained counts as 0). Otherwise a confirmed edit to a
- * doc only such a stream holds would show its pre-mutation version until that stream is pulled.
+ * How far sent mutations may leave the queue: as far as every live, clean stream has drained (a stream
+ * never drained counts as 0), since each holds every effect up to its `acked`; with no such stream,
+ * `fallback`. Further, a confirmed edit to a doc a lagging stream holds would show its pre-mutation version
+ * until that stream is pulled.
  */
-export async function ackedLimit(db: Dexie, ackedThrough: number, clock: Clock): Promise<number> {
-  const rows = (await db.table('_streams').toArray()) as StreamRow[]
-  return rows
-    .filter((row) => isLive(row, clock) && !row.dirty)
-    .reduce((limit, row) => Math.min(limit, row.acked ?? 0), ackedThrough)
+export async function ackedLimit(db: Dexie, clock: Clock, fallback: number): Promise<number> {
+  const rows = ((await db.table('_streams').toArray()) as StreamRow[]).filter((row) => isLive(row, clock) && !row.dirty)
+  if (rows.length === 0) return fallback
+  return Math.min(...rows.map((row) => row.acked ?? 0))
 }
 
 /**
  * The `seq` every live, clean stream has drained past (a stream never drained counts as 0); with no
- * live stream, the first `ackedThrough` of the last drained round (`_meta` `acked`). A sent mutation up
+ * live stream, the limit the last round dropped with (`_meta` `acked`). A sent mutation up
  * to it left no doc on the server that no stream delivered.
  */
 export async function liveAcked(db: Dexie, clock: Clock): Promise<number> {

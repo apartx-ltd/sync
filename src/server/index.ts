@@ -186,23 +186,35 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       if (journal && (typeof req.clientId !== 'string' || req.clientId === '')) {
         throw new SyncError('bad_request', 'clientId must be a non-empty string')
       }
-      // Read before any source: a mutation finished while sources run may not be visible in their changes yet.
-      const ackedThrough = journal ? await journal.lastSeq(req.clientId, owner) : 0
-      const memo = {}
       const limit = Math.min(req.limit, perStream)
-      const streams: StreamResponse[] = []
-      let delivered = 0
-      for (let i = 0; i < req.streams.length; i += BATCH) {
-        const batch = req.streams.slice(i, i + BATCH)
-        if (delivered >= perRequest) {
-          streams.push(...batch.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: true })))
-          continue
+      const read = async (): Promise<StreamResponse[]> => {
+        const memo = {}
+        const streams: StreamResponse[] = []
+        let delivered = 0
+        for (let i = 0; i < req.streams.length; i += BATCH) {
+          const batch = req.streams.slice(i, i + BATCH)
+          if (delivered >= perRequest) {
+            streams.push(...batch.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: true })))
+            continue
+          }
+          const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit, memo)))
+          for (const r of results) delivered += r.changes.length
+          streams.push(...results)
         }
-        const results = await Promise.all(batch.map((s) => pullStream(ctx, s, limit, memo)))
-        for (const r of results) delivered += r.changes.length
-        streams.push(...results)
+        return streams
       }
-      return { ackedThrough, streams }
+      if (!journal) return { ackedThrough: 0, streams: await read() }
+      // The ack is exact for the pages: `lastSeq` before and after the sources agree, so no mutation of this
+      // client finished while they ran. A stream that drains on this page then holds every effect up to it.
+      let ackedThrough = await journal.lastSeq(req.clientId, owner)
+      for (let attempt = 0; ; attempt++) {
+        const streams = await read()
+        const after = await journal.lastSeq(req.clientId, owner)
+        if (after === ackedThrough) return { ackedThrough, streams }
+        // Still moving after three re-runs: the pages go out, but no stream drains on them.
+        if (attempt === 3) return { ackedThrough, streams: streams.map((s) => (s.error ? s : { ...s, hasMore: true })) }
+        ackedThrough = after
+      }
     },
 
     async digest(ctx, req) {

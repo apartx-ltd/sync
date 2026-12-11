@@ -52,8 +52,10 @@ export function runRound(
     let pending = keys
     let requests = 0
     let movedAt = 0
-    /** From the round's first response only: a later one may ack a mutation whose effect pages already applied missed. */
+    /** The ack of the pull without streams (no stream to pull, sent mutations queued). */
     let ackedThrough: number | undefined
+    /** Some response came back: the queue may shrink. */
+    let answered = false
     if (ctx.isClosed()) return { errors }
     const clock = { now: ctx.now(), lease: ctx.scopeLease }
     await claimStreams(ctx.db, keys, ctx.tabId, clock)
@@ -63,6 +65,7 @@ export function runRound(
       const response = await timed(ctx.transport.pull({ clientId: ctx.clientId, limit: ctx.limit, streams: [] }), ctx.requestTimeout)
       if (ctx.isClosed()) return { errors }
       ackedThrough = response.ackedThrough
+      answered = true
     }
     while (pending.length > 0) {
       const empty: StreamKey[] = []
@@ -90,12 +93,14 @@ export function runRound(
         if (response.streams.length !== batch.length) {
           throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
         }
-        ackedThrough ??= response.ackedThrough
+        answered = true
+        // A stream that drains on this page holds every effect up to this page's ack (exact: the server
+        // checked that no mutation of this client finished while it read the pages).
         await applyResponse(
           ctx.db,
           batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
           ctx.defs,
-          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough },
+          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough: response.ackedThrough },
           ctx.write,
         )
         batch.forEach((key, j) => {
@@ -117,13 +122,14 @@ export function runRound(
       pending = [...empty, ...fed]
     }
     if (ctx.isClosed()) return { errors }
-    // The round drained: acknowledged mutations leave the queue once every live stream caught up with them.
-    if (ctx.write && ackedThrough !== undefined) {
-      const acked = ackedThrough
+    // The round drained: acknowledged mutations leave the queue once every live stream caught up with them;
+    // with no live stream, the ack of the pull without streams.
+    if (ctx.write && answered) {
       const clock = { now: ctx.now(), lease: ctx.scopeLease }
-      await ctx.db.table('_meta').put({ key: 'acked', value: acked })
+      const fallback = ackedThrough ?? (((await ctx.db.table('_meta').get('acked'))?.value as number | undefined) ?? 0)
+      await ctx.db.table('_meta').put({ key: 'acked', value: await ackedLimit(ctx.db, clock, fallback) })
       await rebase(ctx.write, {
-        ackedThrough: () => ackedLimit(ctx.db, acked, clock),
+        ackedThrough: () => ackedLimit(ctx.db, clock, fallback),
         limit: () => liveAcked(ctx.db, clock),
       })
     }
