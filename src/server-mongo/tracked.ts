@@ -1,4 +1,5 @@
 import type {
+  AnyBulkWriteOperation,
   BulkWriteOptions,
   ClientSession,
   Collection,
@@ -48,6 +49,17 @@ export type TrackedFindOneAndDeleteOptions = Pick<FindOneAndDeleteOptions, Passe
 export type TrackedDeleteOptions = Pick<DeleteOptions, Passed | 'collation' | 'hint' | 'let'>
 /** `batch` is the library's own option (docs per delete), never passed to the driver. */
 export type TrackedDeleteManyOptions = TrackedDeleteOptions & { batch?: number }
+/** Apply to every operation of the bulk; `ordered: false` is accepted but not honoured (the first failure stops the rest). */
+export type TrackedBulkWriteOptions = Pick<BulkWriteOptions, Passed | 'bypassDocumentValidation' | 'let' | 'ordered'>
+
+/** Counts of a tracked bulk write, as the driver's `BulkWriteResult` names them. */
+export interface TrackedBulkWriteResult {
+  insertedCount: number
+  matchedCount: number
+  modifiedCount: number
+  deletedCount: number
+  upsertedCount: number
+}
 
 /**
  * Every op takes the driver's options last and passes its `session` to every driver call it makes and to the
@@ -86,6 +98,14 @@ export interface Tracked {
   deleteOne(filter: Filter<Document>, opts?: TrackedDeleteOptions): Promise<number>
   /** `collation`, `let` and `hint` apply to the reads that select the docs. */
   deleteMany(filter: Filter<Document>, opts?: TrackedDeleteManyOptions): Promise<number>
+  /**
+   * Runs `insertOne`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany` operations one after
+   * another through the tracked methods above (not as one driver bulk). Every operation is checked before any
+   * runs: another key, or `updateMany` with `upsert`, throws. The first failure stops the rest, whatever `ordered`
+   * says; the operations already run stay applied. `modifiedCount` equals `matchedCount`: the `updatedAt` stamp
+   * changes every matched doc. Operations are typed over `any` docs: tracked `_id`s are strings, not ObjectIds.
+   */
+  bulkWrite(ops: AnyBulkWriteOperation<any>[], opts?: TrackedBulkWriteOptions): Promise<TrackedBulkWriteResult>
 }
 
 /** Outcome of an internal single-doc update: the matched count and the `_id` of a doc inserted by upsert. */
@@ -99,6 +119,8 @@ export interface TrackedInternal extends Tracked {
   updateOneResult(filter: Filter<Document>, update: UpdateFilter<Document>, opts?: TrackedUpdateOptions): Promise<UpdateOneResult>
   replaceOneResult(filter: Filter<Document>, doc: Document, opts?: TrackedReplaceOptions): Promise<UpdateOneResult>
 }
+
+const BULK_OPS = new Set(['insertOne', 'updateOne', 'updateMany', 'replaceOne', 'deleteOne', 'deleteMany'])
 
 const UPSERT_ID = 'upsert needs a string _id in the filter or in $setOnInsert'
 
@@ -293,7 +315,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
 
   const counted = (r: UpdateOneResult) => (r.upsertedId === undefined ? r.matched : 1)
 
-  return {
+  const self: TrackedInternal = {
     updateOneResult,
     replaceOneResult,
 
@@ -399,7 +421,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     },
 
     async deleteOne(filter, opts = {}) {
-      const doc = await collection.findOneAndDelete(filter, { ...(opts as FindOneAndDeleteOptions), projection })
+      const doc = await collection.findOneAndDelete(filter, { ...(opts as FindOneAndDeleteOptions), projection, includeResultMetadata: false })
       if (!doc) return 0
       await hooks.removed([doc as Doc], { session: opts.session })
       return 1
@@ -446,5 +468,46 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
         deleted += await removeBatch(docs)
       }
     },
+
+    async bulkWrite(ops, opts = {}) {
+      // Checked whole before anything runs, so a bad operation late in the list writes nothing.
+      for (const op of ops) {
+        const keys = Object.keys(op ?? {})
+        if (keys.length !== 1 || !BULK_OPS.has(keys[0])) throw new Error(`bulkWrite: unsupported operation ${keys.join(',')}`)
+        if ('updateMany' in op && op.updateMany.upsert) throw new Error('updateMany: upsert is not supported')
+      }
+      const { ordered: _, ...shared } = opts
+      const { let: __, ...insertShared } = shared
+      const { bypassDocumentValidation: ___, ...deleteShared } = shared
+      const res: TrackedBulkWriteResult = { insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 }
+      const add = (r: UpdateOneResult) => {
+        res.matchedCount += r.matched
+        res.modifiedCount += r.matched
+        if (r.upsertedId !== undefined) res.upsertedCount++
+      }
+      for (const op of ops) {
+        if ('insertOne' in op) {
+          await self.insertOne(op.insertOne.document, insertShared)
+          res.insertedCount++
+        } else if ('updateOne' in op) {
+          const { filter, update, ...o } = op.updateOne
+          add(await updateOneResult(filter, update as UpdateFilter<Document>, { ...shared, ...o }))
+        } else if ('replaceOne' in op) {
+          const { filter, replacement, ...o } = op.replaceOne
+          add(await replaceOneResult(filter, replacement, { ...shared, ...o }))
+        } else if ('updateMany' in op) {
+          const { filter, update, ...o } = op.updateMany
+          add({ matched: await self.updateMany(filter, update as UpdateFilter<Document>, { ...shared, ...o }) })
+        } else if ('deleteOne' in op) {
+          const { filter, ...o } = op.deleteOne
+          res.deletedCount += await self.deleteOne(filter, { ...deleteShared, ...o })
+        } else {
+          const { filter, ...o } = op.deleteMany
+          res.deletedCount += await self.deleteMany(filter, { ...deleteShared, ...o })
+        }
+      }
+      return res
+    },
   }
+  return self
 }

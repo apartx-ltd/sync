@@ -321,3 +321,14 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     expect(await real.countDocuments()).toBe(0)
   })
 })
+
+describe('tracked deleteOne options', () => {
+  it('deleteOne ignores includeResultMetadata: the count and the removal log stay right', async () => {
+    const { t, real, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1' })
+    const opts = { includeResultMetadata: true } as any
+    expect(await t.deleteOne({ _id: 'nope' as any }, opts)).toBe(0)
+    expect(await t.deleteOne({ _id: 'a' as any }, opts)).toBe(1)
+    expect(await events()).toEqual([expect.objectContaining({ id: 'a', access: 'u1' })])
+  })
+})

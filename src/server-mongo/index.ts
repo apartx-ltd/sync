@@ -1,8 +1,11 @@
 export { mongoRemovals } from './removals'
 export type { Removals } from './removals'
 export { tracked } from './tracked'
+export { trackedCollection } from './tracked-collection'
 export type {
   Tracked,
+  TrackedBulkWriteOptions,
+  TrackedBulkWriteResult,
   TrackedDeleteManyOptions,
   TrackedDeleteOptions,
   TrackedFindOneAndDeleteOptions,
