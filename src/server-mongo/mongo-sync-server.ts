@@ -1,0 +1,168 @@
+import type { Collection, Db, Document, Filter } from 'mongodb'
+import type { Doc } from '../protocol'
+import {
+  createSyncServer,
+  fetchHandler,
+  type FetchHandlerOptions,
+  type MutationHandler,
+  type Source,
+  type SyncServer,
+  type SyncServerOptions,
+} from '../server/index'
+import { mongoJournal, type MongoJournalOptions } from './mongo-journal'
+import { mongoSource, type MongoSource, type MongoSourceOptions } from './mongo-source'
+import { mongoRemovals } from './removals'
+import { tracked, type Tracked } from './tracked'
+import { writeHooks, type WriteHooks } from './write-hooks'
+
+export interface MongoSyncServerOptions<Ctx> {
+  db: Db
+  identify(ctx: Ctx): string | null | Promise<string | null>
+  limits?: SyncServerOptions<Ctx>['limits']
+  classify?: SyncServerOptions<Ctx>['classify']
+  onError?: SyncServerOptions<Ctx>['onError']
+  signal?: SyncServerOptions<Ctx>['signal']
+  /** The mutation journal; its collection defaults to `'sync-journal'`. */
+  journal?: MongoJournalOptions & { collectionName?: string }
+  /** The removal log; its collection defaults to `'sync-removals'`, `ttlDays` to 30. */
+  removals?: { ttlDays?: number; collectionName?: string }
+  /** The clock of the journal, the removal log and every source. Default `Date.now`. */
+  now?(): number
+}
+
+/** How one collection is synced; see `mongoSource` for the options passed through unchanged. */
+export interface PublishRules<Ctx extends object, T extends Doc> {
+  /** A doc is visible when its `field` is one of `values(ctx)`; becomes the source's `accessField` + `access`. */
+  access?: { field: string; values(ctx: Ctx): string[] | Promise<string[]> }
+  /**
+   * A field name: a scope string selects the docs whose field equals it, and the field joins `membershipFields`.
+   * A function maps a scope string to a filter (throw `SyncError('invalid_scope')` for an unknown one).
+   */
+  scope?: string | ((scope: string) => Filter<Document>)
+  fields?: Document
+  /** Enables the built-in CRUD mutations `<name>/insert|update|remove`; becomes the source's `writes.allow`. */
+  allow?(ctx: Ctx, op: 'insert' | 'update' | 'remove', doc: Document): boolean | Promise<boolean>
+  /** The MongoDB collection name; default the definition's name. */
+  collection?: string
+  filter?: MongoSourceOptions<Ctx, T>['filter']
+  accessVersion?: MongoSourceOptions<Ctx, T>['accessVersion']
+  snapshotIndex?: Document
+  indexKeys?: Document
+  membershipFields?: string[]
+  removedAt?: string
+  updatedAt?: string
+  lagMs?: number
+  enrich?: MongoSourceOptions<Ctx, T>['enrich']
+}
+
+/** The tracked writes of a published collection, plus what they are built from. */
+export interface Published<Ctx extends object, T extends Doc> extends Tracked {
+  source: MongoSource<Ctx, T>
+  /** The rules of `tracked()` for an application's own write layer; they signal like the tracked writes. */
+  hooks: WriteHooks
+  /** The raw driver collection: writes through it are not tracked. */
+  collection: Collection<any>
+}
+
+export interface MongoSyncServer<Ctx extends object> {
+  /** Registers a collection; throws on a repeated name and after the first request. */
+  publish<T extends Doc>(def: { name: string; scope?: boolean }, rules: PublishRules<Ctx, T>): Published<Ctx, T>
+  /** Registers mutation handlers by name; throws on a repeated name and after the first request. */
+  methods(map: Record<string, MutationHandler<Ctx>>): void
+  /** Creates the indexes of every published source, of the removal log and of the journal. */
+  ensureIndexes(): Promise<void>
+  handler(options: FetchHandlerOptions<Ctx>): (request: Request) => Promise<Response>
+  pull: SyncServer<Ctx>['pull']
+  push: SyncServer<Ctx>['push']
+  digest: SyncServer<Ctx>['digest']
+  changed: SyncServer<Ctx>['changed']
+}
+
+/**
+ * A sync server over one MongoDB database: sources, tracked writes, the removal log and the journal wired
+ * together. Collections and methods are registered first; the server is built at the first `pull`, `push` or
+ * `digest`, after which `publish` and `methods` throw.
+ */
+export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOptions<Ctx>): MongoSyncServer<Ctx> {
+  const { db, now } = options
+  const removals = mongoRemovals(db, { ...options.removals, now })
+  const { collectionName: journalName, ...journalOptions } = options.journal ?? {}
+  const journalCollection = db.collection(journalName ?? 'sync-journal')
+  const journal = mongoJournal(journalCollection, { now, ...journalOptions })
+  const sources: Record<string, MongoSource<Ctx, any>> = {}
+  const mutations: Record<string, MutationHandler<Ctx>> = {}
+  let core: SyncServer<Ctx> | undefined
+
+  const signal = (collection: string, keys?: string[]) => options.signal?.(keys ? { collection, keys } : { collection })
+
+  const built = (): SyncServer<Ctx> => {
+    core ??= createSyncServer<Ctx>({
+      identify: options.identify,
+      sources: sources as Record<string, Source<Ctx>>,
+      mutations,
+      journal,
+      signal: options.signal,
+      limits: options.limits,
+      classify: options.classify,
+      onError: options.onError,
+    })
+    return core
+  }
+
+  const open = (what: string) => {
+    if (core) throw new Error(`mongoSyncServer: ${what}() after the first request`)
+  }
+
+  const server: MongoSyncServer<Ctx> = {
+    publish<T extends Doc>(def: { name: string; scope?: boolean }, rules: PublishRules<Ctx, T>): Published<Ctx, T> {
+      open('publish')
+      const { name } = def
+      if (Object.hasOwn(sources, name)) throw new Error(`publish(${name}): the collection is already published`)
+      if (def.scope === true && rules.scope === undefined && typeof rules.filter !== 'function') {
+        throw new Error(`publish(${name}): the collection has scopes, give rules.scope`)
+      }
+      const { access, scope, allow, collection: collectionName, membershipFields, ...passed } = rules
+      const field = typeof scope === 'string' ? scope : undefined
+      const collection = db.collection(collectionName ?? name)
+      const source = mongoSource<Ctx, T>({
+        ...passed,
+        collection,
+        ...(access ? { accessField: access.field, access: access.values } : {}),
+        ...(scope === undefined ? {} : { scope: field ? (s: string) => ({ [field]: s }) : (scope as (s: string) => Filter<Document>) }),
+        ...(membershipFields || field ? { membershipFields: [...new Set([...(membershipFields ?? []), ...(field ? [field] : [])])] } : {}),
+        ...(allow ? { writes: { allow } } : {}),
+        removals,
+        ...(now ? { now } : {}),
+      })
+      sources[name] = source
+      const o = { signal: (keys: string[]) => signal(name, keys) }
+      return { ...tracked(source, o), source, hooks: writeHooks(source, o), collection }
+    },
+
+    methods(map) {
+      open('methods')
+      for (const name of Object.keys(map)) {
+        if (Object.hasOwn(mutations, name)) throw new Error(`methods: ${name} is already defined`)
+      }
+      Object.assign(mutations, map)
+    },
+
+    async ensureIndexes() {
+      for (const source of Object.values(sources)) {
+        for (const key of source.requiredIndexes()) await source.options.collection.createIndex(key)
+      }
+      await removals.ensureIndexes()
+      await journalCollection.createIndexes(journal.requiredIndexes())
+    },
+
+    handler(handlerOptions) {
+      return fetchHandler(server, handlerOptions)
+    },
+
+    pull: (ctx, req) => built().pull(ctx, req),
+    push: (ctx, req) => built().push(ctx, req),
+    digest: (ctx, req) => built().digest(ctx, req),
+    changed: (collection, keys) => (core ? core.changed(collection, keys) : signal(collection, keys)),
+  }
+  return server
+}
