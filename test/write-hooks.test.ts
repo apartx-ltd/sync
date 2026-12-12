@@ -39,6 +39,7 @@ async function setup() {
   const clock = { now: START }
   const raw = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => clock.now })
+  await removals.ensureIndexes()
   const source = mongoSource<Ctx, Doc>({
     collection: raw,
     accessField: 'owner',

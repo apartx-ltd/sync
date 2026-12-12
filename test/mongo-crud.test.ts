@@ -26,6 +26,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const clock = { now: START }
   const collection = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => clock.now })
+  await removals.ensureIndexes()
   const rules = { deny: new Set<string>() }
   const allow = vi.fn((_ctx: Ctx, op: string, _doc: unknown) => !rules.deny.has(op))
   const source = mongoSource<Ctx, Note>({

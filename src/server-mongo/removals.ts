@@ -1,5 +1,6 @@
 import { ObjectId, type Db, type Filter } from 'mongodb'
 import { SyncError } from '../protocol'
+import { ACCESS_CHUNK, chunks, mergeSorted } from './merge'
 
 /** Position in the log: `id` is the hex ObjectId of the log document. */
 export interface RemovalCursor {
@@ -8,6 +9,8 @@ export interface RemovalCursor {
 }
 
 const MAX_ID = 'ffffffffffffffffffffffff'
+/** The index `read` goes through; `ensureIndexes()` creates it. */
+const LOOKUP = { collection: 1, access: 1, at: 1, _id: 1 }
 
 export interface Removals {
   /** How many days events are kept; a checkpoint older than that is reset. */
@@ -18,12 +21,14 @@ export interface Removals {
    * Events with `at <= untilMs`, strictly after `after` in (at, _id) order, oldest first.
    * Capped by `limit`: `more` is true and `next` is the last returned event. Otherwise `more` is false
    * and `next` is `{ at: untilMs, id: max }` (or `after` when that is not ahead of it).
+   * Reads through the index `ensureIndexes()` creates: without it (and an access list) `read` fails.
    */
   read(
     collection: string,
     access: string[],
     o: { after: RemovalCursor | null; untilMs: number; limit: number },
   ): Promise<{ ids: string[]; next: RemovalCursor | null; more: boolean }>
+  /** Creates the lookup index `read` requires and the TTL index; call it before the first `read`. */
   ensureIndexes(): Promise<void>
 }
 
@@ -64,13 +69,33 @@ export function mongoRemovals(
       const ahead = !after || end.at > after.at || (end.at === after.at && end.id > after.id)
       const exhausted = ahead ? end : after
       if (access.length === 0) return { ids: [], next: exhausted, more: false }
-      const filter: Filter<RemovalDoc> = { collection, access: { $in: access }, at: { $lte: new Date(untilMs) } }
-      if (after) {
-        const t = new Date(after.at)
-        const id = new ObjectId(after.id)
-        filter.$or = [{ at: { $gt: t } }, { at: t, _id: { $gt: id } }]
-      }
-      const docs = await coll.find(filter).sort({ at: 1, _id: 1 }).limit(limit + 1).toArray()
+      // Strictly after the cursor without `$or`, which would force a sort; each chunk of the access list is read
+      // in index order and the chunks are merged here, as one `$in` of more than ~200 values sorts in memory.
+      const position: Filter<RemovalDoc> = after
+        ? { at: { $gte: new Date(after.at), $lte: new Date(untilMs) }, $nor: [{ at: new Date(after.at), _id: { $lte: new ObjectId(after.id) } }] }
+        : { at: { $lte: new Date(untilMs) } }
+      // Hinted: near the end of the log the planner may otherwise pick the TTL index and sort.
+      const pages = await Promise.all(
+        chunks([...new Set(access)], ACCESS_CHUNK).map((part) =>
+          coll
+            .find({ collection, access: { $in: part }, ...position })
+            .hint(LOOKUP)
+            .sort({ at: 1, _id: 1 })
+            .limit(limit + 1)
+            .toArray(),
+        ),
+      ).catch((e: unknown) => {
+        if (e instanceof Error && /hint/i.test(e.message)) {
+          throw new Error(`${coll.collectionName}: index ${JSON.stringify(LOOKUP)} is missing, call ensureIndexes()`)
+        }
+        throw e
+      })
+      const hex = (d: { _id: ObjectId }) => d._id.toHexString()
+      const docs = mergeSorted(
+        pages,
+        (p, q) => p.at.getTime() - q.at.getTime() || (hex(p) < hex(q) ? -1 : hex(p) > hex(q) ? 1 : 0),
+        limit + 1,
+      )
       const more = docs.length > limit
       const page = more ? docs.slice(0, limit) : docs
       const last = page[page.length - 1]
@@ -82,7 +107,7 @@ export function mongoRemovals(
     },
 
     async ensureIndexes() {
-      await coll.createIndex({ collection: 1, access: 1, at: 1, _id: 1 })
+      await coll.createIndex(LOOKUP)
       await coll.createIndex({ at: 1 }, { expireAfterSeconds: ttlSeconds })
     },
   }

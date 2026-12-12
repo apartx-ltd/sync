@@ -11,6 +11,7 @@ import { SyncError, type Change, type StreamResponse } from '../src/protocol'
 import { describeSourceContract, type TestDoc } from './support/source-contract'
 import { inProcessTransport } from './support/in-process-transport'
 import { useMongo } from './support/mongo'
+import { explained } from './support/explained'
 
 type Ctx = { user: string; groups?: string[] }
 type Note = { _id: string; owner: string; scope: string; n: number } & Record<string, unknown>
@@ -30,6 +31,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const clock = { now: START }
   const collection = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => clock.now })
+  await removals.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
     collection,
     accessField: 'owner',
@@ -130,6 +132,7 @@ describe('mongoSource', () => {
       removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
       now: () => clock.now,
     })
+    await source.options.removals!.ensureIndexes()
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
     await tracked(source).insertOne(note('d1'))
     clock.now += LAG + 1
@@ -608,55 +611,10 @@ describe('mongoSource snapshot phase', () => {
   const JAN = { day: { $gte: D(1), $lt: D(32) } }
   const isIncremental = (cp: unknown) => !!cp && typeof cp === 'object' && 'id' in cp
 
-  type PageStats = { finds: number; docs: number; keys: number; stages: string[] }
-  const stagesOf = (plan: unknown, out: string[] = []): string[] => {
-    if (Array.isArray(plan)) plan.forEach((p) => stagesOf(p, out))
-    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return out
-    const rec = plan as Record<string, unknown>
-    if (typeof rec.stage === 'string') out.push(rec.stage)
-    Object.values(rec).forEach((v) => stagesOf(v, out))
-    return out
-  }
-
-  /** A collection whose every find is explained (executionStats) and counted into the current page. */
-  function measured(collection: any) {
-    const pages: PageStats[] = []
-    let current: PageStats = { finds: 0, docs: 0, keys: 0, stages: [] }
-    let finds = 0
-    const proxy = new Proxy(collection, {
-      get(c, key) {
-        if (key !== 'find') return Reflect.get(c, key)
-        return (filter: Document, opts?: Document) => {
-          finds++
-          const cursor = c.find(filter, opts)
-          const toArray = cursor.toArray.bind(cursor)
-          cursor.toArray = async () => {
-            const ex = (await cursor.clone().explain('executionStats')) as Document
-            current.finds++
-            current.docs += ex.executionStats.totalDocsExamined
-            current.keys += ex.executionStats.totalKeysExamined
-            current.stages.push(...stagesOf(ex.queryPlanner.winningPlan))
-            return toArray()
-          }
-          return cursor
-        }
-      },
-    })
-    return {
-      proxy,
-      pages,
-      finds: () => finds,
-      begin() {
-        current = { finds: 0, docs: 0, keys: 0, stages: [] }
-        pages.push(current)
-      },
-    }
-  }
-
   async function seeded(docs: Document[], over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     const db = freshDb()
     const collection = db.collection('notes')
-    const m = measured(collection)
+    const m = explained(collection)
     const source = mongoSource<Ctx, Note>({
       collection: m.proxy,
       accessField: 'owner',
@@ -672,7 +630,7 @@ describe('mongoSource snapshot phase', () => {
 
   /** Pulls the snapshot phase to its end; returns the delivered ids in order and the incremental checkpoint. */
   async function load(
-    s: { source: Awaited<ReturnType<typeof seeded>>['source']; m: ReturnType<typeof measured> },
+    s: { source: Awaited<ReturnType<typeof seeded>>['source']; m: ReturnType<typeof explained> },
     c: Ctx,
     scope: string | null,
     limit: number,
@@ -692,7 +650,7 @@ describe('mongoSource snapshot phase', () => {
     throw new Error('snapshot did not finish')
   }
 
-  function expectBounded(m: ReturnType<typeof measured>, inScope: number, limit: number, keyAllowance = 110) {
+  function expectBounded(m: ReturnType<typeof explained>, inScope: number, limit: number, keyAllowance = 110) {
     expect(m.pages.length).toBeGreaterThan(0)
     for (const p of m.pages) {
       expect(p.docs).toBeLessThanOrEqual(limit + 10)
@@ -946,5 +904,84 @@ describe('mongoSource snapshot phase', () => {
       if (!res.hasMore) break
     }
     expect(incremental).toEqual([{ id: 'c', doc: expect.objectContaining({ n: 9 }) }])
+  })
+
+  describe('a long access list in the incremental phase', () => {
+    const owners = Array.from({ length: 450 }, (_, i) => `o${pad(i)}`)
+
+    /**
+     * 450 owners with 4 docs each, ids spread across owners; then 300 docs of 300 owners are edited through
+     * `tracked()` in an order that interleaves the chunks of the access list, three edits per millisecond.
+     */
+    async function edited() {
+      const clock = { now: START + DAY }
+      const docs = owners.flatMap((owner, o) =>
+        [0, 1, 2, 3].map((k) => ({ _id: `n${pad(((o * 4 + k) * 7919) % 1800)}`, owner, n: 0 })),
+      )
+      const s = await seeded(docs, { now: () => clock.now })
+      const w = tracked(s.source)
+      for (let i = 0; i < 300; i++) {
+        const o = (i * 101) % 300
+        if (i % 3 === 0) clock.now += 1
+        await w.updateOne({ _id: docs[o * 4]._id as any }, { $set: { n: i + 1 } })
+      }
+      return { ...s, clock, docs }
+    }
+
+    /** Pages the incremental phase from `cp` to its end; the ids of every page and its checkpoint. */
+    async function drain(s: Awaited<ReturnType<typeof edited>>, groups: string[], cp: unknown, limit: number) {
+      const pages: { ids: string[]; checkpoint: unknown }[] = []
+      for (let i = 0; i < 1000; i++) {
+        const res = await s.source.pull({ user: 'x', groups }, { scope: null, checkpoint: cp, limit })
+        expect(res.changes.length).toBeLessThanOrEqual(limit)
+        pages.push({ ids: ids(res.changes), checkpoint: res.checkpoint })
+        cp = res.checkpoint
+        if (!res.hasMore) return pages
+      }
+      throw new Error('did not drain')
+    }
+
+    const sorted = async (s: Awaited<ReturnType<typeof edited>>, groups: string[], cp: unknown) =>
+      (
+        await s.collection
+          .find({ owner: { $in: groups }, updatedAt: { $gte: new Date((cp as { t: number }).t) } })
+          .sort({ updatedAt: 1, _id: 1 })
+          .toArray()
+      ).map((d) => String(d._id))
+
+    it('the incremental phase stays sort-free with 450 access values', async () => {
+      const s = await edited()
+      const { cp } = await load(s, { user: 'x', groups: owners }, null, 500)
+      s.m.begin()
+      const res = await s.source.pull({ user: 'x', groups: owners }, { scope: null, checkpoint: cp, limit: 50 })
+      expect(res.changes).toHaveLength(50)
+      const page = s.m.pages.at(-1)!
+      expect(page.stages.filter((st) => st === 'SORT')).toEqual([]) // SORT_MERGE is fine
+      expect(page.finds).toBe(5) // 450 / ACCESS_CHUNK
+      expect(page.docs).toBeLessThanOrEqual(5 * 51)
+    })
+
+    it('pages of a long access list equal one sorted read', async () => {
+      const s = await edited()
+      const { cp } = await load(s, { user: 'x', groups: owners }, null, 500)
+      const pages = await drain(s, owners, cp, 7)
+      const seen = pages.flatMap((p) => p.ids)
+      const expected = await sorted(s, owners, cp)
+      expect(expected).toHaveLength(300)
+      expect(seen).toEqual(expected)
+    })
+
+    it.each([0, 100, 101])('an access list of %i values, one of them twice, pages like the deduplicated list', async (n) => {
+      const s = await edited()
+      // every third owner, so the list holds edited and untouched owners
+      const list = owners.filter((_, i) => i % 3 === 0).concat(owners.filter((_, i) => i % 3 !== 0)).slice(0, n)
+      // the repeat goes last, past the chunk boundary at 100: chunked as is, it would read its docs twice
+      const twice = n > 0 ? [...list, list[0]] : []
+      const { cp } = await load(s, { user: 'x', groups: list }, null, 500)
+      const plain = await drain(s, list, cp, 7)
+      const doubled = await drain(s, twice, cp, 7)
+      expect(doubled).toEqual(plain)
+      expect(plain.flatMap((p) => p.ids)).toEqual(await sorted(s, list, cp))
+    })
   })
 })

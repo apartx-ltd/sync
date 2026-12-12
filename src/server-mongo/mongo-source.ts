@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
+import { ACCESS_CHUNK, chunks, mergeSorted } from './merge'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
 
@@ -210,9 +211,9 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
  * `access` must be the visibility boundary. A narrowing `filter` will reveal the ids (not the contents) of
  * docs removed within the same access value, and sibling scopes receive harmless deletes for ids they never
  * had. With a filter function instead of `access` there are no removal events at all: deletions surface only
- * through the client's reconciliation (`reconcileAfter`). In the incremental phase, with more than about 200
- * access values per caller MongoDB stops merging the per-value index ranges and sorts in memory the docs
- * changed since the checkpoint.
+ * through the client's reconciliation (`reconcileAfter`). In the incremental phase a long access list is read
+ * in chunks of `ACCESS_CHUNK` values, one query each in index order, merged in the process: no in-memory sort
+ * whatever the number of access values.
  */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {
   const byAccess = !!o.accessField && !!o.access
@@ -435,13 +436,23 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
       // Docs: from the volatile keyset when the round already paged past the horizon, else from the durable one.
       const from = cp?.v ?? cp
-      const filter = and(cond, from ? after(from.t, from.id) : alive)
+      const position = from ? after(from.t, from.id) : alive
       const sort: Record<string, 1> = { [u]: 1, _id: 1 }
       // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
+      // A long access list is read per chunk, each in index order, and merged here: past ~200 values in one
+      // `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first limit + 1 of the chunks.
       const docs = snapshotFields
-        ? await readIndexed(filter, incremental, sort, limit + 1)
+        ? mergeSorted(
+            await Promise.all(
+              chunks([...new Set(A)], ACCESS_CHUNK).map((part) =>
+                readIndexed(and({ [accessField!]: { $in: part } }, scopeCond, position), incremental, sort, limit + 1),
+              ),
+            ),
+            (p, q) => timeOf(p) - timeOf(q) || (p._id < q._id ? -1 : p._id > q._id ? 1 : 0),
+            limit + 1,
+          )
         : await collection
-            .find(filter, projection ? { projection } : {})
+            .find(and(cond, position), projection ? { projection } : {})
             .sort(sort)
             .limit(limit + 1)
             .toArray()
