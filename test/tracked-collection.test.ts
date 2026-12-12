@@ -63,6 +63,19 @@ describe('Tracked.bulkWrite', () => {
     expect(await real.countDocuments()).toBe(0)
   })
 
+  it('bulkWrite refuses an upsert without a string _id before running any', async () => {
+    const { t, real } = setup()
+    const insert = { insertOne: { document: { _id: 'a', owner: 'u1' } } }
+    for (const bad of [
+      { updateOne: { filter: { owner: 'u1' }, update: { $set: { n: 1 } }, upsert: true } },
+      { updateOne: { filter: { owner: 'u1' }, update: { owner: 'u1' }, upsert: true } },
+      { replaceOne: { filter: { owner: 'u1' }, replacement: { owner: 'u1' }, upsert: true } },
+    ]) {
+      await expect(t.bulkWrite([insert, bad])).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(await real.countDocuments()).toBe(0)
+  })
+
   it('bulkWrite stops at the first failure and keeps what ran', async () => {
     const { t, real } = setup()
     await real.insertOne({ _id: 'dup' as any, owner: 'u1' })
@@ -116,7 +129,12 @@ describe('trackedCollection', () => {
     expect(await c.findOneAndDelete({ _id: 'c' })).toBeNull()
     expect(await c.deleteOne({ _id: 'b' })).toEqual({ acknowledged: true, deletedCount: 1 })
     expect(await c.deleteMany({ owner: 'u1' })).toEqual({ acknowledged: true, deletedCount: 1 })
-    expect(await c.bulkWrite([{ insertOne: { document: { _id: 'd', owner: 'u1' } } }])).toEqual({ ...zero, insertedCount: 1 })
+    expect(await c.bulkWrite([{ insertOne: { document: { _id: 'd', owner: 'u1' } } }])).toEqual({
+      ...zero,
+      insertedCount: 1,
+      insertedIds: { 0: 'd' },
+      upsertedIds: {},
+    })
     expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000) })
   })
 
@@ -151,11 +169,40 @@ describe('trackedCollection', () => {
     expect((await c.indexes()).map((i) => i.name)).toContain('owner_1')
   })
 
-  it('untracked write methods throw and name the way out', () => {
-    const { c } = setup()
-    for (const name of ['initializeOrderedBulkOp', 'initializeUnorderedBulkOp', 'findOneAndReplace', 'drop', 'rename'] as const) {
+  it('untracked write methods throw and name the way out', async () => {
+    const { c, real } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1' })
+    for (const name of ['initializeOrderedBulkOp', 'initializeUnorderedBulkOp'] as const) {
       expect(() => (c as any)[name]()).toThrow(`${name} is not tracked: use bulkWrite or the untracked collection`)
     }
+    // Async in the driver: they reject rather than throw.
+    for (const name of ['findOneAndReplace', 'drop', 'rename'] as const) {
+      const p = (c as any)[name]()
+      expect(p).toBeInstanceOf(Promise)
+      await expect(p).rejects.toThrow(`${name} is not tracked: use bulkWrite or the untracked collection`)
+    }
+    expect(await real.countDocuments()).toBe(1)
+  })
+
+  it('bulkWrite reports insertedIds and upsertedIds by op index', async () => {
+    const { c, real } = setup()
+    await real.insertOne({ _id: 'old' as any, owner: 'u1', n: 1 })
+    expect(
+      await c.bulkWrite([
+        { insertOne: { document: { _id: 'a', owner: 'u1' } } },
+        { updateOne: { filter: { _id: 'up' }, update: { $set: { owner: 'u1' } }, upsert: true } },
+        { updateOne: { filter: { _id: 'old' }, update: { $set: { n: 2 } } } },
+        { replaceOne: { filter: { _id: 'rep' }, replacement: { owner: 'u1' }, upsert: true } },
+      ]),
+    ).toEqual({
+      ...zero,
+      insertedCount: 1,
+      matchedCount: 1,
+      modifiedCount: 1,
+      upsertedCount: 2,
+      insertedIds: { 0: 'a' },
+      upsertedIds: { 1: 'up', 3: 'rep' },
+    })
   })
 
   it('a write through it reaches a pulling client as a change', async () => {
