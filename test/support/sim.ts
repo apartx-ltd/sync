@@ -304,7 +304,7 @@ function mongoBackend(
     record: (collection, entries) => log.record(collection, entries),
     ensureIndexes: () => log.ensureIndexes(),
     async read(collection, access, r) {
-      const { match, ...unmatched } = r
+      const { match, roots: _roots, ...unmatched } = r
       if (o.leak) return log.read(collection, access, unmatched)
       const page = await log.read(collection, access, r)
       if (!match) return page

@@ -3,7 +3,7 @@ import { MongoServerError, type Collection, type Document, type Filter } from 'm
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
-import { ACCESS_CHUNK, chunks, mergeSorted } from './merge'
+import { ACCESS_CHUNK, chunks, compareIds, mergeSorted, missingHint } from './merge'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
 
@@ -172,9 +172,9 @@ const and = (...filters: Query[]): Query => {
 /** Later of two removal cursors. */
 const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
 
-/** Later of two (t, id) positions. */
+/** Later of two (t, id) positions, ids in MongoDB's order. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
-  b.t > a.t || (b.t === a.t && b.id > a.id) ? b : a
+  b.t > a.t || (b.t === a.t && compareIds(b.id, a.id) > 0) ? b : a
 
 /**
  * The projection to read with: `fields` plus the bookkeeping fields, and which of those
@@ -259,11 +259,15 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   // scope only, so every field the scope and the filter read must be among them.
   const narrowed = byAccess && !!removals
   const logged = [accessField!, ...(o.membershipFields ?? [])]
-  /** The scope condition as a removal log match; `null` reads the log unnarrowed. */
-  const removalMatch = (cond: Query): Query | null => {
+  // A write logs the value of a top-level field; a path would never be captured.
+  for (const f of o.membershipFields ?? []) {
+    if (f.includes('.') || f.startsWith('$')) throw new Error(`mongoSource: membershipFields entry ${f} must be a top-level field`)
+  }
+  /** The scope condition as a removal log match and the root fields it reads; `null` reads the log unnarrowed. */
+  const removalMatch = (cond: Query): { match: Query; roots: string[] } | null => {
     try {
-      const match = membershipMatch(cond, logged)
-      return match && Object.keys(match).length > 0 ? match : null
+      const m = membershipMatch(cond, logged)
+      return m && Object.keys(m.match).length > 0 ? m : null
     } catch (e) {
       if (!(e instanceof MembershipFieldError)) throw e
       throw new Error(`${collection.collectionName}: scope or filter reads ${e.field}, add it to membershipFields`)
@@ -351,8 +355,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         .limit(limit)
         .toArray()
     } catch (e) {
-      if (e instanceof Error && /hint/i.test(e.message)) {
-        throw new Error(`${collection.collectionName}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`)
+      if (missingHint(e)) {
+        throw new Error(`${collection.collectionName}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`, { cause: e })
       }
       throw e
     }
@@ -441,7 +445,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       if (parsed === 'invalid') return reset
       const A = await accessOf(ctx, memo)
       const scopeCond = await scoped(ctx, scope)
-      const match = narrowed ? removalMatch(scopeCond) : null
+      const narrow = narrowed ? removalMatch(scopeCond) : null
       const a = o.accessVersion
         ? await o.accessVersion(ctx)
         : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
@@ -470,7 +474,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
                 readIndexed(and({ [accessField!]: { $in: part } }, scopeCond, position), incremental, sort, limit + 1),
               ),
             ),
-            (p, q) => timeOf(p) - timeOf(q) || (p._id < q._id ? -1 : p._id > q._id ? 1 : 0),
+            (p, q) => timeOf(p) - timeOf(q) || compareIds(p._id, q._id),
             limit + 1,
           )
         : await collection
@@ -508,7 +512,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
           after: vr ?? r,
           untilMs: at,
           limit: REMOVALS_PER_PULL,
-          ...(match ? { match } : {}),
+          ...(narrow ?? {}),
         })
         hasMore = ev.more
         const next = ev.next ?? vr ?? r

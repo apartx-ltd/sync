@@ -1,6 +1,6 @@
 import { ObjectId, type Db, type Document, type Filter } from 'mongodb'
 import { SyncError } from '../protocol'
-import { ACCESS_CHUNK, chunks, mergeSorted } from './merge'
+import { ACCESS_CHUNK, chunks, mergeSorted, missingHint } from './merge'
 
 /** Position in the log: `id` is the hex ObjectId of the log document. */
 export interface RemovalCursor {
@@ -17,21 +17,27 @@ export interface Removals {
   readonly ttlDays: number
   /**
    * Failures reject; see `tracked` for what that means for the write. `fields` are the doc's access and
-   * membership values before the write (only those it had), which `read` matches a scope against.
+   * membership values before the write (only those it had), which `read` matches a scope against; `logged`
+   * names the fields the writer kept, present on the doc or not.
    */
-  record(collection: string, entries: { id: string; access: string; fields?: Record<string, unknown> }[]): Promise<void>
+  record(
+    collection: string,
+    entries: { id: string; access: string; fields?: Record<string, unknown>; logged?: string[] }[],
+  ): Promise<void>
   /**
    * Events with `at <= untilMs`, strictly after `after` in (at, _id) order, oldest first.
    * Capped by `limit`: `more` is true and `next` is the last returned event. Otherwise `more` is false
    * and `next` is `{ at: untilMs, id: max }` (or `after` when that is not ahead of it).
-   * `match`, a filter on `fields.*`, keeps only the events it matches; an event without `fields` (written
-   * by 0.3) always matches. `more` and `next` count the events returned.
+   * `match`, a filter on `fields.*` that reads the root fields `roots` (required with it), keeps only the
+   * events it matches. An event is matched only when its `logged` names hold every one of `roots`: one written
+   * without `fields` (by 0.3) or before a field of `roots` was logged always passes, since a missing value
+   * there says nothing. `more` and `next` count the events returned.
    * Reads through the index `ensureIndexes()` creates: without it (and an access list) `read` fails.
    */
   read(
     collection: string,
     access: string[],
-    o: { after: RemovalCursor | null; untilMs: number; limit: number; match?: Filter<Document> },
+    o: { after: RemovalCursor | null; untilMs: number; limit: number; match?: Filter<Document>; roots?: string[] },
   ): Promise<{ ids: string[]; next: RemovalCursor | null; more: boolean }>
   /** Creates the lookup index `read` requires and the TTL index; call it before the first `read`. */
   ensureIndexes(): Promise<void>
@@ -43,6 +49,7 @@ interface RemovalDoc {
   access: string
   at: Date
   fields?: Record<string, unknown>
+  logged?: string[]
 }
 
 export function mongoRemovals(
@@ -63,13 +70,21 @@ export function mongoRemovals(
       if (entries.length === 0) return
       const at = new Date(now())
       await coll.insertMany(
-        entries.map((e) => ({ collection, id: e.id, access: e.access, at, ...(e.fields ? { fields: e.fields } : {}) })),
+        entries.map((e) => ({
+          collection,
+          id: e.id,
+          access: e.access,
+          at,
+          ...(e.fields ? { fields: e.fields } : {}),
+          ...(e.logged ? { logged: e.logged } : {}),
+        })),
       )
     },
 
-    async read(collection, access, { after, untilMs, limit, match }) {
+    async read(collection, access, { after, untilMs, limit, match, roots }) {
       if (!Number.isInteger(limit) || limit < 1) throw new SyncError('bad_request', 'limit must be an integer >= 1')
       if (!Number.isFinite(untilMs)) throw new SyncError('bad_request', 'untilMs must be a finite number')
+      if (match && !Array.isArray(roots)) throw new SyncError('bad_request', 'match needs roots')
       if (after && !(Number.isFinite(after.at) && typeof after.id === 'string' && /^[0-9a-f]{24}$/.test(after.id))) {
         throw new SyncError('bad_request', 'invalid removal cursor')
       }
@@ -82,7 +97,11 @@ export function mongoRemovals(
       const position: Filter<RemovalDoc> = after
         ? { at: { $gte: new Date(after.at), $lte: new Date(untilMs) }, $nor: [{ at: new Date(after.at), _id: { $lte: new ObjectId(after.id) } }] }
         : { at: { $lte: new Date(untilMs) } }
-      const scoped: Filter<RemovalDoc> = match ? { $or: [{ fields: { $exists: false } }, match as Filter<RemovalDoc>] } : {}
+      // An event without the values of every field the match reads (0.3 format, or logged before a field was
+      // added to membershipFields) cannot be told apart: it passes. A missing `logged` passes `$not: { $all }`.
+      const scoped: Filter<RemovalDoc> = match
+        ? { $or: [{ fields: { $exists: false } }, { logged: { $not: { $all: roots } } }, match as Filter<RemovalDoc>] }
+        : {}
       // Hinted: near the end of the log the planner may otherwise pick the TTL index and sort.
       const pages = await Promise.all(
         chunks([...new Set(access)], ACCESS_CHUNK).map((part) =>
@@ -94,8 +113,8 @@ export function mongoRemovals(
             .toArray(),
         ),
       ).catch((e: unknown) => {
-        if (e instanceof Error && /hint/i.test(e.message)) {
-          throw new Error(`${coll.collectionName}: index ${JSON.stringify(LOOKUP)} is missing, call ensureIndexes()`)
+        if (missingHint(e)) {
+          throw new Error(`${coll.collectionName}: index ${JSON.stringify(LOOKUP)} is missing, call ensureIndexes()`, { cause: e })
         }
         throw e
       })

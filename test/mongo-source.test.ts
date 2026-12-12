@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ObjectId, type Document } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
 import { mongoRemovals } from '../src/server-mongo/removals'
+import { compareIds } from '../src/server-mongo/merge'
 import { tracked } from '../src/server-mongo/tracked'
 import { createSyncServer } from '../src/server/index'
 import { createSync } from '../src/create-sync'
@@ -1041,6 +1042,43 @@ describe('mongoSource snapshot phase', () => {
       expect(doubled).toEqual(plain)
       expect(plain.flatMap((p) => p.ids)).toEqual(await sorted(s, list, cp))
     })
+
+    it('ids of one millisecond in two chunks merge in MongoDB order (UTF-8 bytes), not JavaScript order', async () => {
+      // JavaScript puts U+1F600 (surrogates D83D DE00) before U+E000; UTF-8 puts U+E000 (EE..) before it (F0..)
+      expect('\u{1F600}' < '').toBe(true)
+      const clock = { now: START + DAY }
+      const s = await seeded([], { now: () => clock.now })
+      const groups = owners.slice(0, 101)
+      const { cp } = await load(s, { user: 'x', groups }, null, 10)
+      const at = new Date(clock.now - LAG + 1)
+      // one owner in each chunk of the access list
+      await s.collection.insertMany([
+        { _id: '\u{1F600}', owner: groups[0], n: 0, updatedAt: at },
+        { _id: '', owner: groups[100], n: 0, updatedAt: at },
+      ] as any[])
+      clock.now += 2 * LAG
+      const mongoOrder = (await s.collection.find({}).sort({ updatedAt: 1, _id: 1 }).toArray()).map((d) => String(d._id))
+      expect(mongoOrder).toEqual(['', '\u{1F600}'])
+      const seen: string[] = []
+      let checkpoint: unknown = cp
+      for (let i = 0; i < 10; i++) {
+        const res = await s.source.pull({ user: 'x', groups }, { scope: null, checkpoint, limit: 1 })
+        seen.push(...ids(res.changes))
+        checkpoint = res.checkpoint
+        if (!res.hasMore) break
+      }
+      expect(seen).toEqual(mongoOrder)
+    })
+  })
+})
+
+describe('compareIds', () => {
+  it('orders by UTF-8 bytes, as MongoDB does', () => {
+    expect(compareIds('', '\u{1F600}')).toBeLessThan(0)
+    expect(compareIds('\u{1F600}', '')).toBeGreaterThan(0)
+    expect(compareIds('', '\u{1F600}')).toBeLessThan(0)
+    expect(compareIds('a', 'a')).toBe(0)
+    expect(compareIds('a', 'b')).toBeLessThan(0)
   })
 })
 
@@ -1105,6 +1143,25 @@ describe('mongoSource removal log narrowed to the scope', () => {
     expect(() => mongoSource<Ctx, Note>({ ...base, filter: { kind: 'public' } })).not.toThrow()
   })
 
+  it('a pull without the required indexes fails, pointing at requiredIndexes() and keeping the server error', async () => {
+    const db = freshDb()
+    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] })
+    // on a collection that does not exist yet any hint passes
+    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START) } as any)
+    const err = await source.pull(ctx, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/^notes: index .* is missing, create requiredIndexes\(\)$/)
+    expect((err as Error).cause).toMatchObject({ name: 'MongoServerError', code: 2 })
+  })
+
+  it('a dotted membershipFields entry fails at creation, naming it', () => {
+    const db = freshDb()
+    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place.city'] })).toThrow(
+      'mongoSource: membershipFields entry place.city must be a top-level field',
+    )
+    expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place'] })).not.toThrow()
+  })
+
   it('a scope reading a field outside membershipFields fails the pull, naming the field', async () => {
     const { source } = await setup({ scope: (s) => ({ kind: s }), membershipFields: ['day'] })
     const err = await pull(source, null, 'public').catch((e: unknown) => e)
@@ -1163,6 +1220,27 @@ describe('mongoSource removal log narrowed to the scope', () => {
       ['place'],
     )
     expect(got).toEqual({ x: ['a'] })
+  })
+
+  it('an event logged before a field joined membershipFields reaches a scope on that field; one logged after is narrowed', async () => {
+    const scopes: Record<string, Document> = { pub: { kind: 'public' }, priv: { kind: 'private' } }
+    const s = await setup({ scope: (name) => scopes[name] ?? throwInvalidScope(), membershipFields: ['kind'] })
+    for (const id of ['a', 'b']) await s.put(doc({ _id: id, kind: 'public' }))
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const name of Object.keys(scopes)) cps[name] = (await pull(s.source, null, name)).checkpoint
+    // `a` is removed by a writer configured before `kind` was added to membershipFields
+    await tracked({ options: { ...s.source.options, membershipFields: [] } }).deleteOne({ _id: 'a' as any })
+    await s.w.deleteOne({ _id: 'b' as any })
+    const events = await s.db.collection('sync-removals').find({}, { projection: { _id: 0, id: 1, fields: 1, logged: 1 } }).sort({ id: 1 }).toArray()
+    expect(events).toEqual([
+      { id: 'a', fields: { owner: 'u1' }, logged: ['owner'] },
+      { id: 'b', fields: { owner: 'u1', kind: 'public' }, logged: ['owner', 'kind'] },
+    ])
+    s.settle()
+    const got: Record<string, string[]> = {}
+    for (const name of Object.keys(scopes)) got[name] = deleted((await pull(s.source, cps[name], name)).changes)
+    expect(got).toEqual({ pub: ['a', 'b'], priv: ['a'] })
   })
 
   it('a scope filter with $expr does not narrow the log: the removal reaches both streams', async () => {

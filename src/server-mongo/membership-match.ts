@@ -12,10 +12,11 @@ export class MembershipFieldError extends Error {
  * `fields.`, through `$and` / `$or` / `$nor`. Throws `MembershipFieldError` when the root of a path (up to the
  * first dot) is not in `allowed`. `null` when the tree holds another top-level operator (`$expr`, `$where`,
  * `$text`, ...) or a condition on `_id`: such a filter cannot be rewritten and the log is read unnarrowed.
- * An empty filter gives `{}`.
+ * `roots` are the root field names the match reads, each once. An empty filter gives `{}` and no roots.
  */
-export function membershipMatch(filter: Filter<Document>, allowed: string[]): Filter<Document> | null {
+export function membershipMatch(filter: Filter<Document>, allowed: string[]): { match: Filter<Document>; roots: string[] } | null {
   let rewritable = true
+  const roots = new Set<string>()
   const walk = (f: Document): Document => {
     const out: Document = {}
     for (const [key, value] of Object.entries(f)) {
@@ -30,10 +31,11 @@ export function membershipMatch(filter: Filter<Document>, allowed: string[]): Fi
       }
       const root = key.split('.')[0]
       if (!allowed.includes(root)) throw new MembershipFieldError(root)
+      roots.add(root)
       out[`fields.${key}`] = value
     }
     return out
   }
   const match = walk(filter)
-  return rewritable ? match : null
+  return rewritable ? { match, roots: [...roots] } : null
 }

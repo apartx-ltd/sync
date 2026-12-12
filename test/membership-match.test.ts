@@ -4,12 +4,18 @@ import { membershipMatch } from '../src/server-mongo/membership-match'
 
 describe('membershipMatch', () => {
   it('prefixes field paths with fields.', () => {
-    expect(membershipMatch({ day: { $gte: 'a', $lt: 'b' } }, ['owner', 'day'])).toEqual({ 'fields.day': { $gte: 'a', $lt: 'b' } })
+    expect(membershipMatch({ day: { $gte: 'a', $lt: 'b' } }, ['owner', 'day'])).toEqual({
+      match: { 'fields.day': { $gte: 'a', $lt: 'b' } },
+      roots: ['day'],
+    })
   })
 
-  it('recurses into $and, $or and $nor, dotted paths keep their tail', () => {
+  it('recurses into $and, $or and $nor, dotted paths keep their tail; roots are read once each', () => {
     expect(membershipMatch({ $or: [{ day: 'a' }, { $and: [{ 'place.city': 'x' }, { $nor: [{ day: 'b' }] }] }] }, ['day', 'place']))
-      .toEqual({ $or: [{ 'fields.day': 'a' }, { $and: [{ 'fields.place.city': 'x' }, { $nor: [{ 'fields.day': 'b' }] }] }] })
+      .toEqual({
+        match: { $or: [{ 'fields.day': 'a' }, { $and: [{ 'fields.place.city': 'x' }, { $nor: [{ 'fields.day': 'b' }] }] }] },
+        roots: ['day', 'place'],
+      })
   })
 
   it('throws naming a field whose root is not allowed', () => {
@@ -25,7 +31,7 @@ describe('membershipMatch', () => {
     expect(membershipMatch({ $and: [{ day: 'a' }, { $or: [{ $where: 'true' }] }] }, ['day'])).toBeNull()
   })
 
-  it('an empty filter gives an empty match', () => {
-    expect(membershipMatch({}, [])).toEqual({})
+  it('an empty filter gives an empty match and no roots', () => {
+    expect(membershipMatch({}, [])).toEqual({ match: {}, roots: [] })
   })
 })
