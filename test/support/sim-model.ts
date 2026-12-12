@@ -17,7 +17,8 @@ export function canon(value: unknown): string {
 // ---------------------------------------------------------------------------------------------------------
 // The domain: notes owned by a user, each in one scope
 
-export type Note = Doc & { owner: string; scope: string; title: string; n: number }
+/** `title`: on MongoDB a snapshot index field, a number on half the server-written docs (see `serverTitle`). */
+export type Note = Doc & { owner: string; scope: string; title: string | number; n: number }
 export type Ctx = { owner: string; god?: true }
 
 export const SCOPES = ['a', 'b', 'c']
@@ -207,7 +208,7 @@ export type Snapshot = {
   outbox: { seq: number; name: string; args: unknown; sent?: true; online?: true; cancel?: true }[]
   rejected: { seq: number; name: string; reason: { code: string } }[]
   members: { collection: string; scope: string; id: string; ack?: number }[]
-  streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean; doubts?: boolean; gen?: number; sweepPending?: boolean }[]
+  streams: { key: string; collection: string; scope: string | null; checkpoint: unknown; acked?: number; leases?: Record<string, number>; dirty?: boolean; doubts?: boolean; doubtsChecked?: boolean; gen?: number; sweepPending?: boolean }[]
   meta: Map<string, unknown>
 }
 

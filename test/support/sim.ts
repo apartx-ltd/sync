@@ -3,7 +3,8 @@
  * database) against one server, through gated in-process transports. Every request parks at its gate; the
  * simulator decides, from a seeded PRNG, which parked call goes next and how (delivered, request lost,
  * response lost), interleaved with mutations, rounds, server-side writes, handler crashes, scope changes,
- * tab restarts and clock jumps. Invariants are checked after every step and once the system is quiet.
+ * tab restarts and crashes, and clock jumps. Invariants are checked after every step and once the system is quiet;
+ * before quiescence, a scripted ghost probe per client (`ghostProbe`) exercises guest pulls.
  *
  * Nothing here uses `Math.random` or a real timer: idle detection counts the `setImmediate` callbacks that
  * fake-indexeddb schedules, and every clock is a simulated one.
@@ -17,7 +18,8 @@ import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type 
 import { createSyncServer, memoryJournal, type Journal, type MutationHandler, type Outcome, type Source, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
-import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource } from '../../src/server-mongo/index'
+import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
+import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
 import {
@@ -56,9 +58,12 @@ export type SimOptions = {
    * - `under-ack`: pull responses carry `ackedThrough - 1`, so a delivered effect is replayed again;
    * - `fresh-result`: an online push whose `seq` is recorded `ok` (checked once the server answered, since the client
    *   never repeats an online push: a stopped one becomes a cancel) answers what running the handler again would
-   *   answer, not the recorded result.
+   *   answer, not the recorded result;
+   * - `skip-guest-pull`: a pulled stream outside the tab's active scopes (a guest) is answered with an error, as if
+   *   the client never pulled it as a guest;
+   * - `leak-removals`: the MongoDB removal log ignores `match`, so a stream gets the removals of every scope.
    */
-  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack' | 'fresh-result'
+  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack' | 'fresh-result' | 'skip-guest-pull' | 'leak-removals'
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -131,6 +136,32 @@ type Tab = {
   instance: number
   /** The instance finished opening its database. */
   ready: boolean
+  /** Counts scope changes, so a watched round knows its keys stayed the same. */
+  epoch: number
+}
+
+/**
+ * A round G1 checks once it ends: started by `pull()` after the watch was taken, so it reads the server as of
+ * then or later. `gone`: docs its own streams held then that the server already showed this client in no scope.
+ * `tainted`: why the round proves nothing (a lost or failed request, a server stream error, a scope or clock
+ * change, the instance gone); a round that then resolves anyway was cut short.
+ */
+type Watch = {
+  client: Client
+  tab: Tab
+  sync: AnySync
+  transport: Gated
+  epoch: number
+  clock: number
+  order: number
+  gone: string[]
+  /** Docs some queued mutation named while the round ran. */
+  touched: Set<string>
+  /** Streams pulled outside the tab's own scopes. */
+  guests: number
+  requests: number
+  tainted: string | null
+  state: 'running' | 'done' | 'failed'
 }
 
 type Client = {
@@ -246,23 +277,52 @@ type StoredNote = Note & { updatedAt: Date }
 const byId = (id: string): Filter<any> => ({ _id: id })
 type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource<Ctx, Note> }
 
+/** 250 access values, three chunks of `ACCESS_CHUNK`: the owner in the middle of the second, the rest hold no docs. */
+function wideAccess(owner: string): string[] {
+  const list = Array.from({ length: 249 }, (_, k) => `${owner}~${String(k).padStart(3, '0')}`)
+  list.splice(ACCESS_CHUNK * 1.5, 0, owner)
+  return list
+}
+
 /**
- * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1 }`, the removal log,
- * `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through `tracked()`, or through `writeHooks`
- * around driver calls when `hooked()` says so; `raw` bypasses both.
+ * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1, title: 1 }` (a title
+ * is a string or a number), the removal log narrowed by `membershipFields: ['scope']`, `mongoJournal`, CRUD writes,
+ * every clock the simulator's. Writes go through `tracked()`, or through `writeHooks` around driver calls when
+ * `hooked()` says so; `raw` bypasses both. `wide`: the owner whose access list is `wideAccess`, read in chunks.
+ * `narrowed(n)` counts removal events a read left out because of its `match`; `leak` reads the log without it.
  */
-function mongoBackend(db: Db, clock: { t: number }, hooked: () => boolean): MongoBackend {
+function mongoBackend(
+  db: Db,
+  clock: { t: number },
+  hooked: () => boolean,
+  o: { wide: string | null; leak: boolean; narrowed(n: number): void },
+): MongoBackend {
   const raw = db.collection<StoredNote>('notes')
-  const removals = mongoRemovals(db, { now: () => clock.t })
+  const log = mongoRemovals(db, { now: () => clock.t })
+  const removals: Removals = {
+    ttlDays: log.ttlDays,
+    record: (collection, entries) => log.record(collection, entries),
+    ensureIndexes: () => log.ensureIndexes(),
+    async read(collection, access, r) {
+      const { match, ...unmatched } = r
+      if (o.leak) return log.read(collection, access, unmatched)
+      const page = await log.read(collection, access, r)
+      if (!match) return page
+      const all = await log.read(collection, access, unmatched)
+      const kept = new Set(page.ids)
+      o.narrowed(all.ids.filter((id) => !kept.has(id)).length)
+      return page
+    },
+  }
   const source = mongoSource<Ctx, Note>({
     collection: raw,
     accessField: 'owner',
-    access: (ctx) => [ctx.owner],
+    access: (ctx) => (ctx.owner === o.wide ? wideAccess(ctx.owner) : [ctx.owner]),
     scope: (s) => {
       if (!SCOPES.includes(s)) throw new SyncError('invalid_scope', `unknown scope: ${s}`)
       return { scope: s }
     },
-    snapshotIndex: { scope: 1 },
+    snapshotIndex: { scope: 1, title: 1 },
     fields: { updatedAt: 0 },
     membershipFields: ['scope'],
     removals,
@@ -278,7 +338,7 @@ function mongoBackend(db: Db, clock: { t: number }, hooked: () => boolean): Mong
     async init() {
       for (const key of source.requiredIndexes()) await raw.createIndex(key)
       await journalCollection.createIndexes(journal.requiredIndexes())
-      await removals.ensureIndexes()
+      await log.ensureIndexes()
     },
     async docs() {
       const docs = new Map<string, Note>()
@@ -386,6 +446,18 @@ class Simulation {
   handlers: Record<string, MutationHandler<Ctx>> = {}
   server!: SyncServer<Ctx>
   simServer!: SyncServer<Ctx>
+  /** MongoDB: the owner whose access list is `wideAccess`, on every other seed. */
+  wide: string | null = null
+  /** `owner|scope|id` of every doc version the server ever had (raw writes too): L1's history. */
+  visible = new Set<string>()
+  /** Instances thrown away without `close()` (`stepCrash`): closed only at quiescence. */
+  crashed: AnySync[] = []
+  /** Transports of crashed instances: every call they make is lost. */
+  dead = new Set<Gated>()
+  /** Rounds started by `pull()` whose end G1 checks. */
+  watches: Watch[] = []
+  /** A violation found inside a transport callback, thrown by the next `checkStep`. */
+  pendingViolation: Violation | null = null
 
   constructor(
     public o: SimOptions,
@@ -395,10 +467,17 @@ class Simulation {
     this.rand = mulberry32(o.seed)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
-      this.mongo = mongoBackend(o.mongo!(), this.serverClock, () => {
+      // Every other seed, the first client reads through 250 access values.
+      this.wide = o.seed % 2 === 0 ? 'u0' : null
+      const hooked = () => {
         if (!this.chance(0.5)) return false
         this.count('hookedWrite')
         return true
+      }
+      this.mongo = mongoBackend(o.mongo!(), this.serverClock, hooked, {
+        wide: this.wide,
+        leak: o.breakage === 'leak-removals',
+        narrowed: (n) => this.count('narrowedRemoval', n),
       })
       this.backend = this.mongo
     } else this.backend = memoryBackend(this.serverClock)
@@ -419,6 +498,7 @@ class Simulation {
   }
 
   recordVersion(id: string, doc: Note | null): void {
+    if (doc) this.visible.add(`${doc.owner}|${doc.scope}|${id}`)
     const versions = this.history.get(id) ?? []
     versions.push({ order: ++this.order, doc: doc && structuredClone(doc) })
     this.history.set(id, versions)
@@ -585,7 +665,7 @@ class Simulation {
     if (this.mongo && this.chance(0.2)) return this.rawWrite(docs, owner, ids)
     const r = this.rand()
     if (ids.length === 0 || r < 0.3) {
-      const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'server', n: Math.floor(this.rand() * 4) }
+      const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('server'), n: Math.floor(this.rand() * 4) }
       await this.serverPut(doc)
       this.log.push({ kind: 'put', doc: structuredClone(doc) })
       this.note(`server put ${doc._id} ${owner}/${doc.scope}`)
@@ -599,7 +679,7 @@ class Simulation {
       return
     }
     const d = docs.get(id)!
-    const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: `s${this.idCounter}` }
+    const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: this.serverTitle(`s${this.idCounter}`) }
     await this.serverPut(next)
     this.log.push({ kind: 'put', doc: structuredClone(next) })
     this.note(`server update ${id} → ${next.scope}/n${next.n}/${next.title}`)
@@ -625,13 +705,15 @@ class Simulation {
     if (ids.length > 0 && r < 0.7) {
       const id = this.pick(ids)
       const next: Note = { ...docs.get(id)!, scope: this.pick(SCOPES) }
+      this.visible.add(`${owner}|${next.scope}|${id}`)
       await raw.updateOne({ _id: id }, { $set: { scope: next.scope } })
       this.rawIds.add(id)
       this.log.push({ kind: 'put', doc: structuredClone(next) })
       this.note(`server raw move ${id} → ${next.scope}`)
       return
     }
-    const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'raw', n: Math.floor(this.rand() * 4) }
+    const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('raw'), n: Math.floor(this.rand() * 4) }
+    this.visible.add(`${owner}|${doc.scope}|${doc._id}`)
     await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH) })
     this.rawIds.add(doc._id)
     this.log.push({ kind: 'put', doc: structuredClone(doc) })
@@ -640,6 +722,11 @@ class Simulation {
 
   freshId(): string {
     return `d${++this.idCounter}`
+  }
+
+  /** MongoDB: a number for every other id, so the snapshot index field `title` mixes numbers and strings. */
+  serverTitle(label: string): string | number {
+    return this.mongo && this.idCounter % 2 === 1 ? this.idCounter : label
   }
 
   // ---- clients and tabs ----
@@ -652,6 +739,11 @@ class Simulation {
       const promise = call()
       for (const p of t.pending()) {
         if (before.has(p.id)) continue
+        // A crashed instance's calls never reach the server.
+        if (this.dead.has(t)) {
+          void t.release(p.id, 'drop-request')
+          continue
+        }
         this.parked.push({ transport: t, id: p.id, op, stamp: ++this.stamp, client: client.index, tab: tab.label, label, seq })
       }
       return promise
@@ -660,7 +752,26 @@ class Simulation {
     const push = t.push.bind(t)
     let roundStart = true
     t.pull = (req: PullRequest) => {
-      const promise = track('pull', 'pull', () => pull(req))
+      const scopes = [...tab.scopes]
+      const promise = track('pull', 'pull', () => pull(req)).then(
+        (res: PullResponse) => {
+          this.observePull(client, t, req, res, scopes)
+          return res
+        },
+        (error: unknown) => {
+          this.taint(t, `pull failed: ${errText(error)}`)
+          throw error
+        },
+      )
+      if (this.o.breakage === 'skip-guest-pull') {
+        // What the server answered for a guest stream never reaches the client.
+        return promise.then((res: PullResponse) => ({
+          ...res,
+          streams: res.streams.map((st, i) =>
+            scopes.includes(req.streams[i].scope as string) ? st : { changes: [], checkpoint: req.streams[i].checkpoint, hasMore: false, error: { code: 'internal', message: 'sim: guest skipped' } },
+          ),
+        }))
+      }
       if (this.o.breakage === 'future-ack') {
         // Only the round's first response, the one the library takes `ackedThrough` from. A round ends with a
         // response that drains every stream, or with a failure.
@@ -682,24 +793,60 @@ class Simulation {
         early.catch(() => {})
         return promise.then(async (res: PullResponse) => ({ ackedThrough: res.ackedThrough, streams: structuredClone((await early).streams) }))
       }
-      if (this.mongo) {
-        // What the client receives from MongoDB: server resets, snapshot pages, removal events.
-        return promise.then((res: PullResponse) => {
-          for (const st of res.streams) {
-            if (st.reset) this.count('serverReset')
-            if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
-            this.count('removalDelivered', st.changes.filter((c) => 'deleted' in c).length)
-          }
-          return res
-        })
-      }
       return promise
     }
     t.push = (req: PushRequest): Promise<PushResponse> =>
       track('push', `push #${req.seq} ${req.name}${req.cancel ? ' cancel' : ''}`, () => push(req), req.seq)
     const digest = t.digest!.bind(t)
-    t.digest = (req: DigestRequest): Promise<DigestResponse> => track('digest', `digest ${req.scope}`, () => digest(req))
+    t.digest = (req: DigestRequest): Promise<DigestResponse> =>
+      track('digest', `digest ${req.scope}`, () => digest(req)).catch((error: unknown) => {
+        this.taint(t, `digest failed: ${errText(error)}`)
+        throw error
+      })
     return t
+  }
+
+  /** Marks the running watched rounds of the instance behind `t` as proving nothing for G1. */
+  taint(t: Gated, why: string): void {
+    for (const w of this.watches) if (w.transport === t && w.state === 'running' && !w.tainted) w.tainted = why
+  }
+
+  /**
+   * A pull response as the server sent it (before any breakage rewrites it): L1, the watched rounds' bookkeeping,
+   * and the coverage counters. `scopes`: the tab's active scopes when the request left.
+   */
+  observePull(client: Client, t: Gated, req: PullRequest, res: PullResponse, scopes: string[]): void {
+    for (const w of this.watches) {
+      if (w.transport !== t || w.state !== 'running') continue
+      if (++w.requests > 900) w.tainted ??= 'near the request cap of a round'
+      w.guests += req.streams.filter((k) => !scopes.includes(k.scope as string)).length
+    }
+    res.streams.forEach((st, i) => {
+      const key = req.streams[i]
+      if (st.error) {
+        this.taint(t, `stream ${key.scope} failed: ${st.error.code}`)
+        return
+      }
+      // L1: a removal names only an id the client could once see in that scope.
+      for (const c of st.changes) {
+        if (!('deleted' in c) || this.visible.has(`${client.owner}|${key.scope}|${c.id}`)) continue
+        this.pendingViolation ??= new Violation(`L1 ${client.name}: stream ${key.scope} got deleted ${c.id}, which the server never showed this client there`)
+      }
+      if (!this.mongo) return
+      // What the client receives from MongoDB: server resets, snapshot pages, removal events.
+      if (st.reset) this.count('serverReset')
+      if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
+      this.count('removalDelivered', st.changes.filter((c) => 'deleted' in c).length)
+      if (st.reset) return
+      const cp = key.checkpoint as { s?: unknown[] } | null
+      // An incremental page of the wide access list: read chunk by chunk and merged.
+      if (client.owner === this.wide && cp && !cp.s) this.count('mergedChunks')
+      // A snapshot page that holds titles of both kinds, counting the cursor's.
+      if (cp && !cp.s) return
+      const kinds = new Set<string>(st.changes.flatMap((c) => ('doc' in c ? [typeof c.doc.title] : [])))
+      if (cp?.s) kinds.add(typeof cp.s[2])
+      if (kinds.size > 1) this.count('mixedKinds')
+    })
   }
 
   openTab(client: Client, tab: Tab): void {
@@ -723,10 +870,10 @@ class Simulation {
     // Opening takes the round lock, which a parked round of another instance may hold for a while.
     sync.ready.then(
       () => {
+        // Opening rebases a non-empty queue with `_meta` `acked`: also in an instance closed or crashed meanwhile.
+        this.rebaseKinds.add(`${client.name}|meta`)
         if (tab.sync !== sync) return
         tab.ready = true
-        // Opening rebases a non-empty queue with `_meta` `acked`.
-        this.rebaseKinds.add(`${client.name}|meta`)
       },
       () => {},
     )
@@ -738,7 +885,7 @@ class Simulation {
     for (let c = 0; c < this.o.clients; c++) {
       const owner = `u${c}`
       for (let i = 0; i < 4; i++) {
-        const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: 'seed', n: Math.floor(this.rand() * 3) }
+        const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('seed'), n: Math.floor(this.rand() * 3) }
         await this.serverPut(doc)
         this.log.push({ kind: 'put', doc: structuredClone(doc) })
       }
@@ -767,6 +914,7 @@ class Simulation {
           scopes: this.randomScopes(),
           instance: 0,
           ready: false,
+          epoch: 0,
         }
         client.tabs.push(tab)
       }
@@ -851,6 +999,7 @@ class Simulation {
    * the candidates.
    */
   async checkStep(): Promise<void> {
+    if (this.pendingViolation) throw this.pendingViolation
     for (const client of this.clients) {
       const before = client.last
       const s = await this.snapshot(client)
@@ -879,6 +1028,7 @@ class Simulation {
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
     }
+    await this.checkG1()
     this.rebased.clear()
     this.rebaseKinds.clear()
     this.localOnly = false
@@ -1042,6 +1192,7 @@ class Simulation {
       [5, () => this.serverWrite()],
       [4, () => this.stepScopes()],
       [3, () => this.stepCloseOrOpen()],
+      [2, () => this.stepCrash()],
       [3, () => this.stepClock()],
       [3, () => this.stepResync()],
       // A jump past the journal's runTimeout would let a held claim lapse: not while a finish is held.
@@ -1197,9 +1348,82 @@ class Simulation {
   async stepPull(): Promise<void> {
     const picked = this.randomTab()
     if (!picked) return
-    const { tab } = picked
-    tab.sync!.pull().catch(() => {})
+    const { client, tab } = picked
+    await this.watchedPull(client, tab)
     this.note(`${tab.label} pull`)
+  }
+
+  /**
+   * `pull()` on a tab, its round watched for G1: the docs its own streams hold now (the last snapshot) that the
+   * server already shows this client in no scope. Resolves once the watch is taken; `done` settles with the
+   * round and never rejects.
+   */
+  async watchedPull(client: Client, tab: Tab): Promise<{ done: Promise<void> }> {
+    const s = client.last!
+    const server = await this.serverDocs()
+    const held = new Set(s.members.filter((m) => m.collection === 'notes' && tab.scopes.includes(m.scope)).map((m) => m.id))
+    const gone = [...held].filter((id) => server.get(id)?.owner !== client.owner).sort()
+    const w: Watch = {
+      client,
+      tab,
+      sync: tab.sync!,
+      transport: tab.transport,
+      epoch: tab.epoch,
+      clock: tab.clock.t,
+      order: this.order,
+      gone,
+      touched: new Set(s.outbox.flatMap((r) => idsOf(r.args as Args))),
+      guests: 0,
+      requests: 0,
+      tainted: null,
+      state: 'running',
+    }
+    this.watches.push(w)
+    const done = tab.sync!.pull().then(
+      () => {
+        w.state = 'done'
+      },
+      () => {
+        w.state = 'failed'
+      },
+    )
+    return { done }
+  }
+
+  /**
+   * G1 (no ghost): once a watched round ended clean, no doc its own streams held when it started and the server
+   * already showed this client in no scope is left in the local table, wherever else it is held: another tab's
+   * live stream, a crashed tab's included, is pulled as a guest and delivers its removal. Docs a queued mutation
+   * named, docs written past the removal log (raw), lost locally or shown again since are skipped.
+   */
+  async checkG1(): Promise<void> {
+    for (const w of this.watches) for (const r of w.client.last!.outbox) for (const id of idsOf(r.args as Args)) w.touched.add(id)
+    const due = this.watches.filter((w) => w.state !== 'running')
+    if (due.length === 0) return
+    this.watches = this.watches.filter((w) => w.state === 'running')
+    const server = await this.serverDocs()
+    for (const w of due) {
+      const { client, tab } = w
+      if (w.state === 'failed') continue
+      if (!w.tainted && tab.sync !== w.sync) w.tainted = 'the instance closed'
+      if (!w.tainted && tab.epoch !== w.epoch) w.tainted = 'the scopes changed'
+      if (!w.tainted && tab.clock.t !== w.clock) w.tainted = 'the clock moved'
+      if (w.tainted) {
+        this.count('g1Skipped')
+        continue
+      }
+      this.count('g1Checked')
+      this.count('guestPull', w.guests)
+      const s = client.last!
+      for (const id of w.gone) {
+        if (server.get(id)?.owner === client.owner) continue
+        const back = (this.history.get(id) ?? []).some((v) => v.order > w.order && v.doc?.owner === client.owner)
+        if (back || this.rawIds.has(id) || client.lost.has(id) || w.touched.has(id)) continue
+        this.count('g1Gone')
+        if (!s.table.has(id)) continue
+        throw new Violation(`G1 ${client.name}: ${tab.label}'s round ended clean, but doc ${id}, gone from the server before it, is still in the table\n${await this.explain(client, s, id)}`)
+      }
+    }
   }
 
   async stepPush(): Promise<void> {
@@ -1284,6 +1508,7 @@ class Simulation {
     const { client, tab } = picked
     if (client.last?.outbox.some((r) => r.sent)) this.count('scopeChangeWithSentRow')
     tab.scopes = this.chance(0.1) ? [] : this.randomScopes()
+    tab.epoch++
     tab.sync!.scopes('notes').set(tab.scopes)
     this.note(`${tab.label} scopes [${tab.scopes.join(',')}]`)
   }
@@ -1302,6 +1527,30 @@ class Simulation {
     }
     this.openTab(client, tab)
     this.note(`${tab.label} open (instance ${tab.instance})`)
+  }
+
+  /**
+   * A tab dies without `close()`: its leases stay until they lapse, so its streams stay live for the other tabs
+   * (whose rounds pull them as guests). Its calls in flight are lost (a push's after the server got it, half of
+   * the time), and so is every later call of the instance; it is closed only at quiescence.
+   */
+  async stepCrash(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    await this.crash(picked.tab)
+  }
+
+  async crash(tab: Tab): Promise<void> {
+    const sync = tab.sync!
+    tab.sync = null
+    tab.ready = false
+    this.crashed.push(sync)
+    this.dead.add(tab.transport)
+    this.count('tabCrash')
+    this.note(`${tab.label} crash`)
+    for (const p of this.parked.filter((q) => q.transport === tab.transport).sort((a, b) => a.stamp - b.stamp)) {
+      await this.release(p, p.op === 'push' && this.chance(0.5) ? 'drop-response' : 'drop-request')
+    }
   }
 
   /**
@@ -1426,9 +1675,82 @@ class Simulation {
     return parts.join('\n')
   }
 
+  /**
+   * The ghost a guest pull exists for, once per client with two open tabs A and B whose scopes each have one the
+   * other lacks, without faults and on one wall clock: A and B pull; A crashes, keeping its leases; the server
+   * moves a doc only A's stream holds into a scope of B's; B pulls (now both streams hold it); the server removes
+   * it; B pulls. B's stream sees the removal and leaves A's stream in doubt: G1 wants that settled in the same
+   * round, by B pulling A's stream as a guest.
+   */
+  async ghostProbe(): Promise<void> {
+    const pulled = async (client: Client, tab: Tab) => {
+      await this.drive((await this.watchedPull(client, tab)).done)
+      await this.checkStep()
+    }
+    await this.drive(Promise.resolve())
+    await this.checkStep()
+    for (const client of this.clients) {
+      if (client.tabs.length < 2) continue
+      for (const tab of client.tabs) if (!tab.sync) this.openTab(client, tab)
+      await this.drive(Promise.all(client.tabs.map((x) => x.sync!.ready)))
+      await this.checkStep()
+      const [a, b] = this.chance(0.5) ? [client.tabs[0], client.tabs[1]] : [client.tabs[1], client.tabs[0]]
+      if (!a.scopes.some((x) => !b.scopes.includes(x)) || !b.scopes.some((x) => !a.scopes.includes(x))) {
+        // Each gets a scope the other lacks.
+        const x = this.pick(SCOPES)
+        const y = this.pick(SCOPES.filter((z) => z !== x))
+        for (const [tab, scopes] of [[a, [x]], [b, [y]]] as const) {
+          tab.scopes = [...scopes]
+          tab.epoch++
+          tab.sync!.scopes('notes').set(tab.scopes)
+          this.note(`${tab.label} scopes [${tab.scopes.join(',')}]`)
+        }
+      }
+      const t = Math.max(...client.tabs.map((x) => x.clock.t))
+      for (const x of client.tabs) x.clock.t = t
+      const only = (s: Snapshot, docs: Map<string, Note>) => {
+        const queued = new Set(s.outbox.flatMap((r) => idsOf(r.args as Args)))
+        const ids = s.members.filter((m) => m.collection === 'notes' && a.scopes.includes(m.scope) && !b.scopes.includes(m.scope)).map((m) => m.id)
+        return [...new Set(ids)].filter((id) => !queued.has(id) && !this.rawIds.has(id) && docs.get(id)?.owner === client.owner).sort()
+      }
+      if (only(client.last!, await this.serverDocs()).length === 0) {
+        // A doc for A alone to hold.
+        const doc: Note = { _id: this.freshId(), owner: client.owner, scope: this.pick(a.scopes.filter((x) => !b.scopes.includes(x))), title: this.serverTitle('ghost'), n: 0 }
+        await this.serverPut(doc)
+        this.log.push({ kind: 'put', doc: structuredClone(doc) })
+        this.note(`ghost probe: server put ${doc._id} ${client.owner}/${doc.scope}`)
+      }
+      await pulled(client, a)
+      await pulled(client, b)
+      const docs = await this.serverDocs()
+      const held = only(client.last!, docs)
+      if (held.length === 0) {
+        this.note(`ghost probe c${client.index}: no doc only ${a.label} holds`)
+        continue
+      }
+      const id = this.pick(held)
+      await this.crash(a)
+      const moved: Note = { ...docs.get(id)!, scope: this.pick(b.scopes.filter((x) => !a.scopes.includes(x))) }
+      await this.serverPut(moved)
+      this.log.push({ kind: 'put', doc: structuredClone(moved) })
+      this.note(`ghost probe: server move ${id} → ${moved.scope}`)
+      await this.checkStep()
+      await pulled(client, b)
+      await this.serverRemove(id)
+      this.log.push({ kind: 'remove', id })
+      this.note(`ghost probe: server remove ${id}`)
+      await this.checkStep()
+      await pulled(client, b)
+      this.count('ghostProbe')
+    }
+  }
+
   async quiesce(): Promise<void> {
     this.quiet = true
     this.note('--- quiescence ---')
+    await this.ghostProbe()
+    // Crashed instances go for good: their online rows (no longer held by a live instance) can be cancelled.
+    await this.drive(Promise.all(this.crashed.splice(0).map((sync) => sync.close().catch(() => {}))))
     for (const client of this.clients) for (const tab of client.tabs) if (!tab.sync) this.openTab(client, tab)
     await this.drive(Promise.all(this.clients.flatMap((c) => c.tabs.map((t) => t.sync!.ready))))
     await this.checkStep()
@@ -1458,7 +1780,7 @@ class Simulation {
     for (let round = 0; round < 40 && stable < 2; round++) {
       for (const client of this.clients) {
         for (const tab of client.tabs) {
-          await this.drive(tab.sync!.pull().catch(() => {}))
+          await this.drive((await this.watchedPull(client, tab)).done)
           await this.checkStep()
         }
       }
@@ -1555,7 +1877,10 @@ class Simulation {
 
   async dispose(): Promise<void> {
     Dexie.on('storagemutated').unsubscribe(this.onMutated)
-    const closing = this.clients.flatMap((c) => c.tabs.map((t) => t.sync?.close().catch(() => {})))
+    const closing = [
+      ...this.clients.flatMap((c) => c.tabs.map((t) => t.sync?.close().catch(() => {}))),
+      ...this.crashed.map((sync) => sync.close().catch(() => {})),
+    ]
     for (let i = 0; i < 1000; i++) {
       await settle().catch(() => {})
       if (this.parked.length === 0) break

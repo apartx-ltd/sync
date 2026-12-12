@@ -30,7 +30,7 @@ describe('sync simulator', () => {
 
     it('pages older than their ackedThrough fail I3', async () => {
       // Needs a mutation finishing while a pull is answered, which seed 7 no longer meets.
-      await expect(runSim({ ...o, seed: 6, breakage: 'stale-ack' })).rejects.toThrow(/I3 .* at checkpoint/)
+      await expect(runSim({ ...o, seed: 2, breakage: 'stale-ack' })).rejects.toThrow(/I3 .* at checkpoint/)
     }, timeout)
 
     it('ok without running the handler fails Q5', async () => {
@@ -38,12 +38,17 @@ describe('sync simulator', () => {
     }, timeout)
 
     it('an ack one short shows an effect twice and fails the table check', async () => {
-      await expect(runSim({ ...o, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+      // Seed 7 now ends with the replayed row left in the queue (Q1) before the table check meets it.
+      await expect(runSim({ ...o, seed: 3, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
     }, timeout)
 
     it('Q6 catches a result that is not the recorded one', async () => {
       // Needs an online mutation that ends ok, which seed 7 does not meet.
-      await expect(runSim({ ...o, seed: 12, breakage: 'fresh-result' })).rejects.toThrow(/Q6/)
+      await expect(runSim({ ...o, seed: 2, breakage: 'fresh-result' })).rejects.toThrow(/Q6/)
+    }, timeout)
+
+    it('a guest stream never pulled leaves a ghost and fails G1', async () => {
+      await expect(runSim({ ...o, breakage: 'skip-guest-pull' })).rejects.toThrow(/G1 .* is still in the table/)
     }, timeout)
   })
 
@@ -82,7 +87,7 @@ describe('sync simulator', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow', 'streamReset', 'finishGated', 'busyPull']
+    const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow', 'streamReset', 'finishGated', 'busyPull', 'tabCrash', 'guestPull']
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })
