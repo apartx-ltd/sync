@@ -47,8 +47,12 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
 
   const stamp = (update: UpdateFilter<Document>) => hooks.update(update as Record<string, unknown>) as UpdateFilter<Document>
 
-  const afterWrite = async (before: Document[], matched: number) => {
+  const afterWrite = async (before: Document[], matched: number, moves: boolean) => {
     if (!accessField) return matched
+    if (!moves) {
+      hooks.touched(before as Doc[])
+      return matched
+    }
     const after = await collection.find({ _id: { $in: before.map((d) => d._id) } }, { projection }).toArray()
     await hooks.updated(before as Doc[], after as Doc[])
     return matched
@@ -64,18 +68,19 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
     async updateOne(filter, u) {
       const before = await collection.findOneAndUpdate(filter, stamp(u), { projection, returnDocument: 'before' })
       if (!before) return 0
-      return afterWrite([before], 1)
+      return afterWrite([before], 1, hooks.moves(u as Record<string, unknown>))
     },
 
     async updateMany(filter, u, opts = {}) {
       const size = batchSize(opts.batch)
       const stamped = stamp(u)
+      const moves = hooks.moves(u as Record<string, unknown>)
       const before = await collection.find(filter, { projection }).toArray()
       let matched = 0
       for (let i = 0; i < before.length; i += size) {
         const chunk = before.slice(i, i + size)
         const res = await collection.updateMany({ $and: [{ _id: { $in: chunk.map((d) => d._id) } }, filter] }, stamped)
-        matched += await afterWrite(chunk, res.matchedCount)
+        matched += await afterWrite(chunk, res.matchedCount, moves)
       }
       return matched
     },

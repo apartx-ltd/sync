@@ -487,6 +487,43 @@ describe('tracked', () => {
       }
     })
 
+    it('updateOne skips the second read when the modifier cannot move the doc', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(1, { scope: 'u1' }))
+      const { proxy, calls } = counting(collection)
+      const signals: string[][] = []
+      const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
+      expect(await w.updateOne({ _id: 'd0' as any }, { $set: { kind: 'z' } })).toBe(1)
+      expect(calls.find).toBe(0)
+      expect(signals).toEqual([['u1']])
+      expect(await log(db)).toHaveLength(0)
+    })
+
+    it('updateOne still reads and logs when the modifier names a membership field', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(1, { scope: 'a' }))
+      const { proxy, calls } = counting(collection)
+      const w = tracked({ options: { ...target.options, collection: proxy } })
+      expect(await w.updateOne({ _id: 'd0' as any }, { $set: { archived: true } })).toBe(1)
+      expect(calls.find).toBe(1)
+      const entries = await log(db)
+      expect(entries).toHaveLength(1)
+      expect(entries[0].fields.scope).toBe('a')
+    })
+
+    it('updateMany reads the docs once when the modifier cannot move them', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany([...seed(2, { scope: 'p1' }), { _id: 'x' as any, scope: 'p2' }])
+      const { proxy, calls } = counting(collection)
+      const signals: string[][] = []
+      const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k].sort()) })
+      expect(await w.updateMany({}, { $set: { kind: 'z' } }, { batch: 2 })).toBe(3)
+      expect(calls.find).toBe(1)
+      expect(calls.updateMany).toHaveLength(2)
+      expect(new Set(signals.flat())).toEqual(new Set(['p1', 'p2']))
+      expect(await log(db)).toHaveLength(0)
+    })
+
     it('updateMany writes in batches and logs every move', async () => {
       const { db, collection, target } = setup()
       await collection.insertMany(seed(5))

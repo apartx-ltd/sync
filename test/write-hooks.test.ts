@@ -152,4 +152,34 @@ describe('writeHooks', () => {
     expect(() => hooks.update({ title: 'x' })).toThrow('operator update required')
     expect(() => hooks.update({})).toThrow('operator update required')
   })
+
+  it('moves: only modifiers that can reach an access or membership field', () => {
+    const target = {
+      options: { collection: {} as any, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope', 'place'], now: () => 0 },
+    }
+    const hooks = writeHooks(target)
+    const m = (mod: Record<string, unknown>) => hooks.moves(mod)
+    expect(m({ $set: { title: 'x' }, $inc: { n: 1 } })).toBe(false)
+    expect(m({ $set: { scope: 'b' } })).toBe(true)
+    expect(m({ $set: { owner: 'u2' } })).toBe(true)
+    expect(m({ $set: { 'place.city': 'x' } })).toBe(true) // a path reads its root
+    expect(m({ $unset: { scope: '' } })).toBe(true)
+    expect(m({ $rename: { title: 'scope' } })).toBe(true) // the target counts
+    expect(m({ $rename: { scope: 'old' } })).toBe(true)
+    expect(m({ $push: { 'place.$[x].tags': 'a' } })).toBe(true)
+    expect(m({ $set: { title: 'x' }, $foo: { a: 1 } })).toBe(true) // unknown operator
+    expect(m({ $set: { scoped: 1, placement: 2 } })).toBe(false) // a prefix is not the field
+    const bare = writeHooks({ options: { ...target.options, accessField: undefined } })
+    expect(bare.moves({ $set: { scope: 'b' }, $foo: 1 })).toBe(false)
+  })
+
+  it('touched signals the access values of the docs once, without logging', async () => {
+    const signals: string[][] = []
+    const hooks = writeHooks(
+      { options: { collection: {} as any, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: [], now: () => 0 } },
+      { signal: (k) => signals.push(k) },
+    )
+    hooks.touched([{ _id: 'a', owner: 'u1' }, { _id: 'b', owner: 'u1' }, { _id: 'c', owner: 'u2' }, { _id: 'd' }])
+    expect(signals).toEqual([['u1', 'u2']])
+  })
 })

@@ -10,6 +10,14 @@ export interface WriteHooks {
   insert(doc: Doc): Doc
   /** The modifier with `updatedAt` added to `$set`. Throws on a replacement or pipeline update. */
   update(modifier: Record<string, unknown>): Record<string, unknown>
+  /**
+   * Whether the modifier can change the access field or a membership field, or holds an operator this
+   * library does not know. `false` means the matched docs cannot leave their access value or scope, so
+   * the re-read after the write can be skipped. Always `false` without an access field.
+   */
+  moves(modifier: Record<string, unknown>): boolean
+  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write); no log. */
+  touched(docs: Doc[]): void
   /** After an insert: signals the doc's access key. */
   inserted(doc: Doc): void
   /** After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access key or a membership, signals every key touched. */
@@ -17,6 +25,11 @@ export interface WriteHooks {
   /** After a delete: logs removals, signals. */
   removed(docs: Doc[]): Promise<void>
 }
+
+const KNOWN_OPERATORS = new Set([
+  '$set', '$unset', '$inc', '$mul', '$min', '$max', '$push', '$pull', '$pullAll',
+  '$addToSet', '$pop', '$currentDate', '$bit', '$setOnInsert', '$rename',
+])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
   const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
@@ -51,8 +64,28 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return { id: String(doc._id), access, fields, logged }
   }
 
+  const watched = new Set(logged)
+  const reaches = (path: string) => watched.has(path.split('.', 1)[0])
+
   return {
     projection,
+
+    moves(modifier) {
+      if (!accessField) return false
+      for (const [op, spec] of Object.entries(modifier)) {
+        if (!KNOWN_OPERATORS.has(op)) return true
+        if (spec === null || typeof spec !== 'object') return true
+        for (const [path, value] of Object.entries(spec)) {
+          if (reaches(path)) return true
+          if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
+        }
+      }
+      return false
+    },
+
+    touched(docs) {
+      emit(docs)
+    },
 
     insert(doc) {
       if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
