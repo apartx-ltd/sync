@@ -33,7 +33,7 @@ are optional peers. `mongodb` `^6 || ^7` is accepted; the test suite runs agains
 | `@apartx/sync/tracker` | `trackerReactivity(Tracker)` — reactive sync reads for Meteor's Tracker, passed in |
 | `@apartx/sync/svelte` | `live()` — a Svelte 5 rune |
 | `@apartx/sync/server` | `createSyncServer`, `fetchHandler`, `memorySource`, `memoryJournal`, the `Source` and `Journal` interfaces, `SyncError`, `SyncRejected` |
-| `@apartx/sync/server-mongo` | `mongoSource`, `mongoRemovals`, `mongoJournal`, `tracked`, `writeHooks` |
+| `@apartx/sync/server-mongo` | `mongoSyncServer`, `mongoSource`, `mongoRemovals`, `mongoJournal`, `tracked`, `trackedCollection`, `writeHooks` |
 
 ## Client
 
@@ -173,6 +173,161 @@ Tracker.autorun(() => {
 Outside a computation, sync reads throw `SyncError('reactive_context_required')`; use the async ones.
 
 ## Server
+
+`mongoSyncServer` wires one MongoDB database to the sync server: the sources, the writes that keep their
+obligations (`tracked`), the removal log and the mutation journal.
+
+```ts
+import { MongoClient } from 'mongodb'
+import { SyncRejected } from '@apartx/sync/server'
+import { mongoSyncServer } from '@apartx/sync/server-mongo'
+
+type Ctx = { userId: string; projectIds: string[] }
+
+const db = new MongoClient(process.env.MONGO_URL!).db()
+const sync = mongoSyncServer<Ctx>({
+  db,
+  identify: (ctx) => ctx.userId,
+  // Optional: journal: { keep, runTimeout, ttlDays, collectionName }, removals: { ttlDays, collectionName },
+  // limits, classify, onError, signal, now.
+})
+
+const notes = sync.publish(notesDef, {   // `notesDef` is the client's defineCollection({ name: 'notes', ... })
+  access: { field: 'projectId', values: (ctx) => ctx.projectIds }, // a doc is visible when its projectId is one of these
+  scope: 'projectId',                    // a scope string selects the docs whose projectId equals it
+  fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 },     // the client's Note shape
+})
+
+// Writes go to the returned object: it stamps updatedAt, logs removals and scope moves, and signals.
+await notes.updateOne({ _id: 'note-1' }, { $set: { title: 'Renamed' } })
+await notes.deleteOne({ _id: 'note-2' })
+
+sync.methods({
+  // Keyed by the mutation's name; `args` come from the client: validate them.
+  'notes/pin': async (ctx, args) => {
+    const { id, pinned } = args as { id: string; pinned: boolean }
+    if (typeof id !== 'string' || typeof pinned !== 'boolean') {
+      throw new SyncRejected({ code: 'bad_request', message: 'bad arguments' })
+    }
+    await notes.updateOne({ _id: id, projectId: { $in: ctx.projectIds } }, { $set: { pinned } })
+  },
+})
+
+await sync.ensureIndexes() // the source's indexes, the removal log's and the journal's
+
+// A Fetch API handler: POST { op: 'pull' | 'digest' | 'push', req } -> JSON.
+export const handle = sync.handler({
+  authenticate: async (request) => userFromToken(request.headers.get('authorization')), // Ctx or null
+})
+```
+
+- **`publish(def, rules)`** registers one collection and returns a `Published`: the tracked writes (below)
+  plus `source` (the `mongoSource` it built), `hooks` (`writeHooks` of that source, signalling the same way) and
+  `collection` (the raw driver collection: writes through it are not tracked). `def` is `{ name, scope? }` (a
+  client collection definition fits); a collection with `scope: true` needs `rules.scope` or `rules.filter`.
+  Rules: `access: { field, values }` (becomes the source's `accessField` + `access`), `scope`, `allow` (turns on the
+  built-in CRUD mutations `<name>/insert|update|remove`; see "CRUD on the server"), `collection` (the MongoDB
+  collection, default the name) and the other `mongoSource` options as they are: `fields`, `filter`,
+  `accessVersion`, `snapshotIndex`, `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `lagMs`, `enrich`.
+  A repeated name throws.
+- **`methods(map)`** registers mutation handlers (`(ctx, args, info) => result`, see "Server side"); a repeated
+  name throws. The journal exists whether or not there are mutations.
+- **`ensureIndexes()`** creates the indexes of every published source, of the removal log and of the journal.
+  Run it before serving: the queries are hinted, so a missing index fails the pull.
+- **`handler(options)`** is `fetchHandler` over this server; `pull`, `push`, `digest` and `changed` are the
+  server's own calls, for a transport of your own. `changed(collection, keys?)` signals; it works before the
+  first request too.
+- **The core is built lazily**, at the first `pull`, `push` or `digest`. After that `publish` and `methods`
+  throw (`publish() after the first request`): register everything at startup. For the same reason a
+  configuration error of the core (for example an invalid `limits.result`) surfaces on the first request, not in
+  `mongoSyncServer()`.
+
+### Scopes
+
+`scope` is either a field name or a function.
+
+- **A string** is the name of the field a scope selects on: the scope `'p1'` means `{ projectId: 'p1' }`. The
+  field is added to `membershipFields` for you. It is the shortest form, but the client's scope string goes into
+  the filter as a value, so it cannot say anything else.
+- **A function** `(scope) => filter` is for scopes that mean more than one field equal to a string (a month
+  range, a prefix). Validate the scope string, which comes from the client, and throw `SyncError('invalid_scope')`
+  for one you do not know. Every field the filter reads must be named in `membershipFields` yourself, as for
+  `mongoSource` (a change in one of them moves a doc between scopes, and the removal log has to remember it).
+
+### Writes through the published object
+
+The object `publish` returns (and `tracked(source, { signal })`, which it is built from) has the driver's
+write methods, each taking the driver's options last: `insertOne`, `insertMany`, `updateOne`, `updateMany`,
+`replaceOne`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndDelete`, `bulkWrite`. Every write stamps
+`updatedAt` (a caller's value is overwritten), logs the removals and scope moves it causes, and signals the
+access values it touched.
+
+- `insertOne`, `insertMany`: every `_id` must be a string. `insertMany` inserts in one driver call
+  (`ordered` is passed on) and signals each access value once; when the driver fails midway (a duplicate key)
+  the docs it did insert are signalled before the error is rethrown.
+- `updateOne` returns 1 when a doc was updated or inserted, else 0. A modifier without operators (the form
+  `Notes.updateAsync(id, doc)` takes in Meteor) is a replacement and goes to `replaceOne`.
+- `replaceOne` replaces the first matching doc whole: its `_id` is kept, `updatedAt` is stamped. A move between
+  scopes is found by comparing the old projection with the new doc, without another read.
+- `updateMany` and `deleteMany` work in batches (`{ batch }`, default 1000); `updateMany` with `upsert: true`
+  throws `updateMany: upsert is not supported`.
+- `findOneAndUpdate` and `findOneAndDelete` return the doc as the driver does (`returnDocument`, `sort`,
+  `upsert`, and the caller's `projection`, honoured: the tracking fields are merged into it and stripped from the
+  result). The projection must not reach inside a tracked field (a sub-path, `$slice`, `$elemMatch` on it).
+  `includeResultMetadata` is refused.
+- **Upsert** (`updateOne`, `replaceOne`, `findOneAndUpdate`): a doc inserted this way must have a string `_id`,
+  taken from an `_id` equality in the filter, from `$setOnInsert._id` (or the replacement doc's `_id`). Otherwise
+  the call throws `SyncError('bad_request')` before any write. After the insert the doc's access value is signalled.
+- **`bulkWrite(ops)`** runs the operations one by one, in order, through the methods above (not as one driver
+  bulk): the speed of a batch is traded for one set of rules. All operations are validated before the first runs
+  (an unknown key, `updateMany` with `upsert`, an upsert without a string `_id`). The first failure stops the rest,
+  whatever `ordered` says (`ordered: false` is not honoured), and the operations already run stay applied. The
+  counts are the driver's names; `modifiedCount` equals `matchedCount`, since the `updatedAt` stamp changes every
+  matched doc.
+- **`session`** (and the other driver options in the option types: `writeConcern`, `maxTimeMS`, `collation`,
+  `hint`...) is passed to every driver call a write makes, and `session` also to the removal log, so aborting
+  a transaction aborts the log entries with the write. Two caveats. The signals are not transactional: they
+  fire when the write returns, so an aborted transaction leaves an extra signal behind, which only makes
+  clients pull once more. And outside a transaction the removal-log write does not take the caller's
+  `writeConcern`.
+- A write that fails after the document was changed (logging a removal failed) rejects although the write is
+  applied; reconciliation repairs the missing event.
+
+**When the re-read is skipped.** To notice that an update moved a doc to another access value or scope, an
+update reads the doc before and after the write. That is only needed when the modifier touches the access field
+or a field of `membershipFields`. For each operator the write takes the top-level segment of each path (`place`
+for `place.city`; for `$rename` both the source and the target) and compares it with those fields. When none is
+there and every operator is one of `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$push`, `$pull`,
+`$pullAll`, `$addToSet`, `$pop`, `$currentDate`, `$bit`, `$setOnInsert`, `$rename`, the read after the write is
+skipped, nothing is logged, and the signal goes to the access values read before. An operator not in the list
+is treated as touching them, so the re-read stays: a wrong guess towards one read too many is harmless, the
+other way is not.
+
+| Operation | Queries, modifier touches a scope field | Queries, modifier does not |
+| --- | --- | --- |
+| `insertOne` | 1 write | 1 write |
+| `updateOne` | `findOneAndUpdate` + 1 read | `findOneAndUpdate` |
+| `updateMany` | 1 read before, then per chunk 1 write + 1 read after | 1 read before, then per chunk 1 write |
+| `deleteOne` | `findOneAndDelete` + 1 log write | same |
+| `deleteMany` | per batch: 1 read, 1 delete, 1 log write | same |
+
+The table is for a source with an access field. Without one (a `filter` function) there is no log and there
+never was a re-read.
+
+**`trackedCollection(source, { signal })`** is the same writes behind the driver's `Collection` interface and
+result shapes (`insertedIds`, `upsertedId`, `matchedCount`, `deletedCount`...), to put in place of a raw
+collection in code that already writes through the driver. Reads (`find`, `findOne`, `aggregate`,
+`countDocuments`, `distinct`, indexes...) pass through untouched. `bulkWrite` answers with the counts plus
+`insertedIds` and `upsertedIds` keyed by the operation's index, nothing else of `BulkWriteResult`; a failure
+rejects with the underlying error (for instance a duplicate-key `MongoServerError`), not a
+`MongoBulkWriteError`. `initializeOrderedBulkOp` and `initializeUnorderedBulkOp` throw, and `findOneAndReplace`,
+`drop` and `rename` reject, each with a hint to use `bulkWrite` or the untracked collection. **`aggregate` with
+`$merge` or `$out` writes without tracking**: nothing guards against it.
+
+### Lower level
+
+`mongoSyncServer` is `mongoRemovals`, `mongoSource`, `mongoJournal`, `createSyncServer` and `tracked` put
+together. Each can be used on its own, for a setup the facade does not fit:
 
 ```ts
 import { MongoClient } from 'mongodb'
@@ -444,6 +599,9 @@ handlers should cope with what they find (an update of a doc whose insert was re
 
 ### Server side
 
+With `mongoSyncServer`, handlers are registered by `sync.methods` (the journal is already there); the example
+is in "Server"; the rest of this section holds for both forms. Without the facade:
+
 ```ts
 import { createSyncServer, SyncRejected } from '@apartx/sync/server'
 import { mongoJournal } from '@apartx/sync/server-mongo'
@@ -540,7 +698,7 @@ const server = createSyncServer<Ctx>({
   permanent one.
 - The layer's writes must still keep the source's obligations. `writeHooks(source, { signal })` from
   `@apartx/sync/server-mongo` is `tracked()` split into steps, for a write layer that makes its own driver
-  calls:
+  calls (a `Published` object carries one as `hooks`):
 
 ```ts
 const hooks = writeHooks(notes, { signal: (keys) => server.changed('notes', keys) })
@@ -556,6 +714,22 @@ await col.updateMany(filter, hooks.update({ $set: { pinned } }))
 const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
 await hooks.updated(before, after) // logs moves out of an access key or membership, signals
 
+// update that cannot move docs: `moves` says whether the modifier can touch the access field, a membership
+// field or an unknown operator. When it cannot, skip the second read and signal what was read before.
+const modifier = hooks.update({ $set: { pinned } })
+if (hooks.moves(modifier)) {
+  /* the three steps above */
+} else {
+  const docs = await col.find(filter, { projection: hooks.projection }).toArray()
+  await col.updateMany(filter, modifier)
+  hooks.touched(docs)
+}
+
+// replace: stamp updatedAt, write, then pass the projection before and the new doc (with its `_id`)
+const [old] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
+await col.replaceOne({ _id: id }, hooks.replace(newDoc))
+await hooks.updated([old], [{ ...newDoc, _id: id }])
+
 // delete: in batches — read the projection, delete, then log.
 // Assumes no concurrent writer moves a doc out of the filter between find and delete: such a doc survives
 // but is logged as removed. `tracked()` re-checks the survivors when the deleted count falls short.
@@ -567,7 +741,8 @@ for (;;) {
 }
 ```
 
-  `tracked()` is built on these steps, so the two cannot drift apart.
+  `tracked()` is built on these steps, so the two cannot drift apart. `updated` and `removed` take
+  `{ session }` as a last argument: the log entry then joins the write's transaction.
 
   Bulk writes through `tracked()` work in batches of `{ batch }` docs (default 1000):
 
@@ -691,6 +866,23 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.5
+
+Nothing breaks: `mongoSource`, `tracked`, `writeHooks`, `mongoRemovals`, `mongoJournal` and
+`createSyncServer` keep their signatures and behaviour for existing calls. New:
+
+- `mongoSyncServer` (see "Server"): sources, tracked writes, removal log, journal and `fetchHandler` from one
+  call. The lower-level pieces stay as they were.
+- `tracked` gained `insertMany`, `replaceOne`, `findOneAndUpdate`, `findOneAndDelete` and `bulkWrite`;
+  `updateOne` accepts `upsert` and a replacement (a modifier without operators); every operation takes the
+  driver's options last, `session` included, and passes it to the removal log. `trackedCollection` exposes them
+  with the driver's interface.
+- An update that cannot move a doc between scopes no longer re-reads it, and writes nothing to the removal
+  log. The check is conservative (an unknown operator reads as before), so the only visible change is fewer queries.
+- `writeHooks` gained `replace`, `touched` and `moves`, and `updated` / `removed` take `{ session }`. A
+  `Removals.record` call takes the session too, as an optional last argument.
+- `updateMany` with `upsert: true` (directly or inside `bulkWrite`) throws `updateMany: upsert is not supported`.
 
 ## Upgrading from 0.3
 
