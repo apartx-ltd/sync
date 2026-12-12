@@ -21,6 +21,7 @@ const regressions: number[] = []
 
 describe('sync simulator on MongoDB', () => {
   it('self-check: an effect shown twice in the table fails the table check', async () => {
+    // Seed 2: at seed 1 a bulk removal makes Q1 fire before the table check.
     await expect(runSim({ ...base, seed: 2, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
   }, timeout)
 

@@ -390,7 +390,10 @@ const idsOf = (a: Args): string[] => [a?.id, a?.doc?._id].filter((id): id is str
 
 class Simulation {
   rand: () => number
-  /** Its own stream, so adding bulk removals leaves the main stream (and the seeds that found defects) as it was. */
+  /**
+   * Its own stream, so the main stream (and the seeds that found defects) stays the same up to the first bulk
+   * removal; after one, the server state and so the later draws differ.
+   */
   bulkRand: () => number
   clients: Client[] = []
   parked: Parked[] = []
