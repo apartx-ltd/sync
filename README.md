@@ -82,14 +82,15 @@ dropping it from the list, or closing the tab, ends that at once for this tab. I
 a document an active scope reports gone is then removed with it (there is no eviction yet). A document gone
 from an active scope leaves in the same round even while another tab's scope still holds it, including the
 scope of a crashed or frozen tab whose lease has not lapsed: this tab pulls that scope's stream once as a
-guest, from its saved checkpoint and without taking its lease, and the stream delivers either the removal (the document
-leaves) or the live document (it stays). A round pulls at most 20 such streams; the rest are checked by the
-next round. The document waits for the other tab to confirm it or for its lease to lapse only when the source
-has no removal events (a `mongoSource` with a filter function) or when the doubt was placed while the guest
-pulls were running. A scope this tab syncs itself needs no such step. A scope that lost documents this way
-re-syncs fully when it is turned back on; otherwise it continues where it stopped. A tab whose rounds stop
-for longer than `scopeLease` (after `sync.stop()`, or a background tab the browser froze) stops pinning its
-scopes the same way and re-syncs them as needed when it resumes. `now` (default `Date.now`) is the clock for these leases.
+guest, from its saved checkpoint and without taking its lease, and the stream delivers either the removal
+(the document leaves) or the live document (it stays). A round pulls at most 20 such streams; the rest are
+checked by the next round. The document waits for the other tab to confirm it or for its lease to lapse only
+when the source has no removal events (a `mongoSource` with a filter function) or when the doubt was placed
+while the guest pulls were running. A scope this tab syncs itself needs no such step. A scope that lost
+documents this way re-syncs fully when it is turned back on; otherwise it continues where it stopped. A tab
+whose rounds stop for longer than `scopeLease` (after `sync.stop()`, or a background tab the browser froze)
+stops pinning its scopes the same way and re-syncs them as needed when it resumes. `now` (default
+`Date.now`) is the clock for these leases.
 
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
