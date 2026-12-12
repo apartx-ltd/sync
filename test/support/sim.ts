@@ -61,9 +61,20 @@ export type SimOptions = {
    *   answer, not the recorded result;
    * - `skip-guest-pull`: a pulled stream outside the tab's active scopes (a guest) is answered with an error, as if
    *   the client never pulled it as a guest;
-   * - `leak-removals`: the MongoDB removal log ignores `match`, so a stream gets the removals of every scope.
+   * - `leak-removals`: the MongoDB removal log ignores `match`, so a stream gets the removals of every scope;
+   * - `skip-move-read`: the MongoDB writer of the replace and upsert kinds sees a source with no membership field,
+   *   so a scope move skips the re-read and its removal event is never logged.
    */
-  breakage?: 'duplicate-push' | 'future-ack' | 'stale-ack' | 'skip-handler' | 'under-ack' | 'fresh-result' | 'skip-guest-pull' | 'leak-removals'
+  breakage?:
+    | 'duplicate-push'
+    | 'future-ack'
+    | 'stale-ack'
+    | 'skip-handler'
+    | 'under-ack'
+    | 'fresh-result'
+    | 'skip-guest-pull'
+    | 'leak-removals'
+    | 'skip-move-read'
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -295,7 +306,15 @@ function mongoBackend(
   db: Db,
   clock: { t: number },
   hooked: () => boolean,
-  o: { wide: string | null; leak: boolean; narrowed(n: number): void },
+  o: {
+    wide: string | null
+    leak: boolean
+    narrowed(n: number): void
+    /** Picks the kind of a `tracked()` write, from its own stream. */
+    writeRand: () => number
+    skipMoveRead: boolean
+    count(k: string): void
+  },
 ): MongoBackend {
   const raw = db.collection<StoredNote>('notes')
   const log = mongoRemovals(db, { now: () => clock.t })
@@ -364,8 +383,45 @@ function mongoBackend(
         await hooks.updated([before as Note], after ? [after as Note] : [])
         return
       }
-      const w = tracked(source)
-      if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
+      // A quarter the plain update-or-insert, the rest equally replace, upsert, findOneAndUpdate, bulkWrite.
+      const kind = Math.floor(o.writeRand() * 16)
+      if (kind < 4) {
+        const w = tracked(source)
+        if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
+        return
+      }
+      // The writer: with `skip-move-read`, a copy of the source that knows no membership field, so a scope move
+      // looks harmless to `moves` and is never logged. Pulls are still served by the real source.
+      const writer = o.skipMoveRead ? tracked({ ...source, options: { ...source.options, membershipFields: [] } }) : tracked(source)
+      if (kind < 7) {
+        o.count('replaceWrite')
+        if ((await writer.replaceOne(byId(_id), doc)) === 0) await writer.insertOne(doc)
+        return
+      }
+      // An upsert: a tracked field (`owner`, `scope`) the write keeps goes into the filter (an insert takes it from
+      // there) and out of `$set`, so a write that moves nothing has a modifier `moves` lets skip the re-read.
+      const before = await raw.findOne(byId(_id), { projection: { owner: 1, scope: 1 } })
+      const filter: Record<string, unknown> = { _id }
+      const set: Record<string, unknown> = { ...rest }
+      for (const f of ['owner', 'scope'] as const) {
+        if (before && before[f] !== doc[f]) continue
+        filter[f] = doc[f]
+        delete set[f]
+      }
+      const modifier = { $set: set }
+      if (before && !writeHooks(source).moves(modifier)) o.count('skippedRead')
+      if (kind < 10) {
+        o.count('upsertWrite')
+        await writer.updateOne(filter, modifier, { upsert: true })
+        return
+      }
+      if (kind < 13) {
+        o.count('findAndUpdateWrite')
+        await writer.findOneAndUpdate(filter, modifier, { upsert: true, returnDocument: 'after' })
+        return
+      }
+      o.count('bulkWrite')
+      await writer.bulkWrite([{ updateOne: { filter, update: modifier, upsert: true } }])
     },
     async remove(id) {
       if (hooked()) {
@@ -395,6 +451,8 @@ class Simulation {
    * removal; after one, the server state and so the later draws differ.
    */
   bulkRand: () => number
+  /** MongoDB: picks the kind of each `tracked()` server write (`mongoBackend.put`), apart from the main stream too. */
+  writeRand: () => number
   clients: Client[] = []
   parked: Parked[] = []
   stamp = 0
@@ -471,6 +529,7 @@ class Simulation {
   ) {
     this.rand = mulberry32(o.seed)
     this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
+    this.writeRand = mulberry32(o.seed ^ 0x2545f491)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
       // Every other seed, the first client reads through 250 access values.
@@ -484,6 +543,9 @@ class Simulation {
         wide: this.wide,
         leak: o.breakage === 'leak-removals',
         narrowed: (n) => this.count('narrowedRemoval', n),
+        writeRand: this.writeRand,
+        skipMoveRead: o.breakage === 'skip-move-read',
+        count: (k) => this.count(k),
       })
       this.backend = this.mongo
     } else this.backend = memoryBackend(this.serverClock)
