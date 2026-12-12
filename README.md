@@ -179,10 +179,17 @@ obligations (`tracked`), the removal log and the mutation journal.
 
 ```ts
 import { MongoClient } from 'mongodb'
+import { defineCollection } from '@apartx/sync'
 import { SyncRejected } from '@apartx/sync/server'
 import { mongoSyncServer } from '@apartx/sync/server-mongo'
 
 type Ctx = { userId: string; projectIds: string[] }
+type Note = { _id: string; projectId: string; title: string; pinned: boolean; updatedAt: Date }
+
+// The collection definition the client uses too; in an app, a module both sides import.
+const notesDef = defineCollection<Note>({ name: 'notes', scope: true })
+// Your own authentication: the request's token to a Ctx, or null when it is not valid.
+declare function userFromToken(token: string | null): Promise<Ctx | null>
 
 const db = new MongoClient(process.env.MONGO_URL!).db()
 const sync = mongoSyncServer<Ctx>({
@@ -192,7 +199,7 @@ const sync = mongoSyncServer<Ctx>({
   // limits, classify, onError, signal, now.
 })
 
-const notes = sync.publish(notesDef, {   // `notesDef` is the client's defineCollection({ name: 'notes', ... })
+const notes = sync.publish(notesDef, {
   access: { field: 'projectId', values: (ctx) => ctx.projectIds }, // a doc is visible when its projectId is one of these
   scope: 'projectId',                    // a scope string selects the docs whose projectId equals it
   fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 },     // the client's Note shape
@@ -231,7 +238,8 @@ export const handle = sync.handler({
   `accessVersion`, `snapshotIndex`, `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `lagMs`, `enrich`.
   A repeated name throws.
 - **`methods(map)`** registers mutation handlers (`(ctx, args, info) => result`, see "Server side"); a repeated
-  name throws. The journal exists whether or not there are mutations.
+  name throws. A method named like a built-in CRUD mutation of a published collection (`<name>/insert`,
+  `<name>/update`, `<name>/remove`) overrides it. The journal exists whether or not there are mutations.
 - **`ensureIndexes()`** creates the indexes of every published source, of the removal log and of the journal.
   Run it before serving: the queries are hinted, so a missing index fails the pull.
 - **`handler(options)`** is `fetchHandler` over this server; `pull`, `push`, `digest` and `changed` are the
@@ -247,7 +255,8 @@ export const handle = sync.handler({
 `scope` is either a field name or a function.
 
 - **A string** is the name of the field a scope selects on: the scope `'p1'` means `{ projectId: 'p1' }`. The
-  field is added to `membershipFields` for you. It is the shortest form, but the client's scope string goes into
+  field is added to `membershipFields` for you (unless it is the access field, tracked as such already); an empty
+  string throws at `publish`. It is the shortest form, but the client's scope string goes into
   the filter as a value, so it cannot say anything else.
 - **A function** `(scope) => filter` is for scopes that mean more than one field equal to a string (a month
   range, a prefix). Validate the scope string, which comes from the client, and throw `SyncError('invalid_scope')`
@@ -275,12 +284,15 @@ access values it touched.
   `upsert`, and the caller's `projection`, honoured: the tracking fields are merged into it and stripped from the
   result). The projection must not reach inside a tracked field (a sub-path, `$slice`, `$elemMatch` on it).
   `includeResultMetadata` is refused.
+- `raw` and `explain` change what the driver returns and are refused by every write, before any driver call
+  (`explain` whenever given: the driver explains on `false` too).
 - **Upsert** (`updateOne`, `replaceOne`, `findOneAndUpdate`): a doc inserted this way must have a string `_id`,
   taken from an `_id` equality in the filter, from `$setOnInsert._id` (or the replacement doc's `_id`). Otherwise
   the call throws `SyncError('bad_request')` before any write. After the insert the doc's access value is signalled.
 - **`bulkWrite(ops)`** runs the operations one by one, in order, through the methods above (not as one driver
   bulk): the speed of a batch is traded for one set of rules. All operations are validated before the first runs
-  (an unknown key, `updateMany` with `upsert`, an upsert without a string `_id`). The first failure stops the rest,
+  (an unknown key, `updateMany` with `upsert`, an upsert without a string `_id`, an inserted doc without a string
+  `_id`, a replacement with an operator key, a modifier mixing operators and fields). The first failure stops the rest,
   whatever `ordered` says (`ordered: false` is not honoured), and the operations already run stay applied. The
   counts are the driver's names; `modifiedCount` equals `matchedCount`, since the `updatedAt` stamp changes every
   matched doc.
@@ -289,7 +301,10 @@ access values it touched.
   a transaction aborts the log entries with the write. Two caveats. The signals are not transactional: they
   fire when the write returns, so an aborted transaction leaves an extra signal behind, which only makes
   clients pull once more. And outside a transaction the removal-log write does not take the caller's
-  `writeConcern`.
+  `writeConcern`. **A transaction must commit within `lagMs`** (default 10 s) of its first tracked write, or raise
+  `lagMs` (see the `lagMs` constraint under [Limits](#limits)): `updatedAt` and a removal event's `at` are stamped
+  at write time but become visible only at commit, and a pull that moves its checkpoint past them before the
+  commit misses the update and the removal or move event until reconciliation.
 - A write that fails after the document was changed (logging a removal failed) rejects although the write is
   applied; reconciliation repairs the missing event.
 
@@ -309,7 +324,7 @@ other way is not.
 | `updateOne` | `findOneAndUpdate` + 1 read | `findOneAndUpdate` |
 | `updateMany` | 1 read before, then per chunk 1 write + 1 read after | 1 read before, then per chunk 1 write |
 | `deleteOne` | `findOneAndDelete` + 1 log write | same |
-| `deleteMany` | per batch: 1 read, 1 delete, 1 log write | same |
+| `deleteMany` | per batch: 1 read, 1 delete, 1 log write, + 1 read when fewer docs were deleted than read; then 1 final read that finds the filter empty | same |
 
 The table is for a source with an access field. Without one (a `filter` function) there is no log and there
 never was a re-read.
@@ -881,8 +896,16 @@ Nothing breaks: `mongoSource`, `tracked`, `writeHooks`, `mongoRemovals`, `mongoJ
 - An update that cannot move a doc between scopes no longer re-reads it, and writes nothing to the removal
   log. The check is conservative (an unknown operator reads as before), so the only visible change is fewer queries.
 - `writeHooks` gained `replace`, `touched` and `moves`, and `updated` / `removed` take `{ session }`. A
-  `Removals.record` call takes the session too, as an optional last argument.
+  `Removals.record` call takes the session too, as an optional last argument. A custom `Removals`
+  implementation should forward that `{ session }` to its own write; otherwise its events are written outside
+  the caller's transaction and survive an abort.
 - `updateMany` with `upsert: true` (directly or inside `bulkWrite`) throws `updateMany: upsert is not supported`.
+- With the `session` now passed through, a write can run inside a transaction. **The transaction must commit
+  within `lagMs`** (default 10 s) of its first tracked write, or `lagMs` must be raised (see the `lagMs`
+  constraint under [Limits](#limits)): `updatedAt` and a removal event's `at` are stamped at write time but become
+  visible only at commit, and a pull that moves its checkpoint past them before the commit loses the update and the
+  removal or move event until reconciliation.
+- `raw` and `explain` are refused by every tracked write (they change what the driver returns).
 
 ## Upgrading from 0.3
 
