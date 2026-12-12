@@ -23,13 +23,15 @@ async function setup(name: string, pullLimit?: number) {
   const clock = { now: Date.UTC(2026, 0, 1) }
   const now = () => clock.now
   const collection = db.collection('notes')
+  const removals = mongoRemovals(db, { now })
+  await removals.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
     collection,
     accessField: 'owner',
     access: (ctx) => [ctx.user],
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
-    removals: mongoRemovals(db, { now }),
+    removals,
     now,
     writes: { allow: () => true },
   })
@@ -155,13 +157,15 @@ describe('mongoSource lag: the volatile read caps the drain ack', () => {
     const clock = { now: Date.UTC(2026, 0, 1) }
     const now = () => clock.now
     const collection = db.collection('notes')
+    const removals = mongoRemovals(db, { now })
+    await removals.ensureIndexes()
     const source = mongoSource<Ctx, Note>({
       collection,
       accessField: 'owner',
       access: (ctx) => [ctx.user],
       scope: (s) => ({ scope: s }),
       membershipFields: ['scope'],
-      removals: mongoRemovals(db, { now }),
+      removals,
       now,
       writes: { allow: () => true },
     })

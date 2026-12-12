@@ -79,12 +79,20 @@ sync.status.subscribe(({ syncing, error }) => showSpinner(syncing, error))
 A scope keeps its documents while some tab syncs it. One that no tab has synced for `scopeLease` (default
 15 minutes; it must exceed both `pollInterval` and the 5-minute retry backoff cap) stops pinning documents;
 dropping it from the list, or closing the tab, ends that at once for this tab. Its data stays queryable, but
-a document an active scope reports gone is then removed with it (there is no eviction yet). While another
-tab still syncs that scope, such a document stays until that tab confirms it or stops syncing; a scope this
-tab syncs itself needs no such wait. A scope that lost documents this way re-syncs fully when it is turned
-back on; otherwise it continues where it stopped. A tab whose rounds stop for longer than `scopeLease`
-(after `sync.stop()`, or a background tab the browser froze) stops pinning its scopes the same way and
-re-syncs them as needed when it resumes. `now` (default `Date.now`) is the clock for these leases.
+a document an active scope reports gone is then removed with it (there is no eviction yet). A document gone
+from an active scope leaves in the same round even while another tab's scope still holds it, including the
+scope of a crashed or frozen tab whose lease has not lapsed: this tab pulls that scope's stream once as a
+guest, from its saved checkpoint and without taking its lease, and the stream delivers either the removal
+(the document leaves) or the live document (it stays). A round pulls at most 20 such streams, with at most 50
+requests among them. A doubt placed on a stream that is not pulled again in the same round (a guest whose
+pull already ran, one past the cap or the request budget, or one whose pull failed) is checked by a later
+round. With a source that has no removal events (a `mongoSource` with a filter function) the stream cannot
+report the removal: the document waits for the other tab to confirm it or for its lease to lapse. A scope
+this tab syncs itself needs no such step. A scope that lost
+documents this way re-syncs fully when it is turned back on; otherwise it continues where it stopped. A tab
+whose rounds stop for longer than `scopeLease` (after `sync.stop()`, or a background tab the browser froze)
+stops pinning its scopes the same way and re-syncs them as needed when it resumes. `now` (default
+`Date.now`) is the clock for these leases.
 
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
@@ -220,13 +228,28 @@ snapshot read in the order of the index `{ [accessField]: 1, ...snapshotIndex, _
 own conditions bound the index scan however many access values the caller has; name in `snapshotIndex` the
 fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by `updatedAt`
 from the moment the snapshot started, which picks up everything written meanwhile. Every field of
-`snapshotIndex` must be present on every synced doc and hold one type there (string, number or Date); a
-snapshot page that meets anything else fails the pull. The client sees `internal`; the error naming the doc
-and the field goes to the server's `onError`. A client whose snapshot checkpoint holds another type than the
-docs now (a field migrated from number to Date, say) is reset and loads again.
+`snapshotIndex` must hold a string, a number or a Date on every synced doc; the types may be mixed in one
+field (docs arrive in index order: numbers, strings, Dates). Anything else there (no field, `null`, a boolean,
+an object) fails the pull: the client sees `internal`, and the error naming the doc and the field goes to the
+server's `onError`. An array there is not supported and is not reliably detected.
+
+`accessField` must hold a single value on every doc, not an array: with an array a doc can be delivered twice
+in one page. `membershipFields` entries are top-level field names (a dotted entry fails `mongoSource` at
+construction); a scope on a dotted path is covered by naming its top-level field (`place` for `place.city`).
+With `removals`, each removal event keeps the doc's access and membership values, and a stream reads only
+the events its scope and static `filter` match on them, so a `deleted` id does not reach sibling scopes.
+Every field that `scope()` and a static `filter` read must therefore be in `membershipFields`: a static
+filter that reads another fails `mongoSource` at construction, a scope (or a filter function's result) that
+does fails the pull, each naming the field. An event also remembers which fields were logged when it was
+written, so adding a field to `membershipFields` later is safe: older events reach every scope that reads
+the new field until they expire. A condition the log cannot match (`$expr`, `$where`, `$text`, or one on
+`_id`) is not narrowed: its stream reads every event of its access values, as in 0.3. Large membership
+fields make the log bigger.
 
 In access mode, both indexes from `requiredIndexes()` must exist before pulls are served: the queries are
-hinted, so a missing index fails the pull (the client sees `internal`). Create them before deploying.
+hinted, so a missing index fails the pull (the client sees `internal`). Create them before deploying. The
+same holds for the removal log: `removals.read` is hinted too and fails, naming `ensureIndexes()`, until
+`removals.ensureIndexes()` has run.
 
 `memorySource({ visible })` is an in-memory source for tests and prototypes. A source of your own
 implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit, memo })` returning
@@ -254,9 +277,11 @@ The client relies on these; every source must keep them.
   visible in that stream now. The client ignores `deleted` for ids it does not hold and keeps a doc while any
   active stream still holds it. `memorySource` sends `deleted` only for docs that were visible in the stream
   before. `mongoSource` guarantees less, as its removal log is kept per access value: a `deleted` id never
-  leaves the caller's access values, so `access` must be the visibility boundary. A narrowing `filter` will
-  reveal the ids (not the contents) of docs removed within the same access value, and sibling scopes receive
-  harmless `deleted` events for ids they never had.
+  leaves the caller's access values, so `access` must be the visibility boundary. Within an access value a
+  stream gets the events its scope and filter match on the logged membership values (see above); a filter
+  the log cannot match, and events written by 0.3, reach every scope of the access value: there a narrowing
+  `filter` reveals the ids (not the contents) of docs removed within the same access value, and sibling
+  scopes receive harmless `deleted` events for ids they never had.
 - **`ackCap` when paging on.** A source that continues from a position read in an earlier request (a
   checkpoint it handed out before) returns `ackCap`: the `ackedThrough` read before that earlier request (see
   `Source.pull`). Without it the stream can drain with an ack newer than its position: a write that finished
@@ -615,12 +640,15 @@ const notes = mongoSource<Ctx, Note>({
   doc. `tracked()` writes stamp it; existing docs need a backfill, or pulls fail.
 - `mongoSource`: `lagMs` (default 10 000) must exceed the largest clock skew between app servers plus the
   longest delay between stamping a write and its commit, or late commits can be missed.
-- `mongoSource`: a doc whose `snapshotIndex` field breaks the type contract fails the pull only when a page
-  returns it next to a doc of another type; one whose type sorts after the cursor's type is skipped by the
-  snapshot without notice. Keep each of those fields one type on every doc.
-- `mongoSource`: in the incremental phase, more than about 200 access values per user make MongoDB fall back
-  from merging index ranges to an in-memory sort of the docs changed since the checkpoint. The snapshot phase
-  (first load) is not affected.
+- `mongoSource`: each `snapshotIndex` field holds a string, a number or a Date on every synced doc; the types
+  may be mixed. Anything else fails the pull, naming the doc and the field. An array there is not supported
+  and is not reliably detected.
+- `mongoSource`: `accessField` holds a single value, not an array (with an array a doc can be delivered twice
+  in one page).
+- `mongoSource`: the incremental phase and the removal log run one query per 100 access values for each
+  page, merged in the process (no in-memory sort). So an incremental page and a removal read each fetch up
+  to one page (`limit + 1` docs or events) per 100 access values, and those queries run in parallel: a list
+  of 1000 values reads up to ten pages to return one.
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
 - Types are tested with `moduleResolution: bundler`.
@@ -638,6 +666,22 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.3
+
+- `removals.read` now goes through the index `ensureIndexes()` creates and fails without it: run
+  `removals.ensureIndexes()` before deploying.
+- A source with `removals` in access mode whose `scope()` or `filter` reads a field outside
+  `membershipFields` no longer works: a static filter fails `mongoSource` at construction, a scope fails the
+  pull, naming the field. Add the field to `membershipFields`.
+- Removal events now keep the doc's membership values, so the log grows with large membership fields. Events
+  written by 0.3 have no values: they reach every scope of their access value, as before, until they expire
+  (`ttlDays`). Events written by 0.4 remember which fields they logged, so adding a field to
+  `membershipFields` later is safe.
+- A dotted `membershipFields` entry, which 0.3 accepted and never logged, now fails `mongoSource` at
+  construction: name the top-level field instead.
+- `snapshotIndex` fields may now mix strings, numbers and Dates; a snapshot checkpoint is no longer reset when
+  the type changes. A value of another kind, which 0.3 could skip without notice, now fails the pull.
 
 ## Upgrading from 0.2
 

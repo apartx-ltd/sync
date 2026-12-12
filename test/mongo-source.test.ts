@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ObjectId, type Document } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
 import { mongoRemovals } from '../src/server-mongo/removals'
+import { compareIds } from '../src/server-mongo/merge'
 import { tracked } from '../src/server-mongo/tracked'
 import { createSyncServer } from '../src/server/index'
 import { createSync } from '../src/create-sync'
@@ -11,6 +12,7 @@ import { SyncError, type Change, type StreamResponse } from '../src/protocol'
 import { describeSourceContract, type TestDoc } from './support/source-contract'
 import { inProcessTransport } from './support/in-process-transport'
 import { useMongo } from './support/mongo'
+import { explained } from './support/explained'
 
 type Ctx = { user: string; groups?: string[] }
 type Note = { _id: string; owner: string; scope: string; n: number } & Record<string, unknown>
@@ -30,6 +32,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const clock = { now: START }
   const collection = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => clock.now })
+  await removals.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
     collection,
     accessField: 'owner',
@@ -127,9 +130,11 @@ describe('mongoSource', () => {
       accessField: 'owner',
       access: (c) => [c.user],
       scope: scopeFilter,
+      membershipFields: ['scope'],
       removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
       now: () => clock.now,
     })
+    await source.options.removals!.ensureIndexes()
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
     await tracked(source).insertOne(note('d1'))
     clock.now += LAG + 1
@@ -608,55 +613,10 @@ describe('mongoSource snapshot phase', () => {
   const JAN = { day: { $gte: D(1), $lt: D(32) } }
   const isIncremental = (cp: unknown) => !!cp && typeof cp === 'object' && 'id' in cp
 
-  type PageStats = { finds: number; docs: number; keys: number; stages: string[] }
-  const stagesOf = (plan: unknown, out: string[] = []): string[] => {
-    if (Array.isArray(plan)) plan.forEach((p) => stagesOf(p, out))
-    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return out
-    const rec = plan as Record<string, unknown>
-    if (typeof rec.stage === 'string') out.push(rec.stage)
-    Object.values(rec).forEach((v) => stagesOf(v, out))
-    return out
-  }
-
-  /** A collection whose every find is explained (executionStats) and counted into the current page. */
-  function measured(collection: any) {
-    const pages: PageStats[] = []
-    let current: PageStats = { finds: 0, docs: 0, keys: 0, stages: [] }
-    let finds = 0
-    const proxy = new Proxy(collection, {
-      get(c, key) {
-        if (key !== 'find') return Reflect.get(c, key)
-        return (filter: Document, opts?: Document) => {
-          finds++
-          const cursor = c.find(filter, opts)
-          const toArray = cursor.toArray.bind(cursor)
-          cursor.toArray = async () => {
-            const ex = (await cursor.clone().explain('executionStats')) as Document
-            current.finds++
-            current.docs += ex.executionStats.totalDocsExamined
-            current.keys += ex.executionStats.totalKeysExamined
-            current.stages.push(...stagesOf(ex.queryPlanner.winningPlan))
-            return toArray()
-          }
-          return cursor
-        }
-      },
-    })
-    return {
-      proxy,
-      pages,
-      finds: () => finds,
-      begin() {
-        current = { finds: 0, docs: 0, keys: 0, stages: [] }
-        pages.push(current)
-      },
-    }
-  }
-
   async function seeded(docs: Document[], over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     const db = freshDb()
     const collection = db.collection('notes')
-    const m = measured(collection)
+    const m = explained(collection)
     const source = mongoSource<Ctx, Note>({
       collection: m.proxy,
       accessField: 'owner',
@@ -672,14 +632,14 @@ describe('mongoSource snapshot phase', () => {
 
   /** Pulls the snapshot phase to its end; returns the delivered ids in order and the incremental checkpoint. */
   async function load(
-    s: { source: Awaited<ReturnType<typeof seeded>>['source']; m: ReturnType<typeof measured> },
+    s: { source: Awaited<ReturnType<typeof seeded>>['source']; m: ReturnType<typeof explained> },
     c: Ctx,
     scope: string | null,
     limit: number,
-    o: { json?: boolean } = {},
+    o: { json?: boolean; from?: unknown } = {},
   ) {
     const seen: string[] = []
-    let cp: unknown = null
+    let cp: unknown = o.from ?? null
     for (let i = 0; i < 10_000; i++) {
       s.m.begin()
       const res = await s.source.pull(c, { scope, checkpoint: cp, limit })
@@ -692,7 +652,7 @@ describe('mongoSource snapshot phase', () => {
     throw new Error('snapshot did not finish')
   }
 
-  function expectBounded(m: ReturnType<typeof measured>, inScope: number, limit: number, keyAllowance = 110) {
+  function expectBounded(m: ReturnType<typeof explained>, inScope: number, limit: number, keyAllowance = 110) {
     expect(m.pages.length).toBeGreaterThan(0)
     for (const p of m.pages) {
       expect(p.docs).toBeLessThanOrEqual(limit + 10)
@@ -788,9 +748,68 @@ describe('mongoSource snapshot phase', () => {
     expect(seen).toEqual(docs.map((d) => d._id))
   })
 
-  it('a snapshot field that is missing, null, of an unsupported type or of mixed types fails the pull', async () => {
+  it('a snapshot field holding numbers, strings and Dates is read in index order, nothing skipped', async () => {
+    const order = ['n1', 'n2', 'n3', 'sa', 'sb', 'sc', 'd1', 'd2', 'd3']
+    const value: Record<string, unknown> = { n1: 1, n2: 2, n3: 3, sa: 'a', sb: 'b', sc: 'c', d1: D(1), d2: D(2), d3: D(3) }
+    const shuffled = ['sb', 'd2', 'n3', 'sa', 'd1', 'n1', 'sc', 'd3', 'n2']
+    const s = await seeded(shuffled.map((id) => ({ _id: id, owner: 'u1', day: value[id] })), { snapshotIndex: { day: 1 } })
+    const { seen } = await load(s, { user: 'u1' }, null, 2)
+    expect(seen).toEqual(order)
+  })
+
+  it('mixed types in the second snapshot field under one value of the first', async () => {
+    const docs: Document[] = [
+      { _id: 'a1', owner: 'u1', day: 1, slot: 1 },
+      { _id: 'a2', owner: 'u1', day: 1, slot: 2 },
+      { _id: 'a3', owner: 'u1', day: 1, slot: 'x' },
+      { _id: 'a4', owner: 'u1', day: 1, slot: 'y' },
+      { _id: 'a5', owner: 'u1', day: 1, slot: D(1) },
+      { _id: 'a6', owner: 'u1', day: 1, slot: D(2) },
+      { _id: 'b1', owner: 'u1', day: 2, slot: 1 },
+      { _id: 'b2', owner: 'u1', day: 2, slot: 'x' },
+      { _id: 'c1', owner: 'u2', day: 1, slot: D(1) },
+    ]
+    for (const limit of [1, 2, 3]) {
+      const s = await seeded([...docs].reverse(), { snapshotIndex: { day: 1, slot: 1 } })
+      const { seen } = await load(s, { user: 'x', groups: ['u1', 'u2'] }, null, limit)
+      expect(seen).toEqual(docs.map((d) => d._id))
+    }
+  })
+
+  it.each([
+    ['true', true],
+    ['null', null],
+    ['missing', undefined],
+  ])('a %s snapshot field past the cursor fails the pull, naming the doc and the field', async (_name, v) => {
+    const docs: Document[] = [
+      ...[1, 2, 3].map((n) => ({ _id: `d${n}`, owner: 'u1', day: n })),
+      { _id: 'e1', owner: 'u2', day: 5 },
+      { _id: 'bad', owner: 'u2', ...(v === undefined ? {} : { day: v }) },
+    ]
+    const s = await seeded(docs, { snapshotIndex: { day: 1 } })
+    const pullAll = () => load(s, { user: 'x', groups: ['u1', 'u2'] }, null, 1)
+    await expect(pullAll()).rejects.toThrow(/notes\/bad.*snapshot field day/)
+  })
+
+  it('the later-types step keeps tight index bounds', async () => {
+    const docs: Document[] = []
+    for (let i = 0; i < 5000; i++) docs.push({ _id: `a${pad(i)}`, owner: 'a', day: i % 2 ? i : D(1 + (i % 28)) })
+    docs.push({ _id: 'm1', owner: 'm', day: 1 }, { _id: 'm2', owner: 'm', day: 2 })
+    for (let i = 0; i < 10; i++) docs.push({ _id: `md${i}`, owner: 'm', day: D(1 + i) })
+    for (let i = 0; i < 5000; i++) docs.push({ _id: `z${pad(i)}`, owner: 'z', day: i % 2 ? `s${i}` : D(1 + (i % 28)) })
+    const s = await seeded(docs, { snapshotIndex: { day: 1 } })
+    const limit = 2
+    const { seen } = await load(s, { user: 'm' }, null, limit)
+    expect(seen).toEqual(docs.filter((d) => d.owner === 'm').map((d) => d._id))
+    const page = s.m.pages[1]
+    expect(page.keys).toBeLessThanOrEqual(limit + 1 + page.finds)
+    expect(page.docs).toBeLessThanOrEqual(limit + 1)
+    expect(page.stages.filter((x) => x.includes('SORT'))).toEqual([])
+  })
+
+  it('a snapshot field that is missing, null or of an unsupported type fails the pull; mixed scalar types do not', async () => {
     const good = [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u1', n: 2 }]
-    const bad: unknown[] = [undefined, null, new ObjectId(), [1, 2], true, { x: 1 }, 'text']
+    const bad: unknown[] = [undefined, null, new ObjectId(), [1, 2], true, { x: 1 }]
     for (const v of bad) {
       const s = await seeded([...good, { _id: 'c', owner: 'u1', ...(v === undefined ? {} : { n: v }) }], { snapshotIndex: { n: 1 } })
       const err = await s.source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
@@ -798,7 +817,7 @@ describe('mongoSource snapshot phase', () => {
       expect(err).not.toBeInstanceOf(SyncError)
       expect((err as Error).message).toMatch(/notes\/c: snapshot field n/)
     }
-    // types that disagree between docs of one page stay an error, also on a page after a cursor
+    // a string among numbers, also on a page after a cursor, is delivered in index order
     const mixed = await seeded(
       [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2', n: 2 }, { _id: 'c', owner: 'u2', n: 'x' }],
       { snapshotIndex: { n: 1 } },
@@ -806,28 +825,26 @@ describe('mongoSource snapshot phase', () => {
     const c = { user: 'x', groups: ['u1', 'u2'] }
     const first = await mixed.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     expect(ids(first.changes)).toEqual(['a'])
-    await expect(mixed.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 10 })).rejects.toThrow(
-      /notes\/c: snapshot field n/,
-    )
+    const rest = await mixed.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 10 })
+    expect(ids(rest.changes)).toEqual(['b', 'c'])
     // a missing value right after a cursor is a configuration error, not a reset
     const gap = await seeded([{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2' }], { snapshotIndex: { n: 1 } })
     const page1 = await gap.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     await expect(gap.source.pull(c, { scope: null, checkpoint: page1.checkpoint, limit: 1 })).rejects.toThrow(/notes\/b: snapshot field n/)
   })
 
-  it('a snapshot checkpoint whose value types disagree with the docs now returned is answered with a reset', async () => {
+  it('a checkpoint whose type no doc holds any more goes on without a reset', async () => {
     const docs = [...[1, 2, 3].map((n) => ({ _id: `d${n}`, owner: 'u1', n })), { _id: 'e1', owner: 'u2', n: 4 }]
     const s = await seeded(docs, { snapshotIndex: { n: 1 } })
     const c = { user: 'x', groups: ['u1', 'u2'] }
     const first = await s.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     expect(ids(first.changes)).toEqual(['d1'])
-    // a migration turns the field into a Date while a client holds the old cursor; the typed bounds of the
-    // cursor's own access value see none of the new values, the next access value's docs show the mismatch
+    // a migration turns the field into a Date while a client holds the old numeric cursor
     await s.collection.updateMany({}, [{ $set: { n: { $toDate: { $toLong: { $multiply: ['$n', 1000] } } } } }])
-    const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
-    expect(await s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })).toEqual(reset)
-    const { seen } = await load(s, c, null, 1)
-    expect(seen).toEqual(['d1', 'd2', 'd3', 'e1'])
+    const next = await s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })
+    expect(next.reset).toBeUndefined()
+    const { seen } = await load(s, c, null, 1, { from: first.checkpoint })
+    expect(new Set(seen)).toEqual(new Set(['d1', 'd2', 'd3', 'e1']))
   })
 
   it('fails clearly when the snapshot index does not exist', async () => {
@@ -946,5 +963,291 @@ describe('mongoSource snapshot phase', () => {
       if (!res.hasMore) break
     }
     expect(incremental).toEqual([{ id: 'c', doc: expect.objectContaining({ n: 9 }) }])
+  })
+
+  describe('a long access list in the incremental phase', () => {
+    const owners = Array.from({ length: 450 }, (_, i) => `o${pad(i)}`)
+
+    /**
+     * 450 owners with 4 docs each, ids spread across owners; then 300 docs of 300 owners are edited through
+     * `tracked()` in an order that interleaves the chunks of the access list, three edits per millisecond.
+     */
+    async function edited() {
+      const clock = { now: START + DAY }
+      const docs = owners.flatMap((owner, o) =>
+        [0, 1, 2, 3].map((k) => ({ _id: `n${pad(((o * 4 + k) * 7919) % 1800)}`, owner, n: 0 })),
+      )
+      const s = await seeded(docs, { now: () => clock.now })
+      const w = tracked(s.source)
+      for (let i = 0; i < 300; i++) {
+        const o = (i * 101) % 300
+        if (i % 3 === 0) clock.now += 1
+        await w.updateOne({ _id: docs[o * 4]._id as any }, { $set: { n: i + 1 } })
+      }
+      return { ...s, clock, docs }
+    }
+
+    /** Pages the incremental phase from `cp` to its end; the ids of every page and its checkpoint. */
+    async function drain(s: Awaited<ReturnType<typeof edited>>, groups: string[], cp: unknown, limit: number) {
+      const pages: { ids: string[]; checkpoint: unknown }[] = []
+      for (let i = 0; i < 1000; i++) {
+        const res = await s.source.pull({ user: 'x', groups }, { scope: null, checkpoint: cp, limit })
+        expect(res.changes.length).toBeLessThanOrEqual(limit)
+        pages.push({ ids: ids(res.changes), checkpoint: res.checkpoint })
+        cp = res.checkpoint
+        if (!res.hasMore) return pages
+      }
+      throw new Error('did not drain')
+    }
+
+    const sorted = async (s: Awaited<ReturnType<typeof edited>>, groups: string[], cp: unknown) =>
+      (
+        await s.collection
+          .find({ owner: { $in: groups }, updatedAt: { $gte: new Date((cp as { t: number }).t) } })
+          .sort({ updatedAt: 1, _id: 1 })
+          .toArray()
+      ).map((d) => String(d._id))
+
+    it('the incremental phase stays sort-free with 450 access values', async () => {
+      const s = await edited()
+      const { cp } = await load(s, { user: 'x', groups: owners }, null, 500)
+      s.m.begin()
+      const res = await s.source.pull({ user: 'x', groups: owners }, { scope: null, checkpoint: cp, limit: 50 })
+      expect(res.changes).toHaveLength(50)
+      const page = s.m.pages.at(-1)!
+      expect(page.stages.filter((st) => st === 'SORT')).toEqual([]) // SORT_MERGE is fine
+      expect(page.finds).toBe(5) // 450 / ACCESS_CHUNK
+      expect(page.docs).toBeLessThanOrEqual(5 * 51)
+    })
+
+    it('pages of a long access list equal one sorted read', async () => {
+      const s = await edited()
+      const { cp } = await load(s, { user: 'x', groups: owners }, null, 500)
+      const pages = await drain(s, owners, cp, 7)
+      const seen = pages.flatMap((p) => p.ids)
+      const expected = await sorted(s, owners, cp)
+      expect(expected).toHaveLength(300)
+      expect(seen).toEqual(expected)
+    })
+
+    it.each([0, 100, 101])('an access list of %i values, one of them twice, pages like the deduplicated list', async (n) => {
+      const s = await edited()
+      // every third owner, so the list holds edited and untouched owners
+      const list = owners.filter((_, i) => i % 3 === 0).concat(owners.filter((_, i) => i % 3 !== 0)).slice(0, n)
+      // the repeat goes last, past the chunk boundary at 100: chunked as is, it would read its docs twice
+      const twice = n > 0 ? [...list, list[0]] : []
+      const { cp } = await load(s, { user: 'x', groups: list }, null, 500)
+      const plain = await drain(s, list, cp, 7)
+      const doubled = await drain(s, twice, cp, 7)
+      expect(doubled).toEqual(plain)
+      expect(plain.flatMap((p) => p.ids)).toEqual(await sorted(s, list, cp))
+    })
+
+    it('ids of one millisecond in two chunks merge in MongoDB order (UTF-8 bytes), not JavaScript order', async () => {
+      // JavaScript puts U+1F600 (surrogates D83D DE00) before U+E000; UTF-8 puts U+E000 (EE..) before it (F0..)
+      expect('\u{1F600}' < '').toBe(true)
+      const clock = { now: START + DAY }
+      const s = await seeded([], { now: () => clock.now })
+      const groups = owners.slice(0, 101)
+      const { cp } = await load(s, { user: 'x', groups }, null, 10)
+      const at = new Date(clock.now - LAG + 1)
+      // one owner in each chunk of the access list
+      await s.collection.insertMany([
+        { _id: '\u{1F600}', owner: groups[0], n: 0, updatedAt: at },
+        { _id: '', owner: groups[100], n: 0, updatedAt: at },
+      ] as any[])
+      clock.now += 2 * LAG
+      const mongoOrder = (await s.collection.find({}).sort({ updatedAt: 1, _id: 1 }).toArray()).map((d) => String(d._id))
+      expect(mongoOrder).toEqual(['', '\u{1F600}'])
+      const seen: string[] = []
+      let checkpoint: unknown = cp
+      for (let i = 0; i < 10; i++) {
+        const res = await s.source.pull({ user: 'x', groups }, { scope: null, checkpoint, limit: 1 })
+        seen.push(...ids(res.changes))
+        checkpoint = res.checkpoint
+        if (!res.hasMore) break
+      }
+      expect(seen).toEqual(mongoOrder)
+    })
+  })
+})
+
+describe('compareIds', () => {
+  it('orders by UTF-8 bytes, as MongoDB does', () => {
+    expect(compareIds('', '\u{1F600}')).toBeLessThan(0)
+    expect(compareIds('\u{1F600}', '')).toBeGreaterThan(0)
+    expect(compareIds('', '\u{1F600}')).toBeLessThan(0)
+    expect(compareIds('a', 'a')).toBe(0)
+    expect(compareIds('a', 'b')).toBeLessThan(0)
+  })
+})
+
+describe('mongoSource removal log narrowed to the scope', () => {
+  const months: Record<string, [string, string]> = { mar: ['2026-03', '2026-04'], dec: ['2026-12', '2027-01'] }
+  const monthScope = (s: string) => {
+    const range = months[s]
+    if (!range) throw new SyncError('invalid_scope')
+    return { day: { $gte: range[0], $lt: range[1] } }
+  }
+  const dayNote = (_id: string, day: string, extra: Record<string, unknown> = {}) =>
+    ({ _id, owner: 'u1', day, n: 0, ...extra }) as unknown as Note
+
+  /** Both month streams loaded and drained, then `edit`, then one more pull of each: what each received. */
+  async function twoMonths(
+    edit: (s: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+    over: Partial<MongoSourceOptions<Ctx, Note>> = {},
+    docs: Note[] = [dayNote('m', '2026-03-05'), dayNote('d', '2026-12-05')],
+  ) {
+    const s = await setup({ scope: monthScope, membershipFields: ['day'], ...over })
+    for (const d of docs) await s.put(d)
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const scope of ['mar', 'dec']) cps[scope] = (await pull(s.source, null, scope)).checkpoint
+    await edit(s)
+    s.settle()
+    const out: Record<string, Change[]> = {}
+    for (const scope of ['mar', 'dec']) out[scope] = (await pull(s.source, cps[scope], scope)).changes
+    return out
+  }
+
+  it('a removal reaches only the stream of the scope the doc was in', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.deleteOne({ _id: 'm' as any })))
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([])
+  })
+
+  it('a move from December to March: December gets deleted, March the doc and no deleted', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.updateOne({ _id: 'd' as any }, { $set: { day: '2026-03-20' } })))
+    expect(got.dec).toEqual([{ id: 'd', deleted: true }])
+    expect(live(got.mar)).toEqual(['d'])
+    expect(deleted(got.mar)).toEqual([])
+  })
+
+  it('a static filter narrows the log too: a removed doc it never matched reaches nobody', async () => {
+    const got = await twoMonths(
+      async ({ w }) => void (await w.deleteOne({ _id: 'p' as any })),
+      { filter: { kind: 'public' }, membershipFields: ['day', 'kind'] },
+      [dayNote('m', '2026-03-05', { kind: 'public' }), dayNote('p', '2026-03-06', { kind: 'private' })],
+    )
+    expect(got).toEqual({ mar: [], dec: [] })
+  })
+
+  it('a static filter reading a field outside membershipFields fails at creation, naming the field', () => {
+    const db = freshDb()
+    const removals = mongoRemovals(db)
+    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'], membershipFields: ['day'] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, removals, filter: { kind: 'public' } })).toThrow(
+      'notes: scope or filter reads kind, add it to membershipFields',
+    )
+    // without a removal log nothing is narrowed: no requirement
+    expect(() => mongoSource<Ctx, Note>({ ...base, filter: { kind: 'public' } })).not.toThrow()
+  })
+
+  it('a pull without the required indexes fails, pointing at requiredIndexes() and keeping the server error', async () => {
+    const db = freshDb()
+    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] })
+    // on a collection that does not exist yet any hint passes
+    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START) } as any)
+    const err = await source.pull(ctx, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/^notes: index .* is missing, create requiredIndexes\(\)$/)
+    expect((err as Error).cause).toMatchObject({ name: 'MongoServerError', code: 2 })
+  })
+
+  it('a dotted membershipFields entry fails at creation, naming it', () => {
+    const db = freshDb()
+    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place.city'] })).toThrow(
+      'mongoSource: membershipFields entry place.city must be a top-level field',
+    )
+    expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place'] })).not.toThrow()
+  })
+
+  it('a scope reading a field outside membershipFields fails the pull, naming the field', async () => {
+    const { source } = await setup({ scope: (s) => ({ kind: s }), membershipFields: ['day'] })
+    const err = await pull(source, null, 'public').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err).not.toBeInstanceOf(SyncError)
+    expect((err as Error).message).toBe('notes: scope or filter reads kind, add it to membershipFields')
+  })
+
+  it('an event of the old format, without fields, reaches every scope', async () => {
+    const got = await twoMonths(async ({ db, clock }) => {
+      await db.collection('notes').deleteOne({ _id: 'm' as any })
+      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', at: new Date(clock.now) })
+    })
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([{ id: 'm', deleted: true }])
+  })
+
+  /** Streams of `scopes` loaded and drained, then `edit`, then one more pull of each: the deleted ids each received. */
+  async function streams(
+    scopes: Record<string, Document>,
+    docs: Note[],
+    edit: (s: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+    membershipFields: string[],
+  ) {
+    const s = await setup({ scope: (name) => scopes[name] ?? throwInvalidScope(), membershipFields })
+    for (const d of docs) await s.put(d)
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const name of Object.keys(scopes)) cps[name] = (await pull(s.source, null, name)).checkpoint
+    await edit(s)
+    s.settle()
+    const out: Record<string, string[]> = {}
+    for (const name of Object.keys(scopes)) out[name] = deleted((await pull(s.source, cps[name], name)).changes)
+    return out
+  }
+  const doc = (d: Record<string, unknown>) => ({ owner: 'u1', n: 0, ...d }) as unknown as Note
+
+  it('a doc without the field is removed: a scope { f: null } gets the deleted, a scope { f: x } does not', async () => {
+    const got = await streams(
+      { none: { f: null }, x: { f: 'x' } },
+      [doc({ _id: 'a' }), doc({ _id: 'b', f: 'x' })],
+      async ({ w }) => void (await w.deleteOne({ _id: 'a' as any })),
+      ['f'],
+    )
+    expect(got).toEqual({ none: ['a'], x: [] })
+  })
+
+  it('a scope on a dotted path matches the logged value of its root field', async () => {
+    const got = await streams(
+      { x: { 'place.city': 'x' } },
+      [doc({ _id: 'a', place: { city: 'x' } }), doc({ _id: 'b', place: { city: 'y' } })],
+      async ({ w }) => {
+        await w.deleteOne({ _id: 'a' as any })
+        await w.deleteOne({ _id: 'b' as any })
+      },
+      ['place'],
+    )
+    expect(got).toEqual({ x: ['a'] })
+  })
+
+  it('an event logged before a field joined membershipFields reaches a scope on that field; one logged after is narrowed', async () => {
+    const scopes: Record<string, Document> = { pub: { kind: 'public' }, priv: { kind: 'private' } }
+    const s = await setup({ scope: (name) => scopes[name] ?? throwInvalidScope(), membershipFields: ['kind'] })
+    for (const id of ['a', 'b']) await s.put(doc({ _id: id, kind: 'public' }))
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const name of Object.keys(scopes)) cps[name] = (await pull(s.source, null, name)).checkpoint
+    // `a` is removed by a writer configured before `kind` was added to membershipFields
+    await tracked({ options: { ...s.source.options, membershipFields: [] } }).deleteOne({ _id: 'a' as any })
+    await s.w.deleteOne({ _id: 'b' as any })
+    const events = await s.db.collection('sync-removals').find({}, { projection: { _id: 0, id: 1, fields: 1, logged: 1 } }).sort({ id: 1 }).toArray()
+    expect(events).toEqual([
+      { id: 'a', fields: { owner: 'u1' }, logged: ['owner'] },
+      { id: 'b', fields: { owner: 'u1', kind: 'public' }, logged: ['owner', 'kind'] },
+    ])
+    s.settle()
+    const got: Record<string, string[]> = {}
+    for (const name of Object.keys(scopes)) got[name] = deleted((await pull(s.source, cps[name], name)).changes)
+    expect(got).toEqual({ pub: ['a', 'b'], priv: ['a'] })
+  })
+
+  it('a scope filter with $expr does not narrow the log: the removal reaches both streams', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.deleteOne({ _id: 'm' as any })), {
+      scope: (s) => ({ $and: [monthScope(s), { $expr: { $eq: ['$owner', 'u1'] } }] }),
+    })
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([{ id: 'm', deleted: true }])
   })
 })

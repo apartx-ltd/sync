@@ -39,6 +39,7 @@ async function setup() {
   const clock = { now: START }
   const raw = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => clock.now })
+  await removals.ensureIndexes()
   const source = mongoSource<Ctx, Doc>({
     collection: raw,
     accessField: 'owner',
@@ -125,6 +126,25 @@ describe('writeHooks', () => {
     await hooks.updated([before], [after])
     const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
     expect(logged.ids).toEqual([hex])
+  })
+
+  it('removed and updated log the access and membership values of the doc before the write', async () => {
+    const { w, raw } = await setup()
+    const log = async () =>
+      (await raw.db.collection('sync-removals').find().sort({ _id: 1 }).toArray()).map((d) => [d.id, d.access, d.fields])
+    await w.insert(note('a', 's1'))
+    await w.insert({ _id: 'b', owner: 'u1' })
+    await w.insert(note('c', 's1'))
+    await w.update('a', { $set: { scope: 's2' } })
+    await w.update('c', { $set: { owner: 'u2' } })
+    await w.delete('a')
+    await w.delete('b')
+    expect(await log()).toEqual([
+      ['a', 'u1', { owner: 'u1', scope: 's1' }],
+      ['c', 'u1', { owner: 'u1', scope: 's1' }],
+      ['a', 'u1', { owner: 'u1', scope: 's2' }],
+      ['b', 'u1', { owner: 'u1' }],
+    ])
   })
 
   it('update rejects a replacement document', async () => {

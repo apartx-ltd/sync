@@ -34,8 +34,21 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     if (keys.length > 0) o.signal(keys)
   }
 
-  const log = async (entries: { id: string; access: string }[]) => {
+  type Entry = { id: string; access: string; fields: Record<string, unknown>; logged: string[] }
+  const log = async (entries: Entry[]) => {
     if (removals && entries.length > 0) await removals.record(collection.collectionName, entries)
+  }
+
+  /**
+   * The log entry of a doc leaving its access value or scope, from its projection before the write. `logged`
+   * names every field kept, absent on the doc or not: a field added to membershipFields later is not in it,
+   * so a reader matching on that field does not take its absence from `fields` for a null.
+   */
+  const logged = accessField ? [accessField, ...membershipFields] : []
+  const entryOf = (doc: Doc, access: string): Entry => {
+    const fields: Record<string, unknown> = {}
+    for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
+    return { id: String(doc._id), access, fields, logged }
   }
 
   return {
@@ -62,7 +75,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       if (!accessField) return
       // Keyed by the string form: an ObjectId `_id` differs by reference between the two reads.
       const byId = new Map(after.map((d) => [String(d._id), d]))
-      const moved: { id: string; access: string }[] = []
+      const moved: Entry[] = []
       const touched: Doc[] = []
       for (const b of before) {
         const a = byId.get(String(b._id))
@@ -71,7 +84,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         const access = keyOf(b)
         if (access === undefined || !a) continue
         if ([accessField, ...membershipFields].some((f) => !isDeepStrictEqual(b[f], a[f]))) {
-          moved.push({ id: String(b._id), access })
+          moved.push(entryOf(b, access))
         }
       }
       await log(moved)
@@ -83,7 +96,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       await log(
         docs.flatMap((d) => {
           const access = keyOf(d)
-          return access === undefined ? [] : [{ id: String(d._id), access }]
+          return access === undefined ? [] : [entryOf(d, access)]
         }),
       )
       emit(docs)

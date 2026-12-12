@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
+import { membershipMatch, MembershipFieldError } from './membership-match'
+import { ACCESS_CHUNK, chunks, compareIds, mergeSorted, missingHint } from './merge'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
 
@@ -23,11 +25,9 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
    * Access mode only. The fields after `accessField` in the index a first load reads in, each `1`, e.g.
    * `{ day: 1 }` when scopes are ranges of `day`. The snapshot index is `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`.
    * Default `{}`; it must not name `_id`, `accessField`, `updatedAt` or `removedAt`. Every field named here
-   * must be present on every synced doc and hold one scalar type there:
-   * string, number or Date (not null, not an array). A snapshot page that meets anything else fails with an
-   * error naming the field. Pages are read with typed bounds, so a doc whose value has another type than the
-   * page before it may be passed over without notice; the contract rules that out. A snapshot checkpoint
-   * holding another type than the docs now returned (after a migration) is answered with a reset.
+   * must be present on every synced doc and hold a string, a number or a Date there (not null, not an
+   * array); docs may mix these types in one field and are read in index order (numbers, strings, Dates).
+   * A snapshot page that meets anything else fails with an error naming the doc and the field.
    */
   snapshotIndex?: Document
   /** Adds data to live docs, a page at a time; must return the same docs in the same order. */
@@ -39,7 +39,12 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   updatedAt?: string
   /** Soft removal: a doc whose field is set (not null) is sent as deleted. Unset — no soft removal. */
   removedAt?: string
-  /** Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`. */
+  /**
+   * Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`.
+   * With `removals` in access mode every field `scope()` and `filter` read must be listed here (top-level
+   * names; a path reads its root): a static filter that reads another fails at creation, a scope or filter
+   * function result at the pull.
+   */
   membershipFields?: string[]
   removals?: Removals
   /**
@@ -116,6 +121,13 @@ const kindOf = (v: unknown): 'string' | 'number' | 'Date' | null => {
   return null
 }
 
+/** The `$type`s an index orders after a value of each key type, without arrays (they loosen the bounds). */
+const LATER_TYPES = {
+  number: ['string', 'object', 'binData', 'objectId', 'bool', 'date', 'timestamp', 'regex'],
+  string: ['object', 'binData', 'objectId', 'bool', 'date', 'timestamp', 'regex'],
+  Date: ['timestamp', 'regex'],
+} as const
+
 const encodeKey = (v: KeyValue) => (v instanceof Date ? { $date: v.getTime() } : v)
 
 /** A key value from the client: a string, a finite number or exactly `{ $date: ms }`; anything else is `undefined`. */
@@ -160,9 +172,9 @@ const and = (...filters: Query[]): Query => {
 /** Later of two removal cursors. */
 const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
 
-/** Later of two (t, id) positions. */
+/** Later of two (t, id) positions, ids in MongoDB's order. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
-  b.t > a.t || (b.t === a.t && b.id > a.id) ? b : a
+  b.t > a.t || (b.t === a.t && compareIds(b.id, a.id) > 0) ? b : a
 
 /**
  * The projection to read with: `fields` plus the bookkeeping fields, and which of those
@@ -207,12 +219,13 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
  * function source has no snapshot phase.
  *
  * The removal log is kept per access value, so a `deleted` id never leaves the caller's access values:
- * `access` must be the visibility boundary. A narrowing `filter` will reveal the ids (not the contents) of
- * docs removed within the same access value, and sibling scopes receive harmless deletes for ids they never
- * had. With a filter function instead of `access` there are no removal events at all: deletions surface only
- * through the client's reconciliation (`reconcileAfter`). In the incremental phase, with more than about 200
- * access values per caller MongoDB stops merging the per-value index ranges and sorts in memory the docs
- * changed since the checkpoint.
+ * `access` must be the visibility boundary. Each event also keeps the doc's access and membership values,
+ * and a stream reads only the events its scope and filter match on them. A filter the log cannot match
+ * (`$expr`, `$where`, `$text`, a condition on `_id`) and events written by 0.3 are not narrowed: they reach
+ * every scope of the access value, as before. With a filter function instead of `access` there are no removal
+ * events at all: deletions surface only through the client's reconciliation (`reconcileAfter`). In the
+ * incremental phase a long access list is read in chunks of `ACCESS_CHUNK` values, one query each in index
+ * order, merged in the process: no in-memory sort whatever the number of access values.
  */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {
   const byAccess = !!o.accessField && !!o.access
@@ -241,6 +254,26 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     ...(snapshotFields ? [accessField!, ...snapshotFields] : []),
   ])
   const alive: Query = removedAt ? { [removedAt]: null } : {}
+
+  // The removal log keeps the access and membership values of each event; a stream reads the events of its
+  // scope only, so every field the scope and the filter read must be among them.
+  const narrowed = byAccess && !!removals
+  const logged = [accessField!, ...(o.membershipFields ?? [])]
+  // A write logs the value of a top-level field; a path would never be captured.
+  for (const f of o.membershipFields ?? []) {
+    if (f.includes('.') || f.startsWith('$')) throw new Error(`mongoSource: membershipFields entry ${f} must be a top-level field`)
+  }
+  /** The scope condition as a removal log match and the root fields it reads; `null` reads the log unnarrowed. */
+  const removalMatch = (cond: Query): { match: Query; roots: string[] } | null => {
+    try {
+      const m = membershipMatch(cond, logged)
+      return m && Object.keys(m.match).length > 0 ? m : null
+    } catch (e) {
+      if (!(e instanceof MembershipFieldError)) throw e
+      throw new Error(`${collection.collectionName}: scope or filter reads ${e.field}, add it to membershipFields`)
+    }
+  }
+  if (narrowed && o.filter && typeof o.filter !== 'function') removalMatch(o.filter)
 
   // Removal events older than the log keeps may be gone: a checkpoint behind them must start over.
   const resetAfterMs = ((removals?.ttlDays ?? 30) - 1) * DAY
@@ -322,23 +355,20 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         .limit(limit)
         .toArray()
     } catch (e) {
-      if (e instanceof Error && /hint/i.test(e.message)) {
-        throw new Error(`${collection.collectionName}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`)
+      if (missingHint(e)) {
+        throw new Error(`${collection.collectionName}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`, { cause: e })
       }
       throw e
     }
   }
 
-  /** The doc's snapshot key; fails on a value outside the type contract or of another type than `like`. */
-  function snapshotKeyOf(d: Document, like: KeyValue[]): KeyValue[] {
-    const values = snapshotFields!.map((f, i) => {
+  /** The doc's snapshot key; fails on a value outside the type contract. */
+  function snapshotKeyOf(d: Document): KeyValue[] {
+    const values = snapshotFields!.map((f) => {
       const v = d[f]
-      const kind = kindOf(v)
+      if (kindOf(v)) return v as KeyValue
       const where = `${collection.collectionName}/${String(d._id)}: snapshot field ${f}`
-      if (!kind) throw new Error(`${where} must hold a string, number or Date on every doc, got ${v === undefined ? 'nothing' : String(v)}`)
-      const expected = like.length > 0 ? kindOf(like[i + 1]) : kind
-      if (kind !== expected) throw new Error(`${where} holds a ${kind} where other docs hold a ${expected}: one type per field`)
-      return v as KeyValue
+      throw new Error(`${where} must hold a string, number or Date on every doc, got ${v === undefined ? 'nothing' : String(v)}`)
     })
     return [d[accessField!] as string, ...values, d._id as string]
   }
@@ -351,7 +381,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
    * After the cursor `[a, v1..vn, id]` the rest of the index is read as a chain of keyset queries, each an
    * equality prefix plus `$gt` on the next field, so every query has tight index bounds (no residual filter
    * re-reads ties): `{a, v1..vn, _id > id}`, `{a, v1..v(n-1), fn > vn}`, ..., `{a, f1 > v1}`, then the access
-   * values after `a`. The bounds are typed, hence the type contract of `snapshotIndex`.
+   * values after `a`. A `$gt` bound is typed, so each field step is followed by the same prefix with
+   * `fk: { $type: <types ordered after vk's> }`: docs of a later type are read, not passed over, and the
+   * bounds stay tight. A value outside the contract (missing, null, a boolean, an object) is thus always met.
    */
   async function snapshotPull(
     ctx: Ctx,
@@ -372,6 +404,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         for (let j = 0; j < k; j++) step[keys[j]] = values[j]
         step[keys[k]] = { $gt: values[k] }
         steps.push(step)
+        if (k < keys.length - 1) steps.push({ ...step, [keys[k]]: { $type: [...LATER_TYPES[kindOf(values[k])!]] } })
       }
       steps.push({ [af]: { $in: A, $gt: owner } })
     }
@@ -382,21 +415,14 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     }
     const hasMore = docs.length > limit
     const page = hasMore ? docs.slice(0, limit) : docs
-    // A checkpoint whose value types the docs no longer have (say, a field migrated from number to Date)
-    // cannot continue: start over. Disagreement between the docs themselves stays a configuration error.
-    const stale =
-      cp &&
-      page.length > 0 &&
-      snapshotFields!.some((f, i) => kindOf(page[0][f]) !== null && kindOf(page[0][f]) !== kindOf(cp.s[i + 1]))
-    if (stale) return { changes: [], checkpoint: null, hasMore: true, reset: true }
-    let like: KeyValue[] = cp?.s ?? []
+    let last: KeyValue[] = cp?.s ?? []
     for (const d of page) {
       timeOf(d)
-      like = snapshotKeyOf(d, like)
+      last = snapshotKeyOf(d)
     }
     const changes = await toChanges(page, ctx)
     if (!hasMore) return { changes, checkpoint: { t: t0, id: '', r: r0, a }, hasMore: true }
-    return { changes, checkpoint: { s: like.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
+    return { changes, checkpoint: { s: last.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
   }
 
   const source: MongoSource<Ctx, T> = {
@@ -419,6 +445,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       if (parsed === 'invalid') return reset
       const A = await accessOf(ctx, memo)
       const scopeCond = await scoped(ctx, scope)
+      const narrow = narrowed ? removalMatch(scopeCond) : null
       const a = o.accessVersion
         ? await o.accessVersion(ctx)
         : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
@@ -435,13 +462,23 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
       // Docs: from the volatile keyset when the round already paged past the horizon, else from the durable one.
       const from = cp?.v ?? cp
-      const filter = and(cond, from ? after(from.t, from.id) : alive)
+      const position = from ? after(from.t, from.id) : alive
       const sort: Record<string, 1> = { [u]: 1, _id: 1 }
       // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
+      // A long access list is read per chunk, each in index order, and merged here: past ~200 values in one
+      // `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first limit + 1 of the chunks.
       const docs = snapshotFields
-        ? await readIndexed(filter, incremental, sort, limit + 1)
+        ? mergeSorted(
+            await Promise.all(
+              chunks([...new Set(A)], ACCESS_CHUNK).map((part) =>
+                readIndexed(and({ [accessField!]: { $in: part } }, scopeCond, position), incremental, sort, limit + 1),
+              ),
+            ),
+            (p, q) => timeOf(p) - timeOf(q) || compareIds(p._id, q._id),
+            limit + 1,
+          )
         : await collection
-            .find(filter, projection ? { projection } : {})
+            .find(and(cond, position), projection ? { projection } : {})
             .sort(sort)
             .limit(limit + 1)
             .toArray()
@@ -471,7 +508,12 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
       let vr = cp?.vr
       if (!hasMore && removals && accessField) {
-        const ev = await removals.read(collection.collectionName, A, { after: vr ?? r, untilMs: at, limit: REMOVALS_PER_PULL })
+        const ev = await removals.read(collection.collectionName, A, {
+          after: vr ?? r,
+          untilMs: at,
+          limit: REMOVALS_PER_PULL,
+          ...(narrow ?? {}),
+        })
         hasMore = ev.more
         const next = ev.next ?? vr ?? r
         if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
