@@ -68,7 +68,13 @@ function mergeProjection(tracking: string[], caller?: Document): { projection?: 
   if (!caller || Object.keys(caller).length === 0) return { projection: undefined, strip: [] }
   const projection: Document = { ...caller }
   const strip: string[] = []
-  const inclusion = Object.entries(caller).some(([k, v]) => k !== '_id' && isOn(v))
+  // MongoDB's mode: a truthy value, an expression or `$elemMatch` on a field selects inclusion; `$slice` and `$meta`
+  // alone do not decide it; a truthy `_id` with no excluded field is inclusion too (`{ _id: 1 }` returns only `_id`).
+  const neutral = (v: unknown) =>
+    v !== null && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 1 && ('$slice' in v || '$meta' in v)
+  const fields = Object.entries(caller).filter(([k]) => k !== '_id')
+  const inclusion =
+    fields.some(([, v]) => !isOff(v) && !neutral(v)) || (isOn(caller._id) && !fields.some(([, v]) => isOff(v)))
   for (const f of tracking) {
     if (f === '_id') {
       if (isOff(caller._id)) {
