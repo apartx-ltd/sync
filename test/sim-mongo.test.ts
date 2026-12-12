@@ -21,7 +21,8 @@ const regressions: number[] = []
 
 describe('sync simulator on MongoDB', () => {
   it('self-check: an effect shown twice in the table fails the table check', async () => {
-    await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
+    // Seed 2: at seed 1 a bulk removal makes Q1 fire before the table check.
+    await expect(runSim({ ...base, seed: 2, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
   }, timeout)
 
   it('self-check: a removal log that ignores the scope leaks ids and fails L1', async () => {
@@ -63,7 +64,7 @@ describe('sync simulator on MongoDB', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds']
+    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove']
     // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
     if (scale > 0) floors.push('ackCapped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)

@@ -211,6 +211,10 @@ const notesWrites = tracked(notes, { signal: (keys) => server.changed('notes', k
 await notesWrites.updateOne({ _id: 'note-1' }, { $set: { title: 'Renamed' } })
 await notesWrites.deleteOne({ _id: 'note-2' })
 
+// Bulk writes run in batches: the third argument is `{ batch }` (default 1000). Both return the count.
+await notesWrites.deleteMany({ projectId: 'p1' }, { batch: 500 })
+await notesWrites.updateMany({ projectId: 'p1' }, { $set: { pinned: false } }, { batch: 500 })
+
 // A Fetch API handler: POST { op: 'pull' | 'digest', req } -> JSON.
 export const handle = fetchHandler(server, {
   authenticate: async (request) => userFromToken(request.headers.get('authorization')), // Ctx or null
@@ -552,13 +556,34 @@ await col.updateMany(filter, hooks.update({ $set: { pinned } }))
 const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
 await hooks.updated(before, after) // logs moves out of an access key or membership, signals
 
-// delete: read the projection, delete, then log
-const gone = await col.find(filter, { projection: hooks.projection }).toArray()
-await col.deleteMany(filter)
-await hooks.removed(gone)
+// delete: in batches — read the projection, delete, then log.
+// Assumes no concurrent writer moves a doc out of the filter between find and delete: such a doc survives
+// but is logged as removed. `tracked()` re-checks the survivors when the deleted count falls short.
+for (;;) {
+  const gone = await col.find(filter, { projection: hooks.projection }).limit(1000).toArray()
+  if (gone.length === 0) break
+  await col.deleteMany({ $and: [{ _id: { $in: gone.map((d) => d._id) } }, filter] })
+  await hooks.removed(gone)
+}
 ```
 
   `tracked()` is built on these steps, so the two cannot drift apart.
+
+  Bulk writes through `tracked()` work in batches of `{ batch }` docs (default 1000):
+
+  - `deleteMany` reads the filter through one cursor and holds one batch in memory (the projections of its
+    docs): it deletes the batch, logs its removals and signals, then takes the next. When the cursor is done it
+    reads the filter again until it is empty, so a doc that started matching during the run is deleted too.
+    `updateMany` holds the projections of all matching docs from before the write, plus one chunk read after
+    it, and writes them in chunks of `batch`.
+  - A batch's ids go in one `$in`, so keep `batch` in the thousands: a value of hundreds of thousands hits
+    the 16 MB BSON document limit.
+  - A failure midway leaves the batches already done done, with their removals logged and signalled. A re-run
+    of `deleteMany` with the same filter finishes the rest. If logging a batch's removals is what failed, that
+    batch stays deleted without events (at most `batch` docs): only reconciliation repairs those clients, and
+    a re-run does not restore the events.
+  - Run bulk cleanups through the wrapper, not around it: a `deleteMany` straight on the collection removes
+    docs with no removal event, and only reconciliation (`resync`) repairs the clients.
 
 ### CRUD on the server
 

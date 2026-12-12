@@ -390,6 +390,11 @@ const idsOf = (a: Args): string[] => [a?.id, a?.doc?._id].filter((id): id is str
 
 class Simulation {
   rand: () => number
+  /**
+   * Its own stream, so the main stream (and the seeds that found defects) stays the same up to the first bulk
+   * removal; after one, the server state and so the later draws differ.
+   */
+  bulkRand: () => number
   clients: Client[] = []
   parked: Parked[] = []
   stamp = 0
@@ -465,6 +470,7 @@ class Simulation {
     public count: (k: string, by?: number) => void,
   ) {
     this.rand = mulberry32(o.seed)
+    this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
       // Every other seed, the first client reads through 250 access values.
@@ -662,6 +668,20 @@ class Simulation {
     const docs = await this.serverDocs()
     const owner = `u${Math.floor(this.rand() * this.o.clients)}`
     const ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner)
+    if (this.mongo && this.bulkRand() < 0.1) {
+      // A bulk removal through `tracked()`, in batches of two: every batch logs its removals and signals.
+      const scope = SCOPES[Math.floor(this.bulkRand() * SCOPES.length)]
+      const gone = [...docs.values()].filter((d) => d.owner === owner && d.scope === scope).map((d) => d._id)
+      const removed = await tracked(this.mongo.source).deleteMany({ owner, scope }, { batch: 2 })
+      if (removed !== gone.length) throw new Error(`bulk removal count ${removed} != ${gone.length}`)
+      for (const id of gone) {
+        this.recordVersion(id, null)
+        this.log.push({ kind: 'remove', id })
+      }
+      this.note(`server bulk remove ${owner}/${scope} (${gone.length})`)
+      this.count('bulkRemove', gone.length)
+      return
+    }
     if (this.mongo && this.chance(0.2)) return this.rawWrite(docs, owner, ids)
     const r = this.rand()
     if (ids.length === 0 || r < 0.3) {
