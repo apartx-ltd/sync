@@ -18,6 +18,8 @@ export interface TrackedTarget {
 export interface Tracked {
   insertOne(doc: Document): Promise<void>
   updateOne(filter: Filter<Document>, update: UpdateFilter<Document>): Promise<number>
+  /** Replaces the first matching doc whole (its `_id` is kept, `updatedAt` stamped); returns the matched count. */
+  replaceOne(filter: Filter<Document>, doc: Document, opts?: Record<string, unknown>): Promise<number>
   updateMany(filter: Filter<Document>, update: UpdateFilter<Document>, opts?: { batch?: number }): Promise<number>
   deleteOne(filter: Filter<Document>): Promise<number>
   deleteMany(filter: Filter<Document>, opts?: { batch?: number }): Promise<number>
@@ -45,6 +47,10 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
     return batch
   }
 
+  // A modifier with no `$` key at all is a whole document: updateOne treats it as a replacement.
+  const isReplacement = (u: unknown) =>
+    u !== null && typeof u === 'object' && !Array.isArray(u) && Object.keys(u).length > 0 && Object.keys(u).every((k) => !k.startsWith('$'))
+
   const stamp = (update: UpdateFilter<Document>) => hooks.update(update as Record<string, unknown>) as UpdateFilter<Document>
 
   const afterWrite = async (before: Document[], matched: number, moves: boolean) => {
@@ -58,6 +64,14 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
     return matched
   }
 
+  const replaceOne: Tracked['replaceOne'] = async (filter, doc, opts = {}) => {
+    const replacement = hooks.replace(doc)
+    const before = await collection.findOneAndReplace(filter, replacement, { ...opts, projection, returnDocument: 'before' })
+    if (!before) return 0
+    await hooks.updated([before as Doc], [{ ...replacement, _id: before._id } as Doc])
+    return 1
+  }
+
   return {
     async insertOne(doc) {
       const stamped = hooks.insert(doc as Doc)
@@ -65,7 +79,10 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
       hooks.inserted(stamped)
     },
 
+    replaceOne,
+
     async updateOne(filter, u) {
+      if (isReplacement(u)) return replaceOne(filter, u as Document)
       const before = await collection.findOneAndUpdate(filter, stamp(u), { projection, returnDocument: 'before' })
       if (!before) return 0
       return afterWrite([before], 1, hooks.moves(u as Record<string, unknown>))

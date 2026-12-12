@@ -10,6 +10,8 @@ export interface WriteHooks {
   insert(doc: Doc): Doc
   /** The modifier with `updatedAt` added to `$set`. Throws on a replacement or pipeline update. */
   update(modifier: Record<string, unknown>): Record<string, unknown>
+  /** The replacement doc with `updatedAt` stamped (a caller's value is overwritten). Throws on an operator key or an array. */
+  replace(doc: Record<string, unknown>): Record<string, unknown>
   /**
    * Whether the modifier can change the access field or a membership field, or holds an operator this
    * library does not know. `false` means the matched docs cannot leave their access value or scope, so
@@ -98,6 +100,13 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
       const set = modifier.$set as Record<string, unknown> | undefined
       return { ...modifier, $set: { ...set, [updatedAt]: new Date(now()) } }
+    },
+
+    replace(doc) {
+      if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
+        throw new Error('replacement document required')
+      }
+      return { ...doc, [updatedAt]: new Date(now()) }
     },
 
     inserted(doc) {
