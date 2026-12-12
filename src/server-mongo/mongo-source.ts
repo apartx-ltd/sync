@@ -222,9 +222,9 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
  * `access` must be the visibility boundary. Each event also keeps the doc's access and membership values,
  * and a stream reads only the events its scope and filter match on them. A filter the log cannot match
  * (`$expr`, `$where`, `$text`, a condition on `_id`) and events written by 0.3 are not narrowed: they reach
- * every scope of the access value, as before. With a filter function instead of `access` there are no removal events at all: deletions surface only
- * through the client's reconciliation (`reconcileAfter`). In the incremental phase a long access list is read
- * in chunks of `ACCESS_CHUNK` values, one query each in index order, merged in the process: no in-memory sort
+ * every scope of the access value, as before. With a filter function instead of `access` there are no removal
+ * events at all: deletions surface only through the client's reconciliation (`reconcileAfter`). In the
+ * incremental phase a long access list is read in chunks of `ACCESS_CHUNK` values, one query each in index order, merged in the process: no in-memory sort
  * whatever the number of access values.
  */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {

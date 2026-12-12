@@ -1122,6 +1122,49 @@ describe('mongoSource removal log narrowed to the scope', () => {
     expect(got.dec).toEqual([{ id: 'm', deleted: true }])
   })
 
+  /** Streams of `scopes` loaded and drained, then `edit`, then one more pull of each: the deleted ids each received. */
+  async function streams(
+    scopes: Record<string, Document>,
+    docs: Note[],
+    edit: (s: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+    membershipFields: string[],
+  ) {
+    const s = await setup({ scope: (name) => scopes[name] ?? throwInvalidScope(), membershipFields })
+    for (const d of docs) await s.put(d)
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const name of Object.keys(scopes)) cps[name] = (await pull(s.source, null, name)).checkpoint
+    await edit(s)
+    s.settle()
+    const out: Record<string, string[]> = {}
+    for (const name of Object.keys(scopes)) out[name] = deleted((await pull(s.source, cps[name], name)).changes)
+    return out
+  }
+  const doc = (d: Record<string, unknown>) => ({ owner: 'u1', n: 0, ...d }) as unknown as Note
+
+  it('a doc without the field is removed: a scope { f: null } gets the deleted, a scope { f: x } does not', async () => {
+    const got = await streams(
+      { none: { f: null }, x: { f: 'x' } },
+      [doc({ _id: 'a' }), doc({ _id: 'b', f: 'x' })],
+      async ({ w }) => void (await w.deleteOne({ _id: 'a' as any })),
+      ['f'],
+    )
+    expect(got).toEqual({ none: ['a'], x: [] })
+  })
+
+  it('a scope on a dotted path matches the logged value of its root field', async () => {
+    const got = await streams(
+      { x: { 'place.city': 'x' } },
+      [doc({ _id: 'a', place: { city: 'x' } }), doc({ _id: 'b', place: { city: 'y' } })],
+      async ({ w }) => {
+        await w.deleteOne({ _id: 'a' as any })
+        await w.deleteOne({ _id: 'b' as any })
+      },
+      ['place'],
+    )
+    expect(got).toEqual({ x: ['a'] })
+  })
+
   it('a scope filter with $expr does not narrow the log: the removal reaches both streams', async () => {
     const got = await twoMonths(async ({ w }) => void (await w.deleteOne({ _id: 'm' as any })), {
       scope: (s) => ({ $and: [monthScope(s), { $expr: { $eq: ['$owner', 'u1'] } }] }),
