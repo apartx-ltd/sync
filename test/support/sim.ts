@@ -62,8 +62,9 @@ export type SimOptions = {
    * - `skip-guest-pull`: a pulled stream outside the tab's active scopes (a guest) is answered with an error, as if
    *   the client never pulled it as a guest;
    * - `leak-removals`: the MongoDB removal log ignores `match`, so a stream gets the removals of every scope;
-   * - `skip-move-read`: the MongoDB writer of the replace and upsert kinds sees a source with no membership field,
-   *   so a scope move skips the re-read and its removal event is never logged.
+   * - `skip-move-read`: the MongoDB writer of the upsert kinds (`updateOne`, `findOneAndUpdate`, `bulkWrite` with
+   *   `upsert`) sees a source with no membership field, so a scope move skips the re-read and its removal event is
+   *   never logged.
    */
   breakage?:
     | 'duplicate-push'
@@ -390,16 +391,19 @@ function mongoBackend(
         if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
         return
       }
-      // The writer: with `skip-move-read`, a copy of the source that knows no membership field, so a scope move
-      // looks harmless to `moves` and is never logged. Pulls are still served by the real source.
-      const writer = o.skipMoveRead ? tracked({ ...source, options: { ...source.options, membershipFields: [] } }) : tracked(source)
       if (kind < 7) {
         o.count('replaceWrite')
-        if ((await writer.replaceOne(byId(_id), doc)) === 0) await writer.insertOne(doc)
+        const w = tracked(source)
+        if ((await w.replaceOne(byId(_id), doc)) === 0) await w.insertOne(doc)
         return
       }
+      // The upsert kinds' writer: with `skip-move-read`, a copy of the source that knows no membership field, so a
+      // scope move looks harmless to `moves`, the re-read is skipped and the move is never logged. Pulls are still
+      // served by the real source.
+      const writer = o.skipMoveRead ? tracked({ ...source, options: { ...source.options, membershipFields: [] } }) : tracked(source)
       // An upsert: a tracked field (`owner`, `scope`) the write keeps goes into the filter (an insert takes it from
       // there) and out of `$set`, so a write that moves nothing has a modifier `moves` lets skip the re-read.
+      // The simulator's server writes to one doc never interleave, so this read and the upsert after it cannot race.
       const before = await raw.findOne(byId(_id), { projection: { owner: 1, scope: 1 } })
       const filter: Record<string, unknown> = { _id }
       const set: Record<string, unknown> = { ...rest }
