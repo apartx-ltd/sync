@@ -634,10 +634,10 @@ describe('mongoSource snapshot phase', () => {
     c: Ctx,
     scope: string | null,
     limit: number,
-    o: { json?: boolean } = {},
+    o: { json?: boolean; from?: unknown } = {},
   ) {
     const seen: string[] = []
-    let cp: unknown = null
+    let cp: unknown = o.from ?? null
     for (let i = 0; i < 10_000; i++) {
       s.m.begin()
       const res = await s.source.pull(c, { scope, checkpoint: cp, limit })
@@ -746,9 +746,68 @@ describe('mongoSource snapshot phase', () => {
     expect(seen).toEqual(docs.map((d) => d._id))
   })
 
-  it('a snapshot field that is missing, null, of an unsupported type or of mixed types fails the pull', async () => {
+  it('a snapshot field holding numbers, strings and Dates is read in index order, nothing skipped', async () => {
+    const order = ['n1', 'n2', 'n3', 'sa', 'sb', 'sc', 'd1', 'd2', 'd3']
+    const value: Record<string, unknown> = { n1: 1, n2: 2, n3: 3, sa: 'a', sb: 'b', sc: 'c', d1: D(1), d2: D(2), d3: D(3) }
+    const shuffled = ['sb', 'd2', 'n3', 'sa', 'd1', 'n1', 'sc', 'd3', 'n2']
+    const s = await seeded(shuffled.map((id) => ({ _id: id, owner: 'u1', day: value[id] })), { snapshotIndex: { day: 1 } })
+    const { seen } = await load(s, { user: 'u1' }, null, 2)
+    expect(seen).toEqual(order)
+  })
+
+  it('mixed types in the second snapshot field under one value of the first', async () => {
+    const docs: Document[] = [
+      { _id: 'a1', owner: 'u1', day: 1, slot: 1 },
+      { _id: 'a2', owner: 'u1', day: 1, slot: 2 },
+      { _id: 'a3', owner: 'u1', day: 1, slot: 'x' },
+      { _id: 'a4', owner: 'u1', day: 1, slot: 'y' },
+      { _id: 'a5', owner: 'u1', day: 1, slot: D(1) },
+      { _id: 'a6', owner: 'u1', day: 1, slot: D(2) },
+      { _id: 'b1', owner: 'u1', day: 2, slot: 1 },
+      { _id: 'b2', owner: 'u1', day: 2, slot: 'x' },
+      { _id: 'c1', owner: 'u2', day: 1, slot: D(1) },
+    ]
+    for (const limit of [1, 2, 3]) {
+      const s = await seeded([...docs].reverse(), { snapshotIndex: { day: 1, slot: 1 } })
+      const { seen } = await load(s, { user: 'x', groups: ['u1', 'u2'] }, null, limit)
+      expect(seen).toEqual(docs.map((d) => d._id))
+    }
+  })
+
+  it.each([
+    ['true', true],
+    ['null', null],
+    ['missing', undefined],
+  ])('a %s snapshot field past the cursor fails the pull, naming the doc and the field', async (_name, v) => {
+    const docs: Document[] = [
+      ...[1, 2, 3].map((n) => ({ _id: `d${n}`, owner: 'u1', day: n })),
+      { _id: 'e1', owner: 'u2', day: 5 },
+      { _id: 'bad', owner: 'u2', ...(v === undefined ? {} : { day: v }) },
+    ]
+    const s = await seeded(docs, { snapshotIndex: { day: 1 } })
+    const pullAll = () => load(s, { user: 'x', groups: ['u1', 'u2'] }, null, 1)
+    await expect(pullAll()).rejects.toThrow(/notes\/bad.*snapshot field day/)
+  })
+
+  it('the later-types step keeps tight index bounds', async () => {
+    const docs: Document[] = []
+    for (let i = 0; i < 5000; i++) docs.push({ _id: `a${pad(i)}`, owner: 'a', day: i % 2 ? i : D(1 + (i % 28)) })
+    docs.push({ _id: 'm1', owner: 'm', day: 1 }, { _id: 'm2', owner: 'm', day: 2 })
+    for (let i = 0; i < 10; i++) docs.push({ _id: `md${i}`, owner: 'm', day: D(1 + i) })
+    for (let i = 0; i < 5000; i++) docs.push({ _id: `z${pad(i)}`, owner: 'z', day: i % 2 ? `s${i}` : D(1 + (i % 28)) })
+    const s = await seeded(docs, { snapshotIndex: { day: 1 } })
+    const limit = 2
+    const { seen } = await load(s, { user: 'm' }, null, limit)
+    expect(seen).toEqual(docs.filter((d) => d.owner === 'm').map((d) => d._id))
+    const page = s.m.pages[1]
+    expect(page.keys).toBeLessThanOrEqual(limit + 1 + page.finds)
+    expect(page.docs).toBeLessThanOrEqual(limit + 1)
+    expect(page.stages.filter((x) => x.includes('SORT'))).toEqual([])
+  })
+
+  it('a snapshot field that is missing, null or of an unsupported type fails the pull; mixed scalar types do not', async () => {
     const good = [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u1', n: 2 }]
-    const bad: unknown[] = [undefined, null, new ObjectId(), [1, 2], true, { x: 1 }, 'text']
+    const bad: unknown[] = [undefined, null, new ObjectId(), [1, 2], true, { x: 1 }]
     for (const v of bad) {
       const s = await seeded([...good, { _id: 'c', owner: 'u1', ...(v === undefined ? {} : { n: v }) }], { snapshotIndex: { n: 1 } })
       const err = await s.source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
@@ -756,7 +815,7 @@ describe('mongoSource snapshot phase', () => {
       expect(err).not.toBeInstanceOf(SyncError)
       expect((err as Error).message).toMatch(/notes\/c: snapshot field n/)
     }
-    // types that disagree between docs of one page stay an error, also on a page after a cursor
+    // a string among numbers, also on a page after a cursor, is delivered in index order
     const mixed = await seeded(
       [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2', n: 2 }, { _id: 'c', owner: 'u2', n: 'x' }],
       { snapshotIndex: { n: 1 } },
@@ -764,28 +823,26 @@ describe('mongoSource snapshot phase', () => {
     const c = { user: 'x', groups: ['u1', 'u2'] }
     const first = await mixed.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     expect(ids(first.changes)).toEqual(['a'])
-    await expect(mixed.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 10 })).rejects.toThrow(
-      /notes\/c: snapshot field n/,
-    )
+    const rest = await mixed.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 10 })
+    expect(ids(rest.changes)).toEqual(['b', 'c'])
     // a missing value right after a cursor is a configuration error, not a reset
     const gap = await seeded([{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u2' }], { snapshotIndex: { n: 1 } })
     const page1 = await gap.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     await expect(gap.source.pull(c, { scope: null, checkpoint: page1.checkpoint, limit: 1 })).rejects.toThrow(/notes\/b: snapshot field n/)
   })
 
-  it('a snapshot checkpoint whose value types disagree with the docs now returned is answered with a reset', async () => {
+  it('a checkpoint whose type no doc holds any more goes on without a reset', async () => {
     const docs = [...[1, 2, 3].map((n) => ({ _id: `d${n}`, owner: 'u1', n })), { _id: 'e1', owner: 'u2', n: 4 }]
     const s = await seeded(docs, { snapshotIndex: { n: 1 } })
     const c = { user: 'x', groups: ['u1', 'u2'] }
     const first = await s.source.pull(c, { scope: null, checkpoint: null, limit: 1 })
     expect(ids(first.changes)).toEqual(['d1'])
-    // a migration turns the field into a Date while a client holds the old cursor; the typed bounds of the
-    // cursor's own access value see none of the new values, the next access value's docs show the mismatch
+    // a migration turns the field into a Date while a client holds the old numeric cursor
     await s.collection.updateMany({}, [{ $set: { n: { $toDate: { $toLong: { $multiply: ['$n', 1000] } } } } }])
-    const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
-    expect(await s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })).toEqual(reset)
-    const { seen } = await load(s, c, null, 1)
-    expect(seen).toEqual(['d1', 'd2', 'd3', 'e1'])
+    const next = await s.source.pull(c, { scope: null, checkpoint: first.checkpoint, limit: 1 })
+    expect(next.reset).toBeUndefined()
+    const { seen } = await load(s, c, null, 1, { from: first.checkpoint })
+    expect(new Set(seen)).toEqual(new Set(['d1', 'd2', 'd3', 'e1']))
   })
 
   it('fails clearly when the snapshot index does not exist', async () => {

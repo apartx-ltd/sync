@@ -24,11 +24,9 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
    * Access mode only. The fields after `accessField` in the index a first load reads in, each `1`, e.g.
    * `{ day: 1 }` when scopes are ranges of `day`. The snapshot index is `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`.
    * Default `{}`; it must not name `_id`, `accessField`, `updatedAt` or `removedAt`. Every field named here
-   * must be present on every synced doc and hold one scalar type there:
-   * string, number or Date (not null, not an array). A snapshot page that meets anything else fails with an
-   * error naming the field. Pages are read with typed bounds, so a doc whose value has another type than the
-   * page before it may be passed over without notice; the contract rules that out. A snapshot checkpoint
-   * holding another type than the docs now returned (after a migration) is answered with a reset.
+   * must be present on every synced doc and hold a string, a number or a Date there (not null, not an
+   * array); docs may mix these types in one field and are read in index order (numbers, strings, Dates).
+   * A snapshot page that meets anything else fails with an error naming the doc and the field.
    */
   snapshotIndex?: Document
   /** Adds data to live docs, a page at a time; must return the same docs in the same order. */
@@ -116,6 +114,13 @@ const kindOf = (v: unknown): 'string' | 'number' | 'Date' | null => {
   if (v instanceof Date && isTime(v.getTime())) return 'Date'
   return null
 }
+
+/** The `$type`s an index orders after a value of each key type, without arrays (they loosen the bounds). */
+const LATER_TYPES = {
+  number: ['string', 'object', 'binData', 'objectId', 'bool', 'date', 'timestamp', 'regex'],
+  string: ['object', 'binData', 'objectId', 'bool', 'date', 'timestamp', 'regex'],
+  Date: ['timestamp', 'regex'],
+} as const
 
 const encodeKey = (v: KeyValue) => (v instanceof Date ? { $date: v.getTime() } : v)
 
@@ -330,16 +335,13 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     }
   }
 
-  /** The doc's snapshot key; fails on a value outside the type contract or of another type than `like`. */
-  function snapshotKeyOf(d: Document, like: KeyValue[]): KeyValue[] {
-    const values = snapshotFields!.map((f, i) => {
+  /** The doc's snapshot key; fails on a value outside the type contract. */
+  function snapshotKeyOf(d: Document): KeyValue[] {
+    const values = snapshotFields!.map((f) => {
       const v = d[f]
-      const kind = kindOf(v)
+      if (kindOf(v)) return v as KeyValue
       const where = `${collection.collectionName}/${String(d._id)}: snapshot field ${f}`
-      if (!kind) throw new Error(`${where} must hold a string, number or Date on every doc, got ${v === undefined ? 'nothing' : String(v)}`)
-      const expected = like.length > 0 ? kindOf(like[i + 1]) : kind
-      if (kind !== expected) throw new Error(`${where} holds a ${kind} where other docs hold a ${expected}: one type per field`)
-      return v as KeyValue
+      throw new Error(`${where} must hold a string, number or Date on every doc, got ${v === undefined ? 'nothing' : String(v)}`)
     })
     return [d[accessField!] as string, ...values, d._id as string]
   }
@@ -352,7 +354,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
    * After the cursor `[a, v1..vn, id]` the rest of the index is read as a chain of keyset queries, each an
    * equality prefix plus `$gt` on the next field, so every query has tight index bounds (no residual filter
    * re-reads ties): `{a, v1..vn, _id > id}`, `{a, v1..v(n-1), fn > vn}`, ..., `{a, f1 > v1}`, then the access
-   * values after `a`. The bounds are typed, hence the type contract of `snapshotIndex`.
+   * values after `a`. A `$gt` bound is typed, so each field step is followed by the same prefix with
+   * `fk: { $type: <types ordered after vk's> }`: docs of a later type are read, not passed over, and the
+   * bounds stay tight. A value outside the contract (missing, null, a boolean, an object) is thus always met.
    */
   async function snapshotPull(
     ctx: Ctx,
@@ -373,6 +377,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         for (let j = 0; j < k; j++) step[keys[j]] = values[j]
         step[keys[k]] = { $gt: values[k] }
         steps.push(step)
+        if (k < keys.length - 1) steps.push({ ...step, [keys[k]]: { $type: [...LATER_TYPES[kindOf(values[k])!]] } })
       }
       steps.push({ [af]: { $in: A, $gt: owner } })
     }
@@ -383,21 +388,14 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     }
     const hasMore = docs.length > limit
     const page = hasMore ? docs.slice(0, limit) : docs
-    // A checkpoint whose value types the docs no longer have (say, a field migrated from number to Date)
-    // cannot continue: start over. Disagreement between the docs themselves stays a configuration error.
-    const stale =
-      cp &&
-      page.length > 0 &&
-      snapshotFields!.some((f, i) => kindOf(page[0][f]) !== null && kindOf(page[0][f]) !== kindOf(cp.s[i + 1]))
-    if (stale) return { changes: [], checkpoint: null, hasMore: true, reset: true }
-    let like: KeyValue[] = cp?.s ?? []
+    let last: KeyValue[] = cp?.s ?? []
     for (const d of page) {
       timeOf(d)
-      like = snapshotKeyOf(d, like)
+      last = snapshotKeyOf(d)
     }
     const changes = await toChanges(page, ctx)
     if (!hasMore) return { changes, checkpoint: { t: t0, id: '', r: r0, a }, hasMore: true }
-    return { changes, checkpoint: { s: like.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
+    return { changes, checkpoint: { s: last.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
   }
 
   const source: MongoSource<Ctx, T> = {
