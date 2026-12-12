@@ -364,7 +364,7 @@ describe('tracked', () => {
 
     /** Counts driver calls and records their selectors and result sizes. */
     function counting(collection: any, hook?: (method: string) => Promise<void>) {
-      const calls = { deleteMany: [] as any[], updateMany: [] as any[], findSizes: [] as number[] }
+      const calls = { deleteMany: [] as any[], updateMany: [] as any[], find: 0, findSizes: [] as number[], batchSizes: [] as number[] }
       const proxy = new Proxy(collection, {
         get(c, key) {
           if (key === 'deleteMany' || key === 'updateMany') {
@@ -376,7 +376,13 @@ describe('tracked', () => {
           }
           if (key === 'find') {
             return (...args: any[]) => {
+              calls.find++
               const cursor = (c as any).find(...args)
+              const batchSize = cursor.batchSize.bind(cursor)
+              cursor.batchSize = (n: number) => {
+                calls.batchSizes.push(n)
+                return batchSize(n)
+              }
               const toArray = cursor.toArray.bind(cursor)
               cursor.toArray = async () => {
                 const docs = await toArray()
@@ -403,7 +409,20 @@ describe('tracked', () => {
       expect(await log(db)).toHaveLength(5)
       expect(calls.deleteMany).toHaveLength(3)
       for (const s of calls.deleteMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      // the cursor fetches one batch at a time; the final check reads at most one batch
+      expect(calls.batchSizes).toEqual([2])
       expect(Math.max(...calls.findSizes)).toBeLessThanOrEqual(2)
+    })
+
+    it('deleteMany reads the filter with one cursor, not a query per batch', async () => {
+      const { collection, target } = setup()
+      await collection.insertMany(seed(5))
+      const { proxy, calls } = counting(collection)
+      const w = tracked({ options: { ...target.options, collection: proxy } })
+      expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
+      // the cursor, then one final check that reads empty
+      expect(calls.find).toBe(2)
+      expect(calls.findSizes).toEqual([0])
     })
 
     it('deleteMany signals once per batch', async () => {
@@ -449,18 +468,22 @@ describe('tracked', () => {
     it('deleteMany deletes docs without an access value and does not log them', async () => {
       const { db, collection, target } = setup()
       await collection.insertMany(seed(3, {}))
-      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
+      const { proxy, calls } = counting(collection)
+      expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
       expect(await collection.countDocuments()).toBe(0)
       expect(await log(db)).toHaveLength(0)
+      expect(calls.deleteMany).toHaveLength(2)
     })
 
     it('deleteMany without removals or without an access field still deletes in batches', async () => {
       for (const over of [{ removals: undefined }, { accessField: undefined }]) {
         const { db, collection, target } = setup(over)
         await collection.insertMany(seed(5))
-        expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
+        const { proxy, calls } = counting(collection)
+        expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
         expect(await collection.countDocuments()).toBe(0)
         expect(await db.collection('sync-removals').countDocuments()).toBe(0)
+        expect(calls.deleteMany).toHaveLength(3)
       }
     })
 

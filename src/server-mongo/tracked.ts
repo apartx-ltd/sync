@@ -18,17 +18,20 @@ export interface TrackedTarget {
 export interface Tracked {
   insertOne(doc: Document): Promise<void>
   updateOne(filter: Filter<Document>, update: UpdateFilter<Document>): Promise<number>
-  updateMany(filter: Filter<Document>, update: UpdateFilter<Document>, o?: { batch?: number }): Promise<number>
+  updateMany(filter: Filter<Document>, update: UpdateFilter<Document>, opts?: { batch?: number }): Promise<number>
   deleteOne(filter: Filter<Document>): Promise<number>
-  deleteMany(filter: Filter<Document>, o?: { batch?: number }): Promise<number>
+  deleteMany(filter: Filter<Document>, opts?: { batch?: number }): Promise<number>
 }
 
 /**
  * Write wrappers that stamp `updatedAt` and log removals and scope moves.
  * - `updatedAt` supplied by the caller is overwritten.
- * - `deleteMany` works in batches (`batch`, default 1000) and holds one batch in memory; `updateMany` holds the
- *   projections of all matching docs, then writes them in chunks of `batch`. A failure midway leaves the
- *   batches already done done; a re-run of `deleteMany` finishes the rest.
+ * - `deleteMany` works in batches (`batch`, default 1000): it reads the filter through one cursor, holds one
+ *   batch in memory, then repeats the read until it is empty to catch docs that started matching meanwhile.
+ *   `updateMany` holds the projections of all matching docs, then writes them in chunks of `batch`. A failure
+ *   midway leaves the batches already done done; a re-run of `deleteMany` finishes the rest.
+ * - A batch's ids go in one `$in`: keep `batch` in the thousands; hundreds of thousands hit the 16 MB BSON
+ *   document limit.
  * - If logging a removal fails after the write succeeded, the call rejects although the write is applied;
  *   reconciliation repairs the missing event.
  */
@@ -64,8 +67,8 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
       return afterWrite([before], 1)
     },
 
-    async updateMany(filter, u, o = {}) {
-      const size = batchSize(o.batch)
+    async updateMany(filter, u, opts = {}) {
+      const size = batchSize(opts.batch)
       const stamped = stamp(u)
       const before = await collection.find(filter, { projection }).toArray()
       let matched = 0
@@ -84,22 +87,41 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
       return 1
     },
 
-    async deleteMany(filter, o = {}) {
-      const size = batchSize(o.batch)
-      let deleted = 0
-      for (;;) {
-        const docs = await collection.find(filter, { projection }).limit(size).toArray()
-        if (docs.length === 0) return deleted
+    async deleteMany(filter, opts = {}) {
+      const size = batchSize(opts.batch)
+      // Deletes one batch, logs the docs actually deleted and signals; returns the deleted count.
+      const removeBatch = async (docs: Document[]) => {
         const res = await collection.deleteMany({ $and: [{ _id: { $in: docs.map((d) => d._id) } }, filter] })
         const gone =
           res.deletedCount === docs.length
             ? docs
             : await collection.find({ _id: { $in: docs.map((d) => d._id) } }, { projection: { _id: 1 } }).toArray().then((alive) => {
-                const left = new Set(alive.map((d) => d._id))
-                return docs.filter((d) => !left.has(d._id))
+                const left = new Set(alive.map((d) => String(d._id)))
+                return docs.filter((d) => !left.has(String(d._id)))
               })
         await hooks.removed(gone as Doc[])
-        deleted += res.deletedCount
+        return res.deletedCount
+      }
+      let deleted = 0
+      // One cursor over the filter: an unindexed filter is scanned once, not once per batch.
+      const cursor = collection.find(filter, { projection }).batchSize(size)
+      try {
+        let docs: Document[] = []
+        for await (const doc of cursor) {
+          docs.push(doc)
+          if (docs.length < size) continue
+          deleted += await removeBatch(docs)
+          docs = []
+        }
+        if (docs.length > 0) deleted += await removeBatch(docs)
+      } finally {
+        await cursor.close()
+      }
+      // Docs that started matching during the run: repeat until the filter reads empty.
+      for (;;) {
+        const docs = await collection.find(filter, { projection }).limit(size).toArray()
+        if (docs.length === 0) return deleted
+        deleted += await removeBatch(docs)
       }
     },
   }
