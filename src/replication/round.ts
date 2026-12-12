@@ -177,9 +177,8 @@ type PullAll = (streams: StreamKey[], failed: RoundError[], done: StreamKey[]) =
  * reject the round nor appear among its errors.
  */
 async function pullGuests(ctx: RoundContext, own: StreamKey[], pullAll: PullAll): Promise<void> {
-  const known = new Set(ctx.defs.map((d) => d.name))
   const clock = { now: ctx.now(), lease: ctx.scopeLease }
-  const guests = (await doubtedStreams(ctx.db, clock, own, MAX_GUESTS)).filter((key) => known.has(key.collection))
+  const guests = await doubtedStreams(ctx.db, clock, own, MAX_GUESTS, ctx.defs.map((d) => d.name))
   if (guests.length === 0) return
   const done: StreamKey[] = []
   try {

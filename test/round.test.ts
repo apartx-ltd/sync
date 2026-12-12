@@ -313,6 +313,40 @@ describe('runRound', () => {
       expect(calls.flatMap((c) => c.streams.map((s) => s.scope))).toEqual(['s1'])
     })
 
+    it('doubted streams of a collection without a definition take no guest slot', async () => {
+      const { make } = setup()
+      const ctx = await make()
+      ctx.now = () => T
+      ctx.defs = defs.filter((d) => d.name === 'notes') // the tasks table outlives its definition
+      const orphans = Array.from({ length: 20 }, (_, i): StreamKey => ({ collection: 'tasks', scope: `o${i}` }))
+      await claimStreams(ctx.db, [...orphans, s2], 'other', { now: T, lease: ctx.scopeLease })
+      for (const o of orphans) await ctx.db.table('_streams').update(`tasks|${o.scope}`, { doubts: true, lastPulledAt: 1 })
+      await ctx.db.table('_streams').update('notes|s2', { doubts: true, lastPulledAt: 2 })
+      const calls: PullRequest[] = []
+      ctx.transport = {
+        pull: async (req) => {
+          calls.push(req)
+          return { ackedThrough: 0, streams: req.streams.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: false })) }
+        },
+      }
+      await runRound(ctx, [s1])
+      expect(calls.flatMap((c) => c.streams.map((s) => `${s.collection}|${s.scope}`))).toEqual(['notes|s1', 'notes|s2'])
+      expect((await readStreams(ctx.db, [s2]))[0].doubtsChecked).toBe(true)
+    })
+
+    it('a round closed after its guests drained writes no doubtsChecked', async () => {
+      const { notes, ctx, pulledScopes, close } = await shared()
+      notes.remove('a')
+      // Close once the guest page of s2 is written (its membership of a goes), before it is marked checked.
+      ctx.db.table('_members').hook('deleting', (pk) => {
+        if ((pk as string[])[1] === 's2') close()
+      })
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(pulledScopes()).toEqual(['s1', 's2'])
+      expect(await ids(ctx.db)).toEqual([]) // the guest page was applied
+      expect((await readStreams(ctx.db, [s2]))[0].doubtsChecked).toBeUndefined()
+    })
+
     it('a guest stream answered with a reset is pulled from null and swept', async () => {
       const { notes, ctx, transport, pulledStreams } = await shared({ extra: [{ _id: 'z', owner: 'u1', scope: 's2', n: 1 }] })
       expect(await ids(ctx.db)).toEqual(['a', 'z'])

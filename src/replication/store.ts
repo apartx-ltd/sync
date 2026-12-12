@@ -294,10 +294,17 @@ export async function sweepLapsed(db: Dexie, clock: Clock, deps?: WriteDeps): Pr
 
 /**
  * Streams to pull as a guest: doubted, not checked since the last doubt, live (another tab leases them),
- * clean, not in `exclude` and of a known table; the one pulled longest ago first, at most `max`.
+ * clean, not in `exclude` and of a known table (one of `collections` when given: a table may outlive its
+ * definition); the one pulled longest ago first, at most `max`.
  */
-export async function doubtedStreams(db: Dexie, clock: Clock, exclude: StreamKey[], max: number): Promise<StreamKey[]> {
-  const tables = new Set(db.tables.map((t) => t.name))
+export async function doubtedStreams(
+  db: Dexie,
+  clock: Clock,
+  exclude: StreamKey[],
+  max: number,
+  collections?: string[],
+): Promise<StreamKey[]> {
+  const tables = new Set(collections ?? db.tables.map((t) => t.name))
   const skip = new Set(exclude.map(streamId))
   const all = (await db.table('_streams').toArray()) as StreamRow[]
   return all
