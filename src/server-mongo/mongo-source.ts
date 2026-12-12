@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
+import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, mergeSorted } from './merge'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
@@ -38,7 +39,12 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   updatedAt?: string
   /** Soft removal: a doc whose field is set (not null) is sent as deleted. Unset — no soft removal. */
   removedAt?: string
-  /** Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`. */
+  /**
+   * Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`.
+   * With `removals` in access mode every field `scope()` and `filter` read must be listed here (top-level
+   * names; a path reads its root): a static filter that reads another fails at creation, a scope or filter
+   * function result at the pull.
+   */
   membershipFields?: string[]
   removals?: Removals
   /**
@@ -213,9 +219,10 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
  * function source has no snapshot phase.
  *
  * The removal log is kept per access value, so a `deleted` id never leaves the caller's access values:
- * `access` must be the visibility boundary. A narrowing `filter` will reveal the ids (not the contents) of
- * docs removed within the same access value, and sibling scopes receive harmless deletes for ids they never
- * had. With a filter function instead of `access` there are no removal events at all: deletions surface only
+ * `access` must be the visibility boundary. Each event also keeps the doc's access and membership values,
+ * and a stream reads only the events its scope and filter match on them. A filter the log cannot match
+ * (`$expr`, `$where`, `$text`, a condition on `_id`) and events written by 0.3 are not narrowed: they reach
+ * every scope of the access value, as before. With a filter function instead of `access` there are no removal events at all: deletions surface only
  * through the client's reconciliation (`reconcileAfter`). In the incremental phase a long access list is read
  * in chunks of `ACCESS_CHUNK` values, one query each in index order, merged in the process: no in-memory sort
  * whatever the number of access values.
@@ -247,6 +254,22 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     ...(snapshotFields ? [accessField!, ...snapshotFields] : []),
   ])
   const alive: Query = removedAt ? { [removedAt]: null } : {}
+
+  // The removal log keeps the access and membership values of each event; a stream reads the events of its
+  // scope only, so every field the scope and the filter read must be among them.
+  const narrowed = byAccess && !!removals
+  const logged = [accessField!, ...(o.membershipFields ?? [])]
+  /** The scope condition as a removal log match; `null` reads the log unnarrowed. */
+  const removalMatch = (cond: Query): Query | null => {
+    try {
+      const match = membershipMatch(cond, logged)
+      return match && Object.keys(match).length > 0 ? match : null
+    } catch (e) {
+      if (!(e instanceof MembershipFieldError)) throw e
+      throw new Error(`${collection.collectionName}: scope or filter reads ${e.field}, add it to membershipFields`)
+    }
+  }
+  if (narrowed && o.filter && typeof o.filter !== 'function') removalMatch(o.filter)
 
   // Removal events older than the log keeps may be gone: a checkpoint behind them must start over.
   const resetAfterMs = ((removals?.ttlDays ?? 30) - 1) * DAY
@@ -418,6 +441,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       if (parsed === 'invalid') return reset
       const A = await accessOf(ctx, memo)
       const scopeCond = await scoped(ctx, scope)
+      const match = narrowed ? removalMatch(scopeCond) : null
       const a = o.accessVersion
         ? await o.accessVersion(ctx)
         : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
@@ -480,7 +504,12 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
       let vr = cp?.vr
       if (!hasMore && removals && accessField) {
-        const ev = await removals.read(collection.collectionName, A, { after: vr ?? r, untilMs: at, limit: REMOVALS_PER_PULL })
+        const ev = await removals.read(collection.collectionName, A, {
+          after: vr ?? r,
+          untilMs: at,
+          limit: REMOVALS_PER_PULL,
+          ...(match ? { match } : {}),
+        })
         hasMore = ev.more
         const next = ev.next ?? vr ?? r
         if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })

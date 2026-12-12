@@ -129,6 +129,7 @@ describe('mongoSource', () => {
       accessField: 'owner',
       access: (c) => [c.user],
       scope: scopeFilter,
+      membershipFields: ['scope'],
       removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
       now: () => clock.now,
     })
@@ -1040,5 +1041,92 @@ describe('mongoSource snapshot phase', () => {
       expect(doubled).toEqual(plain)
       expect(plain.flatMap((p) => p.ids)).toEqual(await sorted(s, list, cp))
     })
+  })
+})
+
+describe('mongoSource removal log narrowed to the scope', () => {
+  const months: Record<string, [string, string]> = { mar: ['2026-03', '2026-04'], dec: ['2026-12', '2027-01'] }
+  const monthScope = (s: string) => {
+    const range = months[s]
+    if (!range) throw new SyncError('invalid_scope')
+    return { day: { $gte: range[0], $lt: range[1] } }
+  }
+  const dayNote = (_id: string, day: string, extra: Record<string, unknown> = {}) =>
+    ({ _id, owner: 'u1', day, n: 0, ...extra }) as unknown as Note
+
+  /** Both month streams loaded and drained, then `edit`, then one more pull of each: what each received. */
+  async function twoMonths(
+    edit: (s: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+    over: Partial<MongoSourceOptions<Ctx, Note>> = {},
+    docs: Note[] = [dayNote('m', '2026-03-05'), dayNote('d', '2026-12-05')],
+  ) {
+    const s = await setup({ scope: monthScope, membershipFields: ['day'], ...over })
+    for (const d of docs) await s.put(d)
+    s.settle()
+    const cps: Record<string, unknown> = {}
+    for (const scope of ['mar', 'dec']) cps[scope] = (await pull(s.source, null, scope)).checkpoint
+    await edit(s)
+    s.settle()
+    const out: Record<string, Change[]> = {}
+    for (const scope of ['mar', 'dec']) out[scope] = (await pull(s.source, cps[scope], scope)).changes
+    return out
+  }
+
+  it('a removal reaches only the stream of the scope the doc was in', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.deleteOne({ _id: 'm' as any })))
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([])
+  })
+
+  it('a move from December to March: December gets deleted, March the doc and no deleted', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.updateOne({ _id: 'd' as any }, { $set: { day: '2026-03-20' } })))
+    expect(got.dec).toEqual([{ id: 'd', deleted: true }])
+    expect(live(got.mar)).toEqual(['d'])
+    expect(deleted(got.mar)).toEqual([])
+  })
+
+  it('a static filter narrows the log too: a removed doc it never matched reaches nobody', async () => {
+    const got = await twoMonths(
+      async ({ w }) => void (await w.deleteOne({ _id: 'p' as any })),
+      { filter: { kind: 'public' }, membershipFields: ['day', 'kind'] },
+      [dayNote('m', '2026-03-05', { kind: 'public' }), dayNote('p', '2026-03-06', { kind: 'private' })],
+    )
+    expect(got).toEqual({ mar: [], dec: [] })
+  })
+
+  it('a static filter reading a field outside membershipFields fails at creation, naming the field', () => {
+    const db = freshDb()
+    const removals = mongoRemovals(db)
+    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'], membershipFields: ['day'] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, removals, filter: { kind: 'public' } })).toThrow(
+      'notes: scope or filter reads kind, add it to membershipFields',
+    )
+    // without a removal log nothing is narrowed: no requirement
+    expect(() => mongoSource<Ctx, Note>({ ...base, filter: { kind: 'public' } })).not.toThrow()
+  })
+
+  it('a scope reading a field outside membershipFields fails the pull, naming the field', async () => {
+    const { source } = await setup({ scope: (s) => ({ kind: s }), membershipFields: ['day'] })
+    const err = await pull(source, null, 'public').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err).not.toBeInstanceOf(SyncError)
+    expect((err as Error).message).toBe('notes: scope or filter reads kind, add it to membershipFields')
+  })
+
+  it('an event of the old format, without fields, reaches every scope', async () => {
+    const got = await twoMonths(async ({ db, clock }) => {
+      await db.collection('notes').deleteOne({ _id: 'm' as any })
+      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', at: new Date(clock.now) })
+    })
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([{ id: 'm', deleted: true }])
+  })
+
+  it('a scope filter with $expr does not narrow the log: the removal reaches both streams', async () => {
+    const got = await twoMonths(async ({ w }) => void (await w.deleteOne({ _id: 'm' as any })), {
+      scope: (s) => ({ $and: [monthScope(s), { $expr: { $eq: ['$owner', 'u1'] } }] }),
+    })
+    expect(got.mar).toEqual([{ id: 'm', deleted: true }])
+    expect(got.dec).toEqual([{ id: 'm', deleted: true }])
   })
 })

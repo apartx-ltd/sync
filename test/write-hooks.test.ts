@@ -128,6 +128,25 @@ describe('writeHooks', () => {
     expect(logged.ids).toEqual([hex])
   })
 
+  it('removed and updated log the access and membership values of the doc before the write', async () => {
+    const { w, raw } = await setup()
+    const log = async () =>
+      (await raw.db.collection('sync-removals').find().sort({ _id: 1 }).toArray()).map((d) => [d.id, d.access, d.fields])
+    await w.insert(note('a', 's1'))
+    await w.insert({ _id: 'b', owner: 'u1' })
+    await w.insert(note('c', 's1'))
+    await w.update('a', { $set: { scope: 's2' } })
+    await w.update('c', { $set: { owner: 'u2' } })
+    await w.delete('a')
+    await w.delete('b')
+    expect(await log()).toEqual([
+      ['a', 'u1', { owner: 'u1', scope: 's1' }],
+      ['c', 'u1', { owner: 'u1', scope: 's1' }],
+      ['a', 'u1', { owner: 'u1', scope: 's2' }],
+      ['b', 'u1', { owner: 'u1' }],
+    ])
+  })
+
   it('update rejects a replacement document', async () => {
     const { hooks } = await setup()
     expect(() => hooks.update({ title: 'x' })).toThrow('operator update required')
