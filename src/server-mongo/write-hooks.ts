@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { TrackedTarget } from './tracked'
 
@@ -22,10 +23,13 @@ export interface WriteHooks {
   touched(docs: Doc[]): void
   /** After an insert: signals the doc's access key. */
   inserted(doc: Doc): void
-  /** After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access key or a membership, signals every key touched. */
-  updated(before: Doc[], after: Doc[]): Promise<void>
-  /** After a delete: logs removals, signals. */
-  removed(docs: Doc[]): Promise<void>
+  /**
+   * After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access
+   * key or a membership, signals every key touched. Pass the write's `session` so the log entry joins its transaction.
+   */
+  updated(before: Doc[], after: Doc[], o?: { session?: ClientSession }): Promise<void>
+  /** After a delete: logs removals (in the write's `session`, when given), signals. */
+  removed(docs: Doc[], o?: { session?: ClientSession }): Promise<void>
 }
 
 const KNOWN_OPERATORS = new Set([
@@ -50,8 +54,8 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   }
 
   type Entry = { id: string; access: string; fields: Record<string, unknown>; logged: string[] }
-  const log = async (entries: Entry[]) => {
-    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries)
+  const log = async (entries: Entry[], opts: { session?: ClientSession } = {}) => {
+    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries, opts)
   }
 
   /**
@@ -113,7 +117,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       emit([doc])
     },
 
-    async updated(before, after) {
+    async updated(before, after, opts) {
       if (!accessField) return
       // Keyed by the string form: an ObjectId `_id` differs by reference between the two reads.
       const byId = new Map(after.map((d) => [String(d._id), d]))
@@ -129,17 +133,18 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
           moved.push(entryOf(b, access))
         }
       }
-      await log(moved)
+      await log(moved, opts)
       emit(touched)
     },
 
-    async removed(docs) {
+    async removed(docs, opts) {
       if (!accessField) return
       await log(
         docs.flatMap((d) => {
           const access = keyOf(d)
           return access === undefined ? [] : [entryOf(d, access)]
         }),
+        opts,
       )
       emit(docs)
     },

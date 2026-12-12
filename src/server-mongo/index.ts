@@ -1,7 +1,19 @@
 export { mongoRemovals } from './removals'
 export type { Removals } from './removals'
 export { tracked } from './tracked'
-export type { Tracked, TrackedTarget } from './tracked'
+export type {
+  Tracked,
+  TrackedDeleteManyOptions,
+  TrackedDeleteOptions,
+  TrackedFindOneAndDeleteOptions,
+  TrackedFindOneAndUpdateOptions,
+  TrackedInsertManyOptions,
+  TrackedInsertOneOptions,
+  TrackedReplaceOptions,
+  TrackedTarget,
+  TrackedUpdateManyOptions,
+  TrackedUpdateOptions,
+} from './tracked'
 export { mongoSource } from './mongo-source'
 export type { MongoSource, MongoSourceOptions } from './mongo-source'
 export type { RemovalCursor } from './removals'
