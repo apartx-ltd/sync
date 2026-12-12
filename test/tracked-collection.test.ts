@@ -1,3 +1,4 @@
+import { Collection } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 import type { Change } from '../src/protocol'
 import { mongoRemovals } from '../src/server-mongo/removals'
@@ -72,6 +73,21 @@ describe('Tracked.bulkWrite', () => {
       { replaceOne: { filter: { owner: 'u1' }, replacement: { owner: 'u1' }, upsert: true } },
     ]) {
       await expect(t.bulkWrite([insert, bad])).rejects.toMatchObject({ code: 'bad_request' })
+    }
+    expect(await real.countDocuments()).toBe(0)
+  })
+
+  it('bulkWrite checks every insert, replacement and modifier before running any', async () => {
+    const { t, real } = setup()
+    const insert = { insertOne: { document: { _id: 'a', owner: 'u1' } } }
+    for (const [bad, error] of [
+      [{ insertOne: { document: { _id: 1, owner: 'u1' } } }, { code: 'bad_request' }],
+      [{ insertOne: { document: { owner: 'u1' } } }, { code: 'bad_request' }],
+      [{ replaceOne: { filter: { _id: 'a' }, replacement: { $set: { n: 1 } } } }, { message: 'replacement document required' }],
+      [{ updateOne: { filter: { _id: 'a' }, update: { $set: { n: 1 }, n: 2 } } }, { message: 'operator update required' }],
+      [{ updateMany: { filter: {}, update: { n: 2 } } }, { message: 'operator update required' }],
+    ] as const) {
+      await expect(t.bulkWrite([insert, bad as any])).rejects.toMatchObject(error)
     }
     expect(await real.countDocuments()).toBe(0)
   })
@@ -230,5 +246,41 @@ describe('trackedCollection', () => {
     const next = await source.pull({ user: 'u1' }, { scope: null, checkpoint: quiet.checkpoint, limit: 10 })
     const docs = next.changes.flatMap((ch: Change) => ('doc' in ch ? [ch.doc] : []))
     expect(docs).toEqual([expect.objectContaining({ _id: 'd1', n: 2 })])
+  })
+
+  it('is an instance of Collection and returns the same bound function per method', () => {
+    const { c, real } = setup()
+    expect(c).toBeInstanceOf(Collection)
+    expect(c.find).toBe(c.find)
+    expect(c.createIndex).toBe(c.createIndex)
+    expect(c.insertOne).toBe(c.insertOne)
+    expect(c.collectionName).toBe(real.collectionName)
+  })
+
+  it('raw and explain are refused on every write before any driver call', async () => {
+    const { c, real } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1' })
+    const calls: [string, (o: any) => Promise<unknown>][] = [
+      ['insertOne', (o) => c.insertOne({ _id: 'b', owner: 'u1' }, o)],
+      ['insertMany', (o) => c.insertMany([{ _id: 'b', owner: 'u1' }], o)],
+      ['updateOne', (o) => c.updateOne({ _id: 'a' }, { $set: { x: 1 } }, o)],
+      ['updateOne (replacement)', (o) => c.updateOne({ _id: 'a' }, { x: 1 } as any, o)],
+      ['replaceOne', (o) => c.replaceOne({ _id: 'a' }, { x: 1 }, o)],
+      ['updateMany', (o) => c.updateMany({}, { $set: { x: 1 } }, o)],
+      ['findOneAndUpdate', (o) => c.findOneAndUpdate({ _id: 'a' }, { $set: { x: 1 } }, o)],
+      ['findOneAndDelete', (o) => c.findOneAndDelete({ _id: 'a' }, o)],
+      ['deleteOne', (o) => c.deleteOne({ _id: 'a' }, o)],
+      ['deleteMany', (o) => c.deleteMany({}, o)],
+      ['bulkWrite', (o) => c.bulkWrite([{ deleteOne: { filter: { _id: 'a' } } }], o)],
+      ['bulkWrite op', (o) => c.bulkWrite([{ deleteOne: { filter: { _id: 'a' }, ...o } } as any])],
+    ]
+    for (const [name, call] of calls) {
+      await expect(call({ raw: true }), name).rejects.toThrow('raw is not supported')
+      await expect(call({ explain: 'queryPlanner' }), name).rejects.toThrow('explain is not supported')
+    }
+    expect(await real.find({}).toArray()).toEqual([{ _id: 'a', owner: 'u1' }])
+    // The driver explains on `explain: false` too, so it is refused; a falsy `raw` is not a request.
+    await expect(c.deleteOne({ _id: 'a' }, { explain: false } as any)).rejects.toThrow('explain is not supported')
+    expect((await c.deleteOne({ _id: 'a' }, { raw: false, explain: null } as any)).deletedCount).toBe(1)
   })
 })

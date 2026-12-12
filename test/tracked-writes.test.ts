@@ -251,6 +251,22 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     expect(signals).toEqual([['u9']])
   })
 
+  it('findOneAndUpdate with upsert reads nothing after the insert without an access field', async () => {
+    const { real, target } = setup()
+    const spy = spied(real)
+    const t = tracked({ options: { ...target.options, accessField: undefined, membershipFields: [], collection: spy.collection } })
+    spy.reset()
+    expect(await t.findOneAndUpdate({ _id: 'q' as any }, { $set: { title: 't' } }, { upsert: true })).toBeNull()
+    expect(spy.reads()).toBe(0)
+    expect(await t.findOneAndUpdate({ _id: 'r' as any }, { $set: { title: 't' } }, { upsert: true, returnDocument: 'after' })).toEqual({
+      _id: 'r',
+      title: 't',
+      updatedAt: new Date(5_000),
+    })
+    expect(spy.reads()).toBe(0)
+    expect(await real.countDocuments()).toBe(2)
+  })
+
   it('a projection of only a truthy _id is inclusion: tracking fields are still read and stripped', async () => {
     const { t, real, signals, events } = setup()
     await real.insertMany([

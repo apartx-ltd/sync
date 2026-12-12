@@ -35,7 +35,8 @@ export interface PublishRules<Ctx extends object, T extends Doc> {
   /** A doc is visible when its `field` is one of `values(ctx)`; becomes the source's `accessField` + `access`. */
   access?: { field: string; values(ctx: Ctx): string[] | Promise<string[]> }
   /**
-   * A field name: a scope string selects the docs whose field equals it, and the field joins `membershipFields`.
+   * A non-empty field name: a scope string selects the docs whose field equals it, and the field joins
+   * `membershipFields` (unless it is the access field).
    * A function maps a scope string to a filter (throw `SyncError('invalid_scope')` for an unknown one).
    */
   scope?: string | ((scope: string) => Filter<Document>)
@@ -67,7 +68,11 @@ export interface Published<Ctx extends object, T extends Doc> extends Tracked {
 export interface MongoSyncServer<Ctx extends object> {
   /** Registers a collection; throws on a repeated name and after the first request. */
   publish<T extends Doc>(def: { name: string; scope?: boolean }, rules: PublishRules<Ctx, T>): Published<Ctx, T>
-  /** Registers mutation handlers by name; throws on a repeated name and after the first request. */
+  /**
+   * Registers mutation handlers by name; throws on a repeated name and after the first request. A method named
+   * like a built-in CRUD mutation of a published collection (`<name>/insert`, `<name>/update`, `<name>/remove`)
+   * overrides it.
+   */
   methods(map: Record<string, MutationHandler<Ctx>>): void
   /** Creates the indexes of every published source, of the removal log and of the journal. */
   ensureIndexes(): Promise<void>
@@ -122,14 +127,18 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
         throw new Error(`publish(${name}): the collection has scopes, give rules.scope`)
       }
       const { access, scope, allow, collection: collectionName, membershipFields, ...passed } = rules
-      const field = typeof scope === 'string' ? scope : undefined
+      if (scope === '') throw new Error(`publish(${name}): scope must be a non-empty field name`)
+      const scopeFilter =
+        typeof scope === 'string' ? (s: string) => ({ [scope]: s }) : (scope as ((s: string) => Filter<Document>) | undefined)
+      // The access field is tracked as such already; a scope on it is not also a membership field.
+      const scopeMembers = typeof scope === 'string' && scope !== access?.field ? [scope] : []
       const collection = db.collection(collectionName ?? name)
       const source = mongoSource<Ctx, T>({
         ...passed,
         collection,
         ...(access ? { accessField: access.field, access: access.values } : {}),
-        ...(scope === undefined ? {} : { scope: field ? (s: string) => ({ [field]: s }) : (scope as (s: string) => Filter<Document>) }),
-        ...(membershipFields || field ? { membershipFields: [...new Set([...(membershipFields ?? []), ...(field ? [field] : [])])] } : {}),
+        ...(scopeFilter ? { scope: scopeFilter } : {}),
+        ...(membershipFields || scopeMembers.length > 0 ? { membershipFields: [...new Set([...(membershipFields ?? []), ...scopeMembers])] } : {}),
         ...(allow ? { writes: { allow } } : {}),
         removals,
         ...(now ? { now } : {}),

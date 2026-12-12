@@ -67,11 +67,18 @@ export function trackedCollection(target: TrackedTarget, o: { signal?(keys: stri
     }
   }
   for (const name of UNTRACKED_ASYNC) writes[name] = () => Promise.reject(notTracked(name))
+  // One bound function per method, so `c.find === c.find` as on the collection itself.
+  const bound = new Map<PropertyKey, { fn: Function; bound: Function }>()
   return new Proxy(collection, {
     get(c, key) {
       if (typeof key === 'string' && Object.hasOwn(writes, key)) return writes[key]
       const v = Reflect.get(c, key, c)
-      return typeof v === 'function' ? v.bind(c) : v
+      if (typeof v !== 'function') return v
+      const hit = bound.get(key)
+      if (hit && hit.fn === v) return hit.bound
+      const b = v.bind(c)
+      bound.set(key, { fn: v, bound: b })
+      return b
     },
   })
 }

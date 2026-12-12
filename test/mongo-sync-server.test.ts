@@ -202,7 +202,8 @@ describe('mongoSyncServer', () => {
     expect(Notes.collection.collectionName).toBe('my-notes')
     expect(Notes.source.options.collection.collectionName).toBe('my-notes')
     expect(Notes.source.options.accessField).toBe('projectId')
-    expect(Notes.source.options.membershipFields).toEqual(['projectId'])
+    // The scope is the access field: tracked as such, not also as a membership field.
+    expect(Notes.source.options.membershipFields).toEqual([])
     expect(Notes.hooks.projection).toEqual({ _id: 1, projectId: 1 })
     Notes.hooks.inserted({ _id: 'n1', projectId: 'p9' })
     expect(signals).toEqual([{ collection: 'notes', keys: ['p9'] }])
@@ -227,5 +228,45 @@ describe('mongoSyncServer', () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, { ...accessRules, membershipFields: ['projectId', 'kind'] })
     expect(Notes.source.options.membershipFields).toEqual(['projectId', 'kind'])
+  })
+
+  it('a string scope equal to the access field does not join membershipFields; another one does', () => {
+    const { sync } = setup()
+    const Notes = sync.publish<Note>(notesDef, { ...accessRules, membershipFields: ['kind'] })
+    expect(Notes.source.options.membershipFields).toEqual(['kind'])
+    const Lists = sync.publish<Note>({ name: 'lists', scope: true }, { access: accessRules.access, scope: 'list' })
+    expect(Lists.source.options.membershipFields).toEqual(['list'])
+  })
+
+  it('an empty scope field name throws at publish', () => {
+    const { sync } = setup()
+    expect(() => sync.publish<Note>(notesDef, { access: accessRules.access, scope: '' })).toThrow(
+      'publish(notes): scope must be a non-empty field name',
+    )
+  })
+
+  it('the published object does not expose the internal write variants', () => {
+    const { sync } = setup()
+    const Notes = sync.publish<Note>(notesDef, accessRules) as unknown as Record<string, unknown>
+    for (const name of ['updateOneResult', 'replaceOneResult', 'bulkWriteResult']) {
+      expect(name in Notes).toBe(false)
+      expect(Notes[name]).toBeUndefined()
+    }
+    expect(Object.keys(Notes).sort()).toEqual(
+      [
+        'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
+        'insertMany', 'insertOne', 'replaceOne', 'source', 'updateMany', 'updateOne',
+      ].sort(),
+    )
+  })
+
+  it('a method named like a built-in CRUD mutation overrides it', async () => {
+    const { sync, db } = setup()
+    sync.publish<Note>(notesDef, { ...accessRules, allow: () => true })
+    const seen: unknown[] = []
+    sync.methods({ 'notes/insert': async (_c, args) => void seen.push(args) })
+    expect(await sync.push(ctx, push('notes/insert', { doc: { _id: 'n1', projectId: 'p1', title: 't' } }))).toEqual({ ok: true })
+    expect(seen).toHaveLength(1)
+    expect(await db.collection('notes').countDocuments()).toBe(0)
   })
 })

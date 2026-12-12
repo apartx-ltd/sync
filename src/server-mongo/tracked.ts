@@ -32,7 +32,8 @@ export interface TrackedTarget {
 }
 
 // Driver options every tracked op passes through. Options that change the shape of what the driver returns
-// (`raw`, `explain`, `includeResultMetadata`, ...) would break tracking and are not offered.
+// (`raw`, `explain`, `includeResultMetadata`, ...) would break tracking and are not offered; `raw` and `explain`
+// are also refused at runtime on every op, for untyped callers (`trackedCollection`).
 type Passed = 'session' | 'comment' | 'writeConcern' | 'maxTimeMS' | 'timeoutMS'
 
 export type TrackedInsertOneOptions = Pick<InsertOneOptions, Passed | 'bypassDocumentValidation'>
@@ -108,6 +109,22 @@ export interface Tracked {
   bulkWrite(ops: AnyBulkWriteOperation<any>[], opts?: TrackedBulkWriteOptions): Promise<TrackedBulkWriteResult>
 }
 
+/** The methods of `Tracked`, the only ones `tracked()` exposes; the check below fails to compile when they drift. */
+const TRACKED_KEYS = [
+  'insertOne',
+  'insertMany',
+  'updateOne',
+  'replaceOne',
+  'updateMany',
+  'findOneAndUpdate',
+  'findOneAndDelete',
+  'deleteOne',
+  'deleteMany',
+  'bulkWrite',
+] as const satisfies readonly (keyof Tracked)[]
+const trackedKeysComplete: Exclude<keyof Tracked, (typeof TRACKED_KEYS)[number]> extends never ? true : never = true
+void trackedKeysComplete
+
 /** Outcome of an internal single-doc update: the matched count and the `_id` of a doc inserted by upsert. */
 export interface UpdateOneResult {
   matched: number
@@ -147,6 +164,16 @@ const refuseMetadata = (opts: object) => {
   if ((opts as { includeResultMetadata?: unknown }).includeResultMetadata) {
     throw new Error('includeResultMetadata is not supported: tracking reads the returned doc')
   }
+}
+
+/**
+ * `raw` and `explain` change what the driver returns; refused on every op, for untyped callers too. `explain` is
+ * refused whenever given: the driver explains on any non-null value, `false` included.
+ */
+const refuseShape = (opts: object | undefined) => {
+  const o = (opts ?? {}) as { raw?: unknown; explain?: unknown }
+  if (o.raw) throw new Error('raw is not supported: tracking reads what the driver returns')
+  if (o.explain !== undefined && o.explain !== null) throw new Error('explain is not supported: tracking reads what the driver returns')
 }
 
 /** The `_id`s a failed bulk insert did insert, keyed by the index of the doc; `undefined` when the error says nothing. */
@@ -226,7 +253,9 @@ const stripPaths = (doc: Document | null, paths: string[]) => {
  *   reconciliation repairs the missing event.
  */
 export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): Tracked {
-  return trackedInternal(target, o)
+  const t = trackedInternal(target, o)
+  // Only the public methods: the internal variants must not leak through a spread or an `Object.keys`.
+  return Object.fromEntries(TRACKED_KEYS.map((k) => [k, t[k]])) as unknown as Tracked
 }
 
 /** `tracked()` with the internal variants; used inside the package only. */
@@ -280,6 +309,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
   }
 
   const replaceOneResult: TrackedInternal['replaceOneResult'] = async (filter, doc, opts = {}) => {
+    refuseShape(opts)
     if (opts.upsert) requireUpsertId(filter, (doc as Document)._id)
     const replacement = hooks.replace(doc)
     const res = await collection.findOneAndReplace(filter, replacement, {
@@ -301,6 +331,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
   }
 
   const updateOneResult: TrackedInternal['updateOneResult'] = async (filter, u, opts = {}) => {
+    refuseShape(opts)
     if (isReplacement(u)) return replaceOneResult(filter, u as Document, opts)
     if (opts.upsert) requireUpsertId(filter, (u as Document).$setOnInsert?._id)
     const stamped = stampUpsert(u, opts.upsert)
@@ -328,12 +359,14 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     replaceOneResult,
 
     async insertOne(doc, opts = {}) {
+      refuseShape(opts)
       const stamped = hooks.insert(doc as Doc)
       await collection.insertOne(stamped, opts)
       hooks.inserted(stamped)
     },
 
     async insertMany(docs, opts = {}) {
+      refuseShape(opts)
       const stamped = docs.map((d) => hooks.insert(d as Doc))
       if (stamped.length === 0) return
       try {
@@ -357,6 +390,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
 
     async findOneAndUpdate(filter, u, opts = {}) {
       refuseMetadata(opts)
+      refuseShape(opts)
       const { returnDocument = 'before', projection: callerProjection, ...rest } = opts
       const { session } = rest
       if (rest.upsert) requireUpsertId(filter, (u as Document).$setOnInsert?._id)
@@ -387,6 +421,9 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       if (!before) {
         const upsertedId = res.lastErrorObject?.upserted
         if (upsertedId === undefined) return null
+        // Nothing to signal without an access field and nothing asked back: no read. ("after" without an access field
+        // never gets here: nothing moves, so the driver's own "after" served it above.)
+        if (wantBefore && !accessField) return null
         // The one extra read: the inserted doc, with the caller's fields when they asked for it.
         const after = await collection.findOne({ _id: upsertedId }, { projection: wantBefore ? projection : merged.projection, session })
         if (after) hooks.inserted(after as Doc)
@@ -404,6 +441,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
 
     async findOneAndDelete(filter, opts = {}) {
       refuseMetadata(opts)
+      refuseShape(opts)
       const merged = mergeProjection(trackingFields, opts.projection)
       const doc = await collection.findOneAndDelete(filter, { ...opts, projection: merged.projection, includeResultMetadata: false })
       if (!doc) return null
@@ -412,6 +450,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     },
 
     async updateMany(filter, u, opts = {}) {
+      refuseShape(opts)
       if (opts.upsert) throw new Error('updateMany: upsert is not supported')
       const { batch, upsert: _, hint: __, ...write } = opts
       const size = batchSize(batch)
@@ -429,6 +468,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     },
 
     async deleteOne(filter, opts = {}) {
+      refuseShape(opts)
       const doc = await collection.findOneAndDelete(filter, { ...(opts as FindOneAndDeleteOptions), projection, includeResultMetadata: false })
       if (!doc) return 0
       await hooks.removed([doc as Doc], { session: opts.session })
@@ -436,6 +476,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     },
 
     async deleteMany(filter, opts = {}) {
+      refuseShape(opts)
       const { batch, hint: _, ...write } = opts
       const { session } = opts
       const size = batchSize(batch)
@@ -484,9 +525,16 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
 
     async bulkWriteResult(ops, opts = {}) {
       // Checked whole before anything runs, so a bad operation late in the list writes nothing.
+      refuseShape(opts)
       for (const op of ops) {
         const keys = Object.keys(op ?? {})
         if (keys.length !== 1 || !BULK_OPS.has(keys[0])) throw new Error(`bulkWrite: unsupported operation ${keys.join(',')}`)
+        refuseShape((op as Record<string, object>)[keys[0]])
+        // The rules the op's own method applies to its document; the stamped results are discarded.
+        if ('insertOne' in op) hooks.insert(op.insertOne.document as Doc)
+        if ('replaceOne' in op) hooks.replace(op.replaceOne.replacement as Document)
+        if ('updateOne' in op && !isReplacement(op.updateOne.update)) stamp(op.updateOne.update as UpdateFilter<Document>)
+        if ('updateMany' in op) stamp(op.updateMany.update as UpdateFilter<Document>)
         if ('updateMany' in op && op.updateMany.upsert) throw new Error('updateMany: upsert is not supported')
         if ('updateOne' in op && op.updateOne.upsert) {
           const u = op.updateOne.update as Document
