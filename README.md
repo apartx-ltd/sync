@@ -211,6 +211,10 @@ const notesWrites = tracked(notes, { signal: (keys) => server.changed('notes', k
 await notesWrites.updateOne({ _id: 'note-1' }, { $set: { title: 'Renamed' } })
 await notesWrites.deleteOne({ _id: 'note-2' })
 
+// Bulk writes run in batches: the third argument is `{ batch }` (default 1000). Both return the count.
+await notesWrites.deleteMany({ projectId: 'p1' }, { batch: 500 })
+await notesWrites.updateMany({ projectId: 'p1' }, { $set: { pinned: false } }, { batch: 500 })
+
 // A Fetch API handler: POST { op: 'pull' | 'digest', req } -> JSON.
 export const handle = fetchHandler(server, {
   authenticate: async (request) => userFromToken(request.headers.get('authorization')), // Ctx or null
@@ -552,13 +556,26 @@ await col.updateMany(filter, hooks.update({ $set: { pinned } }))
 const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
 await hooks.updated(before, after) // logs moves out of an access key or membership, signals
 
-// delete: read the projection, delete, then log
-const gone = await col.find(filter, { projection: hooks.projection }).toArray()
-await col.deleteMany(filter)
-await hooks.removed(gone)
+// delete: in batches — read the projection, delete, then log
+for (;;) {
+  const gone = await col.find(filter, { projection: hooks.projection }).limit(1000).toArray()
+  if (gone.length === 0) break
+  await col.deleteMany({ $and: [{ _id: { $in: gone.map((d) => d._id) } }, filter] })
+  await hooks.removed(gone)
+}
 ```
 
   `tracked()` is built on these steps, so the two cannot drift apart.
+
+  Bulk writes through `tracked()` work in batches of `{ batch }` docs (default 1000):
+
+  - `deleteMany` holds one batch in memory (the projections of its docs), deletes it, logs its removals and
+    signals, then reads the next. `updateMany` holds the projections of all matching docs (before and after
+    the write), and writes them in chunks of `batch`.
+  - A failure midway leaves the batches already done done, with their removals logged and signalled. A re-run
+    of `deleteMany` with the same filter finishes the rest.
+  - Run bulk cleanups through the wrapper, not around it: a `deleteMany` straight on the collection removes
+    docs with no removal event, and only reconciliation (`resync`) repairs the clients.
 
 ### CRUD on the server
 
