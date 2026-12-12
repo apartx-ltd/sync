@@ -60,8 +60,6 @@ export function runRound(
   return withLock(`apartx-sync:${ctx.db.name}:round`, async () => {
     const errors: RoundError[] = []
     const drained: StreamKey[] = []
-    let requests = 0
-    let movedAt = 0
     /** The ack of the pull without streams (no stream to pull, sent mutations queued). */
     let ackedThrough: number | undefined
     /** Some response came back: the queue may shrink. */
@@ -78,11 +76,11 @@ export function runRound(
       answered = true
     }
     /**
-     * Pages `streams` until none has more, on the round's shared request budget: per-stream errors go to
+     * Pages `streams` until none has more, on the request budget `budget`: per-stream errors go to
      * `failed`, drained streams to `done`. Returns 'closed' once `isClosed()` (nothing written after it),
      * 'more' when the budget ran out on a backlog; throws on a transport failure or a looping server.
      */
-    const pullAll = async (streams: StreamKey[], failed: RoundError[], done: StreamKey[]): Promise<'closed' | 'more' | undefined> => {
+    const pullAll: PullAll = async (streams, failed, done, budget) => {
       let pending = streams
       while (pending.length > 0) {
         const empty: StreamKey[] = []
@@ -92,10 +90,10 @@ export function runRound(
           const batch = pending.slice(i, i + ctx.maxStreamsPerRequest)
           const states = await readStreams(ctx.db, batch)
           if (ctx.isClosed()) return 'closed'
-          if (++requests > MAX_REQUESTS) {
+          if (++budget.used > budget.max) {
             // No checkpoint moved in the last hundred requests: the server is looping. Otherwise this is
             // just a big backlog; the pages are applied, and the caller runs another round to go on from here.
-            if (requests - movedAt > 100) throw new SyncError('bad_request', 'pull round did not converge')
+            if (budget.used - budget.movedAt > 100) throw new SyncError('bad_request', 'pull round did not converge')
             return 'more'
           }
           const response = await timed(
@@ -131,7 +129,7 @@ export function runRound(
               done.push(key)
               return
             }
-            if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) movedAt = requests
+            if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) budget.movedAt = budget.used
             if (stream.changes.length === 0) empty.push(key)
             if (stream.changes.length > 0) fed.push(key)
           })
@@ -141,7 +139,7 @@ export function runRound(
       }
       return undefined
     }
-    const stop = await pullAll(keys, errors, drained)
+    const stop = await pullAll(keys, errors, drained, { max: MAX_REQUESTS, used: 0, movedAt: 0 })
     if (stop === 'closed') return { errors }
     if (stop === 'more') return { errors, more: true }
     await pullGuests(ctx, keys, pullAll)
@@ -165,27 +163,49 @@ export function runRound(
 
 /** At most this many streams are pulled as a guest in one round; the rest wait for the next. */
 const MAX_GUESTS = 20
+/** Requests guest pulls may make in one round, apart from the budget of the round's own streams. */
+const MAX_GUEST_REQUESTS = 50
 
-type PullAll = (streams: StreamKey[], failed: RoundError[], done: StreamKey[]) => Promise<'closed' | 'more' | undefined>
+type Budget = { max: number; used: number; movedAt: number }
+type PullAll = (streams: StreamKey[], failed: RoundError[], done: StreamKey[], budget: Budget) => Promise<'closed' | 'more' | undefined>
+
+/** Guest failures already warned about, per database: `collection|scope` and the kind (error code or 'transport'). */
+const warnedGuests = new WeakMap<Dexie, Set<string>>()
 
 /**
  * Guest pulls: streams another tab leases that got a doubt (a doc this tab saw leave also sits there)
  * are drained once from their stored checkpoint, without taking a lease, so the doubt resolves in this
  * round: a delivered `deleted` drops the membership, a delivered doc lifts the doubt. A stream that
- * drained is marked checked and not pulled as a guest again until a new doubt. Failures of a guest
- * (its error, a transport failure, the budget running out) are left for the next round: they neither
- * reject the round nor appear among its errors.
+ * drained is marked checked and not pulled as a guest again until a new doubt. Guests have their own
+ * budget of 50 requests per round. Failures of a guest (its error, a transport failure, the budget
+ * running out) are left for the next round: they neither reject the round nor appear among its errors.
+ * An error or a transport failure is warned about once per stream and kind, until the stream drains.
  */
 async function pullGuests(ctx: RoundContext, own: StreamKey[], pullAll: PullAll): Promise<void> {
   const clock = { now: ctx.now(), lease: ctx.scopeLease }
   const guests = await doubtedStreams(ctx.db, clock, own, MAX_GUESTS, ctx.defs.map((d) => d.name))
   if (guests.length === 0) return
   const done: StreamKey[] = []
-  try {
-    await pullAll(guests, [], done)
-  } catch {
-    // Left for the next round, like a guest's own error.
+  const failed: RoundError[] = []
+  let warned = warnedGuests.get(ctx.db)
+  if (!warned) warnedGuests.set(ctx.db, (warned = new Set()))
+  const name = (k: StreamKey) => `${k.collection}|${k.scope ?? 'none'}`
+  const warn = (k: StreamKey, kind: string, message: string) => {
+    const id = `${name(k)}\n${kind}`
+    if (warned.has(id)) return
+    warned.add(id)
+    console.warn(`@apartx/sync: guest pull of "${name(k)}" failed: ${message}`)
   }
+  try {
+    await pullAll(guests, failed, done, { max: MAX_GUEST_REQUESTS, used: 0, movedAt: 0 })
+  } catch (e) {
+    // Left for the next round, like a guest's own error.
+    const message = e instanceof Error ? e.message : String(e)
+    const settled = new Set([...done, ...failed.map((f) => f.key)].map(name))
+    for (const k of guests) if (!settled.has(name(k))) warn(k, 'transport', message)
+  }
+  for (const f of failed) warn(f.key, f.code, f.message)
+  for (const k of done) for (const id of [...warned]) if (id.startsWith(`${name(k)}\n`)) warned.delete(id)
   if (ctx.isClosed() || done.length === 0) return
   await markDoubtsChecked(ctx.db, done)
 }

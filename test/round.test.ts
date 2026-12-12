@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type Dexie from 'dexie'
 import { defineCollection } from '../src/define'
 import { openDatabase } from '../src/db'
@@ -311,6 +311,80 @@ describe('runRound', () => {
       calls.length = 0
       await runRound(ctx, [s1])
       expect(calls.flatMap((c) => c.streams.map((s) => s.scope))).toEqual(['s1'])
+    })
+
+    it('guests have their own budget of 50 requests; a guest not drained within it goes on next round, unchecked', async () => {
+      const { make } = setup()
+      const ctx = await make()
+      ctx.now = () => T
+      await claimStreams(ctx.db, [s2], 'other', { now: T, lease: ctx.scopeLease })
+      await ctx.db.table('_streams').update('notes|s2', { doubts: true, lastPulledAt: 1, checkpoint: 0 })
+      let own = 0
+      let guest = 0
+      const guestCheckpoints: unknown[] = []
+      ctx.transport = {
+        pull: async (req) => ({
+          ackedThrough: 0,
+          streams: req.streams.map((s) => {
+            if (s.scope === 's1') {
+              // 990 requests of the own budget of 1000: a shared budget would leave the guest 10
+              own++
+              return { changes: [{ id: `o${own}`, doc: { _id: `o${own}` } }], checkpoint: own, hasMore: own % 1000 < 990 }
+            }
+            guest++
+            guestCheckpoints.push(s.checkpoint)
+            return { changes: [{ id: `g${guest}`, doc: { _id: `g${guest}` } }], checkpoint: (s.checkpoint as number) + 1, hasMore: true }
+          }),
+        }),
+      }
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(own).toBe(990)
+      expect(guest).toBe(50)
+      const [state] = await readStreams(ctx.db, [s2])
+      expect(state).toMatchObject({ checkpoint: 50, doubts: true })
+      expect(state.doubtsChecked).toBeUndefined()
+      // The next round goes on from the stored checkpoint, with a fresh budget.
+      own = 1000
+      guestCheckpoints.length = 0
+      await runRound(ctx, [s1])
+      expect(guestCheckpoints[0]).toBe(50)
+      expect(guest).toBe(100)
+    })
+
+    it('a failing guest is warned about once per stream and kind, again after it drained', async () => {
+      const { notes, ctx, transport } = await shared()
+      notes.remove('a')
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        let mode: 'error' | 'throw' | 'ok' = 'error'
+        ctx.transport = {
+          pull: async (req) => {
+            const guest = req.streams.some((s) => s.scope === 's2')
+            if (guest && mode === 'throw') throw new Error('network')
+            const response = await transport.pull(req)
+            if (!guest || mode !== 'error') return response
+            return { ...response, streams: response.streams.map((s) => ({ ...s, changes: [], error: { code: 'internal', message: 'boom' } })) }
+          },
+        }
+        await runRound(ctx, [s1])
+        await runRound(ctx, [s1])
+        expect(warn.mock.calls).toEqual([['@apartx/sync: guest pull of "notes|s2" failed: boom']])
+        mode = 'throw'
+        await runRound(ctx, [s1])
+        await runRound(ctx, [s1])
+        expect(warn.mock.calls.slice(1)).toEqual([['@apartx/sync: guest pull of "notes|s2" failed: network']])
+        // Drained once: the next failure of the stream is warned about again.
+        mode = 'ok'
+        notes.put({ _id: 'b', owner: 'u1', scope: 's1,s2', n: 1 })
+        await runRound(ctx, [s1])
+        expect(await ids(ctx.db)).toEqual(['b'])
+        mode = 'error'
+        notes.remove('b')
+        await runRound(ctx, [s1])
+        expect(warn.mock.calls.slice(2)).toEqual([['@apartx/sync: guest pull of "notes|s2" failed: boom']])
+      } finally {
+        warn.mockRestore()
+      }
     })
 
     it('doubted streams of a collection without a definition take no guest slot', async () => {
