@@ -83,10 +83,12 @@ a document an active scope reports gone is then removed with it (there is no evi
 from an active scope leaves in the same round even while another tab's scope still holds it, including the
 scope of a crashed or frozen tab whose lease has not lapsed: this tab pulls that scope's stream once as a
 guest, from its saved checkpoint and without taking its lease, and the stream delivers either the removal
-(the document leaves) or the live document (it stays). A round pulls at most 20 such streams; the rest are
-checked by the next round. The document waits for the other tab to confirm it or for its lease to lapse only
-when the source has no removal events (a `mongoSource` with a filter function) or when the doubt was placed
-while the guest pulls were running. A scope this tab syncs itself needs no such step. A scope that lost
+(the document leaves) or the live document (it stays). A round pulls at most 20 such streams, with at most 50
+requests among them. A doubt placed on a stream that is not pulled again in the same round (a guest whose
+pull already ran, one past the cap or the request budget, or one whose pull failed) is checked by a later
+round. With a source that has no removal events (a `mongoSource` with a filter function) the stream cannot
+report the removal: the document waits for the other tab to confirm it or for its lease to lapse. A scope
+this tab syncs itself needs no such step. A scope that lost
 documents this way re-syncs fully when it is turned back on; otherwise it continues where it stopped. A tab
 whose rounds stop for longer than `scopeLease` (after `sync.stop()`, or a background tab the browser froze)
 stops pinning its scopes the same way and re-syncs them as needed when it resumes. `now` (default
@@ -232,15 +234,17 @@ an object) fails the pull: the client sees `internal`, and the error naming the 
 server's `onError`. An array there is not supported and is not reliably detected.
 
 `accessField` must hold a single value on every doc, not an array: with an array a doc can be delivered twice
-in one page. `membershipFields` entries are top-level field names; a dotted entry is not supported, and a
-scope on a dotted path is covered by naming its top-level field (`place` for `place.city`). With `removals`,
-each removal event keeps the doc's access and membership values, and a stream reads only the events its
-scope and static `filter` match on them, so a `deleted` id does not reach sibling scopes. Every field that
-`scope()` and a static `filter` read must therefore be in `membershipFields`: a static filter that reads
-another fails `mongoSource` at construction, a scope (or a filter function's result) that does fails the
-pull, each naming the field. A
-condition the log cannot match (`$expr`, `$where`, `$text`, or one on `_id`) is not narrowed: its stream
-reads every event of its access values, as in 0.3. Large membership fields make the log bigger.
+in one page. `membershipFields` entries are top-level field names (a dotted entry fails `mongoSource` at
+construction); a scope on a dotted path is covered by naming its top-level field (`place` for `place.city`).
+With `removals`, each removal event keeps the doc's access and membership values, and a stream reads only
+the events its scope and static `filter` match on them, so a `deleted` id does not reach sibling scopes.
+Every field that `scope()` and a static `filter` read must therefore be in `membershipFields`: a static
+filter that reads another fails `mongoSource` at construction, a scope (or a filter function's result) that
+does fails the pull, each naming the field. An event also remembers which fields were logged when it was
+written, so adding a field to `membershipFields` later is safe: older events reach every scope that reads
+the new field until they expire. A condition the log cannot match (`$expr`, `$where`, `$text`, or one on
+`_id`) is not narrowed: its stream reads every event of its access values, as in 0.3. Large membership
+fields make the log bigger.
 
 In access mode, both indexes from `requiredIndexes()` must exist before pulls are served: the queries are
 hinted, so a missing index fails the pull (the client sees `internal`). Create them before deploying. The
@@ -642,7 +646,9 @@ const notes = mongoSource<Ctx, Note>({
 - `mongoSource`: `accessField` holds a single value, not an array (with an array a doc can be delivered twice
   in one page).
 - `mongoSource`: the incremental phase and the removal log run one query per 100 access values for each
-  page, merged in the process (no in-memory sort).
+  page, merged in the process (no in-memory sort). So an incremental page and a removal read each fetch up
+  to one page (`limit + 1` docs or events) per 100 access values, and those queries run in parallel: a list
+  of 1000 values reads up to ten pages to return one.
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
 - Types are tested with `moduleResolution: bundler`.
@@ -670,7 +676,10 @@ next round, seconds apart:
   pull, naming the field. Add the field to `membershipFields`.
 - Removal events now keep the doc's membership values, so the log grows with large membership fields. Events
   written by 0.3 have no values: they reach every scope of their access value, as before, until they expire
-  (`ttlDays`).
+  (`ttlDays`). Events written by 0.4 remember which fields they logged, so adding a field to
+  `membershipFields` later is safe.
+- A dotted `membershipFields` entry, which 0.3 accepted and never logged, now fails `mongoSource` at
+  construction: name the top-level field instead.
 - `snapshotIndex` fields may now mix strings, numbers and Dates; a snapshot checkpoint is no longer reset when
   the type changes. A value of another kind, which 0.3 could skip without notice, now fails the pull.
 
