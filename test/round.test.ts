@@ -3,7 +3,7 @@ import type Dexie from 'dexie'
 import { defineCollection } from '../src/define'
 import { openDatabase } from '../src/db'
 import { SyncError, type PullRequest, type PullResponse, type StreamKey, type Transport } from '../src/protocol'
-import { readStreams } from '../src/replication/store'
+import { claimStreams, readStreams } from '../src/replication/store'
 import { runRound, type RoundContext } from '../src/replication/round'
 import { createSyncServer } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
@@ -20,7 +20,8 @@ function setup(options: { limit?: number; maxStreamsPerRequest?: number } = {}) 
   const notes = memorySource<Ctx, Note>({
     visible(ctx, scope, doc) {
       if (scope === null || !SCOPES.includes(scope)) throw new SyncError('invalid_scope', `bad scope ${scope}`)
-      return doc.owner === ctx.user && doc.scope === scope
+      // A doc's `scope` may list several scopes, comma-separated: it is visible in each of them.
+      return doc.owner === ctx.user && (doc.scope ?? '').split(',').includes(scope)
     },
   })
   const tasks = memorySource<Ctx, Note>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
@@ -196,5 +197,174 @@ describe('runRound', () => {
     expect(n).toBe(1000)
     const [state] = await readStreams(ctx.db, [key('s1')])
     expect(state.checkpoint).toBe(1000)
+  })
+
+  describe('guest pulls of streams another tab leases', () => {
+    const s1 = key('s1')
+    const s2 = key('s2')
+    const T = Date.UTC(2026, 0, 1)
+
+    /** `a` (and `extra` docs) held by s1, which this tab syncs, and s2, which the tab `other` leases. */
+    async function shared(options: { limit?: number; extra?: Note[] } = {}) {
+      const env = setup({ limit: options.limit ?? 10 })
+      env.notes.put({ _id: 'a', owner: 'u1', scope: 's1,s2', n: 1 })
+      for (const d of options.extra ?? []) env.notes.put(d)
+      const ctx = await env.make()
+      ctx.now = () => T
+      await runRound({ ...ctx, tabId: 'other' }, [s2])
+      await runRound(ctx, [s1])
+      /** Streams requested since the setup, or since `mark()`. */
+      let mark = env.transport.calls.length
+      const pulledStreams = () => env.transport.calls.slice(mark).flatMap((c) => c.streams)
+      const pulledScopes = () => pulledStreams().map((s) => s.scope)
+      return { ...env, ctx, pulledStreams, pulledScopes, mark: () => (mark = env.transport.calls.length) }
+    }
+
+    it('a doc gone from an own stream and from a stream another tab leases leaves in the same round', async () => {
+      const { notes, ctx, pulledStreams } = await shared()
+      const [{ checkpoint }] = await readStreams(ctx.db, [s2])
+      notes.remove('a')
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(await ids(ctx.db)).not.toContain('a')
+      expect(pulledStreams()).toContainEqual({ collection: 'notes', scope: 's2', checkpoint })
+      expect((await readStreams(ctx.db, [s2]))[0].leases).toEqual({ other: T })
+    })
+
+    it('a doc that moved into the other stream stays, its doubt lifted', async () => {
+      const { notes, ctx } = await shared()
+      notes.put({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      await runRound(ctx, [s1])
+      expect(await ctx.db.table('notes').get('a')).toEqual({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      expect((await ctx.db.table('_members').get(['notes', 's2', 'a'])).doubt).toBeUndefined()
+      expect((await readStreams(ctx.db, [s2]))[0]).toMatchObject({ doubtsChecked: true, leases: { other: T } })
+    })
+
+    it('a checked stream is not pulled again until a new doubt', async () => {
+      const { notes, ctx, pulledScopes, mark } = await shared({ extra: [{ _id: 'b', owner: 'u1', scope: 's1,s2', n: 1 }] })
+      notes.put({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      await runRound(ctx, [s1])
+      expect(pulledScopes()).toContain('s2')
+      mark()
+      await runRound(ctx, [s1])
+      expect(pulledScopes()).toEqual(['s1'])
+      notes.put({ _id: 'b', owner: 'u1', scope: 's2', n: 2 })
+      mark()
+      await runRound(ctx, [s1])
+      expect(pulledScopes()).toEqual(['s1', 's2'])
+    })
+
+    it('a guest stream that answers an error leaves no round error and is tried again next round', async () => {
+      const { notes, ctx, transport, pulledScopes, mark } = await shared()
+      notes.remove('a')
+      ctx.transport = {
+        pull: async (req) => {
+          const response = await transport.pull(req)
+          return { ...response, streams: response.streams.map((s, i) => (req.streams[i].scope === 's2' ? { ...s, changes: [], error: { code: 'internal', message: 'boom' } } : s)) }
+        },
+      }
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(pulledScopes()).toEqual(['s1', 's2'])
+      expect(await ids(ctx.db)).toEqual(['a']) // still in doubt
+      expect((await readStreams(ctx.db, [s2]))[0].doubtsChecked).toBeUndefined()
+
+      // A guest pull that throws (or times out) does not reject the round either.
+      ctx.transport = {
+        pull: async (req) => {
+          const response = await transport.pull(req)
+          if (req.streams.some((s) => s.scope === 's2')) throw new Error('network')
+          return response
+        },
+      }
+      mark()
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(pulledScopes()).toEqual(['s1', 's2'])
+      expect((await readStreams(ctx.db, [s2]))[0].doubtsChecked).toBeUndefined()
+
+      ctx.transport = transport
+      mark()
+      await runRound(ctx, [s1])
+      expect(pulledScopes()).toEqual(['s1', 's2'])
+      expect(await ids(ctx.db)).toEqual([])
+    })
+
+    it('25 doubted streams: 20 are pulled this round, 5 the next', async () => {
+      const { make } = setup()
+      const ctx = await make()
+      ctx.now = () => T
+      const guests = Array.from({ length: 25 }, (_, i) => key(`g${i}`))
+      await claimStreams(ctx.db, guests, 'other', { now: T, lease: ctx.scopeLease })
+      for (const [i, g] of guests.entries()) await ctx.db.table('_streams').update(`notes|${g.scope}`, { doubts: true, lastPulledAt: 100 - i, checkpoint: i })
+      const calls: PullRequest[] = []
+      ctx.transport = {
+        pull: async (req) => {
+          calls.push(req)
+          return { ackedThrough: 0, streams: req.streams.map((s) => ({ changes: [], checkpoint: s.checkpoint, hasMore: false })) }
+        },
+      }
+      await runRound(ctx, [s1])
+      const pulled = calls.flatMap((c) => c.streams.map((s) => s.scope)).filter((s) => s !== 's1')
+      expect(pulled).toEqual(guests.slice(5).reverse().map((g) => g.scope))
+      calls.length = 0
+      await runRound(ctx, [s1])
+      const next = calls.flatMap((c) => c.streams.map((s) => s.scope)).filter((s) => s !== 's1')
+      expect(next).toEqual(guests.slice(0, 5).reverse().map((g) => g.scope))
+      calls.length = 0
+      await runRound(ctx, [s1])
+      expect(calls.flatMap((c) => c.streams.map((s) => s.scope))).toEqual(['s1'])
+    })
+
+    it('a guest stream answered with a reset is pulled from null and swept', async () => {
+      const { notes, ctx, transport, pulledStreams } = await shared({ extra: [{ _id: 'z', owner: 'u1', scope: 's2', n: 1 }] })
+      expect(await ids(ctx.db)).toEqual(['a', 'z'])
+      notes.put({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      notes.removeSilently('z')
+      let resetSent = false
+      ctx.transport = {
+        pull: async (req) => {
+          const response = await transport.pull(req)
+          return {
+            ...response,
+            streams: response.streams.map((s, i) => {
+              if (req.streams[i].scope !== 's2' || resetSent) return s
+              resetSent = true
+              return { changes: [], checkpoint: null, hasMore: true, reset: true }
+            }),
+          }
+        },
+      }
+      await runRound(ctx, [s1])
+      const s2Checkpoints = pulledStreams().filter((s) => s.scope === 's2').map((s) => s.checkpoint)
+      expect(s2Checkpoints).toHaveLength(2)
+      expect(s2Checkpoints[0]).not.toBeNull()
+      expect(s2Checkpoints[1]).toBeNull()
+      expect(await ids(ctx.db)).toEqual(['a'])
+      expect((await readStreams(ctx.db, [s2]))[0]).toMatchObject({ gen: 1, sweepPending: false, doubtsChecked: true, leases: { other: T } })
+    })
+
+    it('guests are skipped when the round stopped early (closed, or more: true)', async () => {
+      const { notes, ctx, transport, pulledScopes, mark, close } = await shared()
+      notes.remove('a')
+      let n = 0
+      ctx.transport = {
+        pull: async (req) => ({
+          ackedThrough: 0,
+          streams: req.streams.map((s) => {
+            if (s.scope !== 's1') return { changes: [], checkpoint: s.checkpoint, hasMore: false }
+            n++
+            if (n === 1) return { changes: [{ id: 'a', deleted: true }], checkpoint: 'x', hasMore: true }
+            return { changes: [{ id: `d${n}`, doc: { _id: `d${n}` } }], checkpoint: n, hasMore: true }
+          }),
+        }),
+      }
+      expect(await runRound(ctx, [s1])).toMatchObject({ more: true })
+      expect(n).toBe(1000)
+      expect(await ids(ctx.db)).toContain('a') // in doubt, s2 not pulled
+      expect((await readStreams(ctx.db, [s2]))[0].doubts).toBe(true)
+
+      ctx.transport = { pull: async (req) => (close(), transport.pull(req)) }
+      mark()
+      expect(await runRound(ctx, [s1])).toEqual({ errors: [] })
+      expect(pulledScopes()).toEqual(['s1'])
+    })
   })
 })

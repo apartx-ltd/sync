@@ -3,7 +3,7 @@ import type Dexie from 'dexie'
 import { defineCollection } from '../src/define'
 import { openDatabase } from '../src/db'
 import type { StreamKey, StreamResponse } from '../src/protocol'
-import { applyResponse, claimStreams, dropMembers, markReset, memberIds, readStreams, releaseLeases, streamId, sweepLapsed, touchDigest } from '../src/replication/store'
+import { applyResponse, claimStreams, doubtedStreams, dropMembers, markDoubtsChecked, markReset, memberIds, readStreams, releaseLeases, streamId, sweepLapsed, touchDigest } from '../src/replication/store'
 
 let counter = 0
 const defs = [
@@ -243,6 +243,47 @@ describe('store', () => {
     await releaseLeases(db, 'tab')
     await releaseLeases(db, 'other')
     expect((await readStreams(db, [s1, s2])).map((s) => s.leases)).toEqual([{}, {}])
+  })
+
+  it('doubtedStreams lists live, clean, unchecked doubted streams of known tables, least recently pulled first, up to max', async () => {
+    const db = await open()
+    const k = (scope: string): StreamKey => ({ collection: 'notes', scope })
+    const scopes = ['old', 'mid', 'new', 'mine', 'dirty', 'checked', 'lapsed', 'calm', 'never']
+    await live(db, scopes.map(k), 'other')
+    await db.table('_streams').put({ ...(await db.table('_streams').get('notes|lapsed')), leases: { other: T - LEASE } })
+    const patch = (scope: string, p: Record<string, unknown>) => db.table('_streams').update(`notes|${scope}`, p)
+    await patch('old', { doubts: true, lastPulledAt: 1 })
+    await patch('mid', { doubts: true, lastPulledAt: 2 })
+    await patch('new', { doubts: true, lastPulledAt: 3 })
+    await patch('never', { doubts: true, lastPulledAt: null })
+    await patch('mine', { doubts: true, lastPulledAt: 0 })
+    await patch('dirty', { doubts: true, dirty: true, lastPulledAt: 0 })
+    await patch('checked', { doubts: true, doubtsChecked: true, lastPulledAt: 0 })
+    await patch('lapsed', { doubts: true, lastPulledAt: 0 })
+    await db.table('_streams').put({ key: 'gone|x', collection: 'gone', scope: 'x', checkpoint: null, gen: 0, sweepPending: false, lastPulledAt: 0, lastDigestAt: null, leases: { other: T }, doubts: true })
+    expect(await doubtedStreams(db, clock, [k('mine')], 10)).toEqual([k('never'), k('old'), k('mid'), k('new')])
+    expect(await doubtedStreams(db, clock, [k('mine')], 2)).toEqual([k('never'), k('old')])
+    await markDoubtsChecked(db, [k('old'), k('calm')])
+    expect(await doubtedStreams(db, clock, [], 10)).toEqual([k('never'), k('mine'), k('mid'), k('new')])
+    const [old, calm] = await readStreams(db, [k('old'), k('calm')])
+    expect(old.doubtsChecked).toBe(true)
+    expect(calm.doubtsChecked).toBeUndefined() // no doubt to check
+  })
+
+  it('a new doubt clears doubtsChecked; sweepLapsed clears it along with doubts', async () => {
+    const db = await open()
+    await live(db, [s1, s2])
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a'), doc('b')]) }, { key: s2, gen: 0, response: resp([doc('a'), doc('b')]) }], defs, clock)
+    await dropMembers(db, s2, ['a'], clock)
+    await markDoubtsChecked(db, [s1])
+    expect((await readStreams(db, [s1]))[0]).toMatchObject({ doubts: true, doubtsChecked: true })
+    await dropMembers(db, s2, ['b'], clock)
+    expect((await readStreams(db, [s1]))[0].doubtsChecked).toBeUndefined()
+    await markDoubtsChecked(db, [s1])
+    await sweepLapsed(db, later)
+    const [one] = await readStreams(db, [s1])
+    expect(one.doubts).toBeUndefined()
+    expect(one.doubtsChecked).toBeUndefined()
   })
 
   it('markReset and touchDigest update the stream row', async () => {

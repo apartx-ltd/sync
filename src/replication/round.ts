@@ -4,7 +4,17 @@ import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
 import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
 import { rebase, type OutboxRow, type WriteDeps } from '../write/overlay'
-import { ackedLimit, applyResponse, claimStreams, liveAcked, readStreams, sweepLapsed, type StreamState } from './store'
+import {
+  ackedLimit,
+  applyResponse,
+  claimStreams,
+  doubtedStreams,
+  liveAcked,
+  markDoubtsChecked,
+  readStreams,
+  sweepLapsed,
+  type StreamState,
+} from './store'
 
 export interface RoundContext {
   db: Dexie
@@ -37,7 +47,8 @@ const MAX_REQUESTS = 1000
  * doubted docs of streams whose leases lapsed. With no streams but sent mutations queued, it sends one
  * pull without streams to learn `ackedThrough`, so those mutations still leave the queue.
  * Applied pages stay applied when the transport fails; the failure is rethrown. Once `isClosed()` is
- * true the round stops without writing. With `reconcileAfter`, one drained stream (ripe suspects
+ * true the round stops without writing. Once its own streams drained, the round pulls doubted streams of
+ * other tabs as a guest (see `pullGuests`). With `reconcileAfter`, one drained stream (ripe suspects
  * first, then the stalest digest) is then reconciled, still under the lock, so local state matches
  * the server as of its checkpoint. A round stops after 1000 requests: `more` is then true, and the
  * next round continues from the stored checkpoints.
@@ -49,7 +60,6 @@ export function runRound(
   return withLock(`apartx-sync:${ctx.db.name}:round`, async () => {
     const errors: RoundError[] = []
     const drained: StreamKey[] = []
-    let pending = keys
     let requests = 0
     let movedAt = 0
     /** The ack of the pull without streams (no stream to pull, sent mutations queued). */
@@ -67,61 +77,74 @@ export function runRound(
       ackedThrough = response.ackedThrough
       answered = true
     }
-    while (pending.length > 0) {
-      const empty: StreamKey[] = []
-      const fed: StreamKey[] = []
-      for (let i = 0; i < pending.length; i += ctx.maxStreamsPerRequest) {
-        if (ctx.isClosed()) return { errors }
-        const batch = pending.slice(i, i + ctx.maxStreamsPerRequest)
-        const states = await readStreams(ctx.db, batch)
-        if (ctx.isClosed()) return { errors }
-        if (++requests > MAX_REQUESTS) {
-          // No checkpoint moved in the last hundred requests: the server is looping. Otherwise this is
-          // just a big backlog; the pages are applied, and the caller runs another round to go on from here.
-          if (requests - movedAt > 100) throw new SyncError('bad_request', 'pull round did not converge')
-          return { errors, more: true }
-        }
-        const response = await timed(
-          ctx.transport.pull({
-            clientId: ctx.clientId,
-            limit: ctx.limit,
-            streams: states.map((s) => ({ collection: s.collection, scope: s.scope, checkpoint: s.checkpoint })),
-          }),
-          ctx.requestTimeout,
-        )
-        if (ctx.isClosed()) return { errors }
-        if (response.streams.length !== batch.length) {
-          throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
-        }
-        answered = true
-        // The page holds the effect of every mutation of this client up to its ack and of none above it: the
-        // server answers `busy` while one runs (or keeps finishing) and re-reads when one finished during the query. A stream that
-        // drains here holds them all, up to `ackCap` when it paged on from an earlier read (a lagged source).
-        await applyResponse(
-          ctx.db,
-          batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
-          ctx.defs,
-          { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough: response.ackedThrough },
-          ctx.write,
-        )
-        batch.forEach((key, j) => {
-          const stream = response.streams[j]
-          if (stream.error) {
-            errors.push({ key, code: stream.error.code, message: stream.error.message })
-            return
+    /**
+     * Pages `streams` until none has more, on the round's shared request budget: per-stream errors go to
+     * `failed`, drained streams to `done`. Returns 'closed' once `isClosed()` (nothing written after it),
+     * 'more' when the budget ran out on a backlog; throws on a transport failure or a looping server.
+     */
+    const pullAll = async (streams: StreamKey[], failed: RoundError[], done: StreamKey[]): Promise<'closed' | 'more' | undefined> => {
+      let pending = streams
+      while (pending.length > 0) {
+        const empty: StreamKey[] = []
+        const fed: StreamKey[] = []
+        for (let i = 0; i < pending.length; i += ctx.maxStreamsPerRequest) {
+          if (ctx.isClosed()) return 'closed'
+          const batch = pending.slice(i, i + ctx.maxStreamsPerRequest)
+          const states = await readStreams(ctx.db, batch)
+          if (ctx.isClosed()) return 'closed'
+          if (++requests > MAX_REQUESTS) {
+            // No checkpoint moved in the last hundred requests: the server is looping. Otherwise this is
+            // just a big backlog; the pages are applied, and the caller runs another round to go on from here.
+            if (requests - movedAt > 100) throw new SyncError('bad_request', 'pull round did not converge')
+            return 'more'
           }
-          if (!stream.hasMore) {
-            drained.push(key)
-            return
+          const response = await timed(
+            ctx.transport.pull({
+              clientId: ctx.clientId,
+              limit: ctx.limit,
+              streams: states.map((s) => ({ collection: s.collection, scope: s.scope, checkpoint: s.checkpoint })),
+            }),
+            ctx.requestTimeout,
+          )
+          if (ctx.isClosed()) return 'closed'
+          if (response.streams.length !== batch.length) {
+            throw new SyncError('bad_request', `expected ${batch.length} streams in the response, got ${response.streams.length}`)
           }
-          if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) movedAt = requests
-          if (stream.changes.length === 0) empty.push(key)
-          if (stream.changes.length > 0) fed.push(key)
-        })
+          answered = true
+          // The page holds the effect of every mutation of this client up to its ack and of none above it: the
+          // server answers `busy` while one runs (or keeps finishing) and re-reads when one finished during the query. A stream that
+          // drains here holds them all, up to `ackCap` when it paged on from an earlier read (a lagged source).
+          await applyResponse(
+            ctx.db,
+            batch.map((key, j) => ({ key, response: response.streams[j], gen: states[j].gen })),
+            ctx.defs,
+            { now: ctx.now(), lease: ctx.scopeLease, tabId: ctx.tabId, ackedThrough: response.ackedThrough },
+            ctx.write,
+          )
+          batch.forEach((key, j) => {
+            const stream = response.streams[j]
+            if (stream.error) {
+              failed.push({ key, code: stream.error.code, message: stream.error.message })
+              return
+            }
+            if (!stream.hasMore) {
+              done.push(key)
+              return
+            }
+            if (JSON.stringify(stream.checkpoint) !== JSON.stringify(states[j].checkpoint)) movedAt = requests
+            if (stream.changes.length === 0) empty.push(key)
+            if (stream.changes.length > 0) fed.push(key)
+          })
+        }
+        // Streams that got nothing (the server ran out of budget before them) go first next time.
+        pending = [...empty, ...fed]
       }
-      // Streams that got nothing (the server ran out of budget before them) go first next time.
-      pending = [...empty, ...fed]
+      return undefined
     }
+    const stop = await pullAll(keys, errors, drained)
+    if (stop === 'closed') return { errors }
+    if (stop === 'more') return { errors, more: true }
+    await pullGuests(ctx, keys, pullAll)
     if (ctx.isClosed()) return { errors }
     // The round drained: acknowledged mutations leave the queue once every live stream caught up with them;
     // with no live stream, the ack of the pull without streams.
@@ -138,6 +161,34 @@ export function runRound(
     const result = await reconcileStalest(ctx, drained, ctx.reconcileAfter)
     return { errors, reset: result === 'reset' }
   })
+}
+
+/** At most this many streams are pulled as a guest in one round; the rest wait for the next. */
+const MAX_GUESTS = 20
+
+type PullAll = (streams: StreamKey[], failed: RoundError[], done: StreamKey[]) => Promise<'closed' | 'more' | undefined>
+
+/**
+ * Guest pulls: streams another tab leases that got a doubt (a doc this tab saw leave also sits there)
+ * are drained once from their stored checkpoint, without taking a lease, so the doubt resolves in this
+ * round: a delivered `deleted` drops the membership, a delivered doc lifts the doubt. A stream that
+ * drained is marked checked and not pulled as a guest again until a new doubt. Failures of a guest
+ * (its error, a transport failure, the budget running out) are left for the next round: they neither
+ * reject the round nor appear among its errors.
+ */
+async function pullGuests(ctx: RoundContext, own: StreamKey[], pullAll: PullAll): Promise<void> {
+  const known = new Set(ctx.defs.map((d) => d.name))
+  const clock = { now: ctx.now(), lease: ctx.scopeLease }
+  const guests = (await doubtedStreams(ctx.db, clock, own, MAX_GUESTS)).filter((key) => known.has(key.collection))
+  if (guests.length === 0) return
+  const done: StreamKey[] = []
+  try {
+    await pullAll(guests, [], done)
+  } catch {
+    // Left for the next round, like a guest's own error.
+  }
+  if (ctx.isClosed() || done.length === 0) return
+  await markDoubtsChecked(ctx.db, done)
 }
 
 const oldest = (states: StreamState[], at: (s: StreamState) => number): StreamState | undefined =>

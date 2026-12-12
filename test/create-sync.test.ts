@@ -359,8 +359,50 @@ describe('createSync', () => {
     await second.close()
   })
 
-  it('a scope of an abandoned session stops pinning docs once its lease lapses, and then re-syncs fully', async () => {
-    const { notes, transport, clock, tab } = setup()
+  it('a doc deleted on the server leaves at once though an abandoned session still leases its old scope', async () => {
+    const { notes, transport, tab } = setup()
+    const name = uniqueName()
+    notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
+    const first = tab(name)
+    first.scopes('notes').set(['march'])
+    await first.pull() // never closed during the test: its lease on march stays until it lapses
+
+    const second = tab(name)
+    second.scopes('notes').set(['december'])
+    notes.put({ _id: 'x', owner: 'u1', scope: 'december', n: 1 })
+    await second.pull()
+    notes.remove('x')
+    const before = transport.calls.length
+    await second.pull()
+    // december reports x gone; march, leased by the first session, is pulled as a guest and reports it too.
+    expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual([])
+    expect(transport.calls.slice(before).flatMap((c) => c.streams.map((s) => s.scope))).toContain('march')
+    const march = (await streamRows(name))['notes|march']
+    expect(march.dirty).toBeFalsy()
+    expect(Object.keys(march.leases ?? {})).toHaveLength(1) // the guest took no lease
+
+    second.scopes('notes').set(['march', 'december'])
+    const next = transport.calls.length
+    await second.pull()
+    expect(checkpointOf(transport.calls[next], 'march')).not.toBeNull()
+    await first.close()
+    await second.close()
+  })
+
+  it('a scope whose source sends no removals stops pinning docs once the abandoned lease lapses, and then re-syncs fully', async () => {
+    const { notes, transport, clock } = setup()
+    // march's source journals no removals: a guest pull cannot settle the doubt.
+    const silent: Transport = {
+      ...transport,
+      pull: async (req) => {
+        const response = await transport.pull(req)
+        const streams = response.streams.map((s, i) =>
+          req.streams[i].scope === 'march' ? { ...s, changes: s.changes.filter((c) => 'doc' in c) } : s,
+        )
+        return { ...response, streams }
+      },
+    }
+    const tab = (name: string) => createSync({ name, collections, transport: silent, engine: mingoEngine(), autoStart: false, now: () => clock.now })
     const name = uniqueName()
     notes.put({ _id: 'x', owner: 'u1', scope: 'march', n: 1 })
     const first = tab(name)
@@ -373,8 +415,11 @@ describe('createSync', () => {
     await second.pull()
     notes.remove('x')
     await second.pull()
-    // march may still be shown by the first session: x is kept, in doubt.
+    // march may still be shown by the first session: x is kept, in doubt, and march is checked once.
     expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual(['x'])
+    const checked = transport.calls.length
+    await second.pull()
+    expect(transport.calls.slice(checked).flatMap((c) => c.streams.map((s) => s.scope))).not.toContain('march')
     clock.now += LEASE + 1
     await second.pull()
     expect(ids(await second.collections.notes.find({}).fetchAsync())).toEqual([])
@@ -408,13 +453,13 @@ describe('createSync', () => {
     notes.remove('x')
     await b.pull()
     expect(ids(await a.collections.notes.find({ scope: 'march' }).fetchAsync())).toEqual(['y'])
-    expect(ids(await b.collections.notes.find({}).fetchAsync())).toEqual(['x', 'y']) // x is in doubt, not gone
+    // B pulls march, which A leases, as a guest: it reports x gone in the same round.
+    expect(ids(await b.collections.notes.find({}).fetchAsync())).toEqual(['y'])
 
     const before = transport.calls.length
     await a.pull()
     expect(checkpointOf(transport.calls[before], 'march')).not.toBeNull()
     expect((await streamRows(name))['notes|march'].gen).toBe(gen)
-    // march, still active in A, reports x gone itself.
     expect(ids(await a.collections.notes.find({}).fetchAsync())).toEqual(['y'])
     expect(ids(await a.collections.notes.find({ scope: 'march' }).fetchAsync())).toEqual(['y'])
     await a.close()

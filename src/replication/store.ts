@@ -18,6 +18,11 @@ export type StreamState = StreamKey & {
   dirty?: boolean
   /** Some membership of the stream may be in doubt: checked once the stream is no longer live. */
   doubts?: boolean
+  /**
+   * A guest pull (by a tab that does not lease the stream) drained it since its last new doubt: it is not
+   * pulled as a guest again until another doubt arrives. Cleared with `doubts` and by each new doubt.
+   */
+  doubtsChecked?: boolean
   /** The `ackedThrough` of the page that last drained the stream: its docs include every mutation up to it. */
   acked?: number
 }
@@ -158,7 +163,11 @@ async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: strin
   }
   const doubted = others.filter((_, i) => !ownedBy(owners[i], clock))
   await db.table('_members').bulkPut(doubted.map((m) => ({ ...m, doubt: true })))
-  for (const m of doubted) rows.row(memberKey(m)).doubts = true
+  for (const m of doubted) {
+    const row = rows.row(memberKey(m))
+    row.doubts = true
+    delete row.doubtsChecked
+  }
 }
 
 export async function dropMembers(
@@ -277,9 +286,35 @@ export async function sweepLapsed(db: Dexie, clock: Clock, deps?: WriteDeps): Pr
       const doubted = (await memberRange(db, row).filter((m) => !!m.doubt).toArray()) as MemberRow[]
       for (const m of doubted) await settle(db, rows, m, clock)
       delete row.doubts
+      delete row.doubtsChecked
     }
     await rows.flush()
   }, truthOptions(db, clock))
+}
+
+/**
+ * Streams to pull as a guest: doubted, not checked since the last doubt, live (another tab leases them),
+ * clean, not in `exclude` and of a known table; the one pulled longest ago first, at most `max`.
+ */
+export async function doubtedStreams(db: Dexie, clock: Clock, exclude: StreamKey[], max: number): Promise<StreamKey[]> {
+  const tables = new Set(db.tables.map((t) => t.name))
+  const skip = new Set(exclude.map(streamId))
+  const all = (await db.table('_streams').toArray()) as StreamRow[]
+  return all
+    .filter((row) => row.doubts && !row.doubtsChecked && !row.dirty && isLive(row, clock) && !skip.has(row.key) && tables.has(row.collection))
+    .sort((a, b) => (a.lastPulledAt ?? -1) - (b.lastPulledAt ?? -1))
+    .slice(0, max)
+    .map((row) => ({ collection: row.collection, scope: row.scope }))
+}
+
+/** Records that a guest pull drained these streams: their current doubts were checked. */
+export async function markDoubtsChecked(db: Dexie, keys: StreamKey[]): Promise<void> {
+  await db.transaction('rw', '_streams', async () => {
+    const rows = (await db.table('_streams').bulkGet(keys.map(streamId))) as (StreamRow | undefined)[]
+    const doubted = rows.filter((row): row is StreamRow => !!row?.doubts)
+    for (const row of doubted) row.doubtsChecked = true
+    await db.table('_streams').bulkPut(doubted)
+  })
 }
 
 async function settle(db: Dexie, rows: StreamRows, doubted: MemberRow, clock: Clock): Promise<void> {
