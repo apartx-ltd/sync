@@ -358,6 +358,145 @@ describe('tracked', () => {
     expect((await collection.find().toArray()).map((d) => d._id)).toEqual(['b'])
   })
 
+  describe('batches', () => {
+    const seed = (n: number, extra: Record<string, unknown> = { scope: 'p1' }) =>
+      Array.from({ length: n }, (_, i) => ({ _id: `d${i}` as any, kind: 'k', ...extra }))
+
+    /** Counts driver calls and records their selectors and result sizes. */
+    function counting(collection: any, hook?: (method: string) => Promise<void>) {
+      const calls = { deleteMany: [] as any[], updateMany: [] as any[], findSizes: [] as number[] }
+      const proxy = new Proxy(collection, {
+        get(c, key) {
+          if (key === 'deleteMany' || key === 'updateMany') {
+            return async (...args: any[]) => {
+              await hook?.(key)
+              calls[key].push(args[0])
+              return (c as any)[key](...args)
+            }
+          }
+          if (key === 'find') {
+            return (...args: any[]) => {
+              const cursor = (c as any).find(...args)
+              const toArray = cursor.toArray.bind(cursor)
+              cursor.toArray = async () => {
+                const docs = await toArray()
+                calls.findSizes.push(docs.length)
+                return docs
+              }
+              return cursor
+            }
+          }
+          return Reflect.get(c, key)
+        },
+      })
+      return { proxy, calls }
+    }
+    const idsOf = (selector: any): unknown[] => selector.$and[0]._id.$in
+
+    it('deleteMany deletes in batches and logs every doc', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(5))
+      const { proxy, calls } = counting(collection)
+      const w = tracked({ options: { ...target.options, collection: proxy } })
+      expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
+      expect(await collection.countDocuments()).toBe(0)
+      expect(await log(db)).toHaveLength(5)
+      expect(calls.deleteMany).toHaveLength(3)
+      for (const s of calls.deleteMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      expect(Math.max(...calls.findSizes)).toBeLessThanOrEqual(2)
+    })
+
+    it('deleteMany signals once per batch', async () => {
+      const { collection, target } = setup()
+      await collection.insertMany(seed(5))
+      const calls: string[][] = []
+      const w = tracked(target, { signal: (k) => calls.push([...k]) })
+      await w.deleteMany({ kind: 'k' }, { batch: 2 })
+      expect(calls).toEqual([['p1'], ['p1'], ['p1']])
+    })
+
+    it('deleteMany rejects when logging a batch fails; a re-run finishes', async () => {
+      const { db, collection, target, removals } = setup()
+      await collection.insertMany(seed(5))
+      let n = 0
+      const failing = { ...removals, record: async (...a: Parameters<typeof removals.record>) => {
+        if (++n === 2) throw new Error('log down')
+        return removals.record(...a)
+      } } as typeof removals
+      const w = tracked({ options: { ...target.options, removals: failing } })
+      await expect(w.deleteMany({ kind: 'k' }, { batch: 2 })).rejects.toThrow('log down')
+      expect(await collection.countDocuments()).toBe(1)
+      expect(await log(db)).toHaveLength(2)
+      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(1)
+      expect(await collection.countDocuments()).toBe(0)
+    })
+
+    it('deleteMany removes a doc that starts matching during the run', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(4))
+      let inserted = false
+      const { proxy } = counting(collection, async (method) => {
+        if (method !== 'deleteMany' || inserted) return
+        inserted = true
+        await collection.insertOne({ _id: 'late' as any, kind: 'k', scope: 'p1' })
+      })
+      const w = tracked({ options: { ...target.options, collection: proxy } })
+      expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
+      expect(await collection.countDocuments()).toBe(0)
+      expect(await log(db)).toHaveLength(5)
+    })
+
+    it('deleteMany deletes docs without an access value and does not log them', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(3, {}))
+      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
+      expect(await collection.countDocuments()).toBe(0)
+      expect(await log(db)).toHaveLength(0)
+    })
+
+    it('deleteMany without removals or without an access field still deletes in batches', async () => {
+      for (const over of [{ removals: undefined }, { accessField: undefined }]) {
+        const { db, collection, target } = setup(over)
+        await collection.insertMany(seed(5))
+        expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
+        expect(await collection.countDocuments()).toBe(0)
+        expect(await db.collection('sync-removals').countDocuments()).toBe(0)
+      }
+    })
+
+    it('updateMany writes in batches and logs every move', async () => {
+      const { db, collection, target } = setup()
+      await collection.insertMany(seed(5))
+      const { proxy, calls } = counting(collection)
+      const signals: string[][] = []
+      const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
+      expect(await w.updateMany({}, { $set: { scope: 'p2' } }, { batch: 2 })).toBe(5)
+      expect(calls.updateMany).toHaveLength(3)
+      for (const s of calls.updateMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      const entries = await log(db)
+      expect(entries).toHaveLength(5)
+      expect(entries.every((d) => d.access === 'p1')).toBe(true)
+      expect(signals).toHaveLength(3)
+    })
+
+    it('updateMany applies a non-idempotent update once per doc', async () => {
+      const { collection, target } = setup()
+      await collection.insertMany(seed(5, { scope: 'p1', n: 0 }))
+      expect(await tracked(target).updateMany({ n: { $gte: 0 } }, { $inc: { n: 1 } }, { batch: 2 })).toBe(5)
+      expect((await collection.find().toArray()).map((d) => d.n)).toEqual([1, 1, 1, 1, 1])
+    })
+
+    it('batch must be an integer >= 1', async () => {
+      const { collection, target } = setup()
+      await collection.insertMany(seed(2))
+      const w = tracked(target)
+      await expect(w.deleteMany({}, { batch: 0 })).rejects.toThrow('batch must be an integer >= 1')
+      await expect(w.updateMany({}, { $set: { a: 1 } }, { batch: 1.5 })).rejects.toThrow('batch must be an integer >= 1')
+      expect(await collection.countDocuments()).toBe(2)
+      expect(await collection.countDocuments({ a: 1 })).toBe(0)
+    })
+  })
+
   it('detects a change of a Date-valued membership field, not an equal new Date', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
