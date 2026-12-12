@@ -556,7 +556,9 @@ await col.updateMany(filter, hooks.update({ $set: { pinned } }))
 const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
 await hooks.updated(before, after) // logs moves out of an access key or membership, signals
 
-// delete: in batches — read the projection, delete, then log
+// delete: in batches — read the projection, delete, then log.
+// Assumes no concurrent writer moves a doc out of the filter between find and delete: such a doc survives
+// but is logged as removed. `tracked()` re-checks the survivors when the deleted count falls short.
 for (;;) {
   const gone = await col.find(filter, { projection: hooks.projection }).limit(1000).toArray()
   if (gone.length === 0) break
@@ -569,11 +571,17 @@ for (;;) {
 
   Bulk writes through `tracked()` work in batches of `{ batch }` docs (default 1000):
 
-  - `deleteMany` holds one batch in memory (the projections of its docs), deletes it, logs its removals and
-    signals, then reads the next. `updateMany` holds the projections of all matching docs (before and after
-    the write), and writes them in chunks of `batch`.
+  - `deleteMany` reads the filter through one cursor and holds one batch in memory (the projections of its
+    docs): it deletes the batch, logs its removals and signals, then takes the next. When the cursor is done it
+    reads the filter again until it is empty, so a doc that started matching during the run is deleted too.
+    `updateMany` holds the projections of all matching docs from before the write, plus one chunk read after
+    it, and writes them in chunks of `batch`.
+  - A batch's ids go in one `$in`, so keep `batch` in the thousands: a value of hundreds of thousands hits
+    the 16 MB BSON document limit.
   - A failure midway leaves the batches already done done, with their removals logged and signalled. A re-run
-    of `deleteMany` with the same filter finishes the rest.
+    of `deleteMany` with the same filter finishes the rest. If logging a batch's removals is what failed, that
+    batch stays deleted without events (at most `batch` docs): only reconciliation repairs those clients, and
+    a re-run does not restore the events.
   - Run bulk cleanups through the wrapper, not around it: a `deleteMany` straight on the collection removes
     docs with no removal event, and only reconciliation (`resync`) repairs the clients.
 
