@@ -108,7 +108,13 @@ export function rpc(port: Port): Rpc {
     if (closed || !isWire(raw)) return
     if (raw.t === 'call') void answer(raw)
     else if (raw.t === 'evt') {
-      for (const cb of [...(listeners.get(raw.event) ?? [])]) cb(raw.payload)
+      for (const cb of [...(listeners.get(raw.event) ?? [])]) {
+        try {
+          cb(raw.payload)
+        } catch {
+          /* one listener's failure must not reach the others */
+        }
+      }
     } else {
       const p = pending.get(raw.id)
       if (!p) return // late or unknown answer

@@ -70,15 +70,38 @@ describe('rpc over memoryPorts', () => {
   })
 
   it('times out with internal and ignores a late answer', async () => {
-    let drop = true
-    const { a, b } = pair({ fault: (m, from) => (drop && from === 'b' ? 'drop' : 'deliver') })
-    b.serve({ ping: () => 1 })
-    const t0 = Date.now()
-    const e = await a.call('ping', undefined, { timeout: 20 }).catch((e) => e)
+    // Tap side a's inbox: re-deliver every answer once more, so each late reply also arrives twice.
+    const raw = memoryPorts()
+    const ra = rpc(raw.a) as TestRpc
+    const rb = rpc(raw.b) as TestRpc
+    let echoed = 0
+    raw.a.listen((m) => {
+      if ((m as { t?: string }).t === 'ok' && echoed++ === 0) raw.b.post(m)
+    })
+    rb.serve({
+      slow: async () => {
+        await new Promise((r) => setTimeout(r, 40))
+        return 'late'
+      },
+      fast: () => 'fresh',
+    })
+    const e = await ra.call('slow', undefined, { timeout: 10 }).catch((e) => e)
     expect(e.code).toBe('internal')
-    expect(Date.now() - t0).toBeLessThan(100)
-    drop = false
-    expect(await a.call('ping')).toBe(1)
+    await new Promise((r) => setTimeout(r, 80)) // the late reply and its duplicate have arrived
+    expect(echoed).toBe(2) // the original late reply plus the duplicate, both seen by the tap
+    expect(await ra.call('fast')).toBe('fresh')
+  })
+
+  it('a throwing listener does not stop the others', async () => {
+    const { a, b } = pair()
+    const got: number[] = []
+    b.on('ev', () => {
+      throw new Error('bad listener')
+    })
+    b.on('ev', (p) => got.push(p))
+    a.emit('ev', 7)
+    await new Promise((r) => setTimeout(r, 5))
+    expect(got).toEqual([7])
   })
 
   it('kill rejects pending and later calls with closed', async () => {
