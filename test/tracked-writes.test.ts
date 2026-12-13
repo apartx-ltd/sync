@@ -1,0 +1,350 @@
+import { describe, expect, it } from 'vitest'
+import { mongoRemovals } from '../src/server-mongo/removals'
+import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
+import { writeHooks } from '../src/server-mongo/write-hooks'
+import { useMongo } from './support/mongo'
+
+const freshDb = useMongo()
+
+function setup() {
+  const db = freshDb()
+  const removals = mongoRemovals(db, { now: () => 1_000 })
+  const calls = { find: 0 }
+  const real = db.collection('notes')
+  const collection = new Proxy(real, {
+    get(c, key) {
+      if (key === 'find') calls.find++
+      const v = Reflect.get(c, key)
+      return typeof v === 'function' ? v.bind(c) : v
+    },
+  })
+  const target: TrackedTarget = {
+    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, now: () => 5_000 },
+  }
+  const signals: string[][] = []
+  const t = tracked(target, { signal: (k) => signals.push([...k].sort()) })
+  const events = () => db.collection('sync-removals').find({}).toArray()
+  return { t, real, calls, signals, events, target }
+}
+
+describe('tracked replacement', () => {
+  it('replaceOne stamps updatedAt and keeps the _id', async () => {
+    const { t, real } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', title: 'old', extra: 1 })
+    expect(await t.replaceOne({ _id: 'a' as any }, { owner: 'u1', title: 'new' })).toBe(1)
+    expect(await real.findOne({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u1', title: 'new', updatedAt: new Date(5_000) })
+  })
+
+  it('replaceOne without a move reads nothing more and logs nothing', async () => {
+    const { t, real, calls, signals, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a' })
+    calls.find = 0
+    await t.replaceOne({ _id: 'a' as any }, { owner: 'u1', scope: 'a', title: 'x' })
+    expect(calls.find).toBe(0)
+    expect(await events()).toEqual([])
+    expect(signals).toEqual([['u1']])
+  })
+
+  it('replaceOne that changes the access field logs the old value and signals both keys', async () => {
+    const { t, real, signals, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a' })
+    await t.replaceOne({ _id: 'a' as any }, { owner: 'u2', scope: 'a' })
+    const ev = await events()
+    expect(ev).toHaveLength(1)
+    expect(ev[0]).toMatchObject({ id: 'a', access: 'u1' })
+    expect(signals.flat().sort()).toEqual(['u1', 'u2'])
+  })
+
+  it('replaceOne that drops the scope field logs the move', async () => {
+    const { t, real, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a' })
+    await t.replaceOne({ _id: 'a' as any }, { owner: 'u1' })
+    expect(await events()).toHaveLength(1)
+  })
+
+  it('updateOne with a document without operators replaces', async () => {
+    const { t, real, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a', gone: 1 })
+    expect(await t.updateOne({ _id: 'a' as any }, { owner: 'u2', scope: 'a' } as any)).toBe(1)
+    expect(await real.findOne({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u2', scope: 'a', updatedAt: new Date(5_000) })
+    expect(await events()).toHaveLength(1)
+  })
+
+  it('replaceOne returns 0 and writes nothing when no doc matches', async () => {
+    const { t, real, signals } = setup()
+    expect(await t.replaceOne({ _id: 'nope' as any }, { owner: 'u1' })).toBe(0)
+    expect(await real.countDocuments()).toBe(0)
+    expect(signals).toEqual([])
+  })
+
+  it('replace throws on a doc with an operator key', () => {
+    const { target } = setup()
+    const hooks = writeHooks(target)
+    expect(() => hooks.replace({ $set: {} })).toThrow('replacement document required')
+    expect(() => hooks.replace([] as any)).toThrow('replacement document required')
+    expect(() => hooks.update({ title: 'x' })).toThrow('operator update required')
+  })
+})
+
+function spied(real: any) {
+  const calls: Record<string, number> = {}
+  const collection = new Proxy(real, {
+    get(c, key) {
+      if (typeof key === 'string') calls[key] = (calls[key] ?? 0) + 1
+      const v = Reflect.get(c, key)
+      return typeof v === 'function' ? v.bind(c) : v
+    },
+  })
+  const driverCalls = () => Object.entries(calls).filter(([k]) => k !== 'collectionName').reduce((n, [, v]) => n + v, 0)
+  const reads = () => (calls.find ?? 0) + (calls.findOne ?? 0)
+  const reset = () => {
+    for (const k of Object.keys(calls)) delete calls[k]
+  }
+  return { collection, calls, driverCalls, reads, reset }
+}
+
+function setupSpied() {
+  const base = setup()
+  const spy = spied(base.real)
+  const t = tracked({ options: { ...base.target.options, collection: spy.collection } }, { signal: (k) => base.signals.push([...k].sort()) })
+  return { ...base, t, spy }
+}
+
+describe('tracked upsert', () => {
+  it("upsert inserts with a stamped updatedAt and signals the new doc's access key", async () => {
+    const { t, real, signals, events } = setup()
+    expect(await t.updateOne({ _id: 'n1' as any }, { $set: { owner: 'u1', scope: 'a', title: 't' } }, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'n1' as any })).toEqual({ _id: 'n1', owner: 'u1', scope: 'a', title: 't', updatedAt: new Date(5_000) })
+    expect(signals).toEqual([['u1']])
+    expect(await events()).toEqual([])
+  })
+
+  it('upsert on an existing doc behaves as updateOne', async () => {
+    const { t, real, signals, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a' })
+    expect(await t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { upsert: true })).toBe(1)
+    expect(await real.countDocuments()).toBe(1)
+    expect(await real.findOne({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u2', scope: 'a', updatedAt: new Date(5_000) })
+    expect((await events())[0]).toMatchObject({ id: 'a', access: 'u1' })
+    expect(signals.flat().sort()).toEqual(['u1', 'u2'])
+  })
+
+  it('upsert takes the _id from $setOnInsert', async () => {
+    const { t, real, signals } = setup()
+    expect(await t.updateOne({ owner: 'u3', title: 'x' }, { $set: { scope: 'a' }, $setOnInsert: { _id: 'n2', updatedAt: new Date(1) } } as any, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'n2' as any })).toEqual({ _id: 'n2', owner: 'u3', title: 'x', scope: 'a', updatedAt: new Date(5_000) })
+    expect(signals).toEqual([['u3']])
+  })
+
+  it('upsert without a string _id throws before any driver call', async () => {
+    const { t, real, spy } = setupSpied()
+    spy.reset()
+    await expect(t.updateOne({ owner: 'u1' }, { $set: { title: 'x' } }, { upsert: true })).rejects.toMatchObject({
+      code: 'bad_request',
+      message: 'upsert needs a string _id in the filter or in $setOnInsert',
+    })
+    await expect(t.findOneAndUpdate({ owner: 'u1' }, { $set: { title: 'x' } }, { upsert: true })).rejects.toMatchObject({ code: 'bad_request' })
+    expect(spy.driverCalls()).toBe(0)
+    expect(await real.countDocuments()).toBe(0)
+  })
+
+  it('updateMany with upsert throws before any driver call', async () => {
+    const { t, spy } = setupSpied()
+    spy.reset()
+    await expect(t.updateMany({ _id: 'a' as any }, { $set: { title: 'x' } }, { upsert: true } as any)).rejects.toThrow('updateMany: upsert is not supported')
+    expect(spy.driverCalls()).toBe(0)
+  })
+
+  it("replaceOne with upsert inserts and signals the new doc's access key", async () => {
+    const { t, real, signals } = setup()
+    expect(await t.replaceOne({ _id: 'r1' as any }, { owner: 'u1', title: 't' }, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'r1' as any })).toEqual({ _id: 'r1', owner: 'u1', title: 't', updatedAt: new Date(5_000) })
+    expect(signals).toEqual([['u1']])
+    expect(await t.updateOne({ owner: 'u2' }, { _id: 'r2', owner: 'u2' } as any, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'r2' as any })).toMatchObject({ owner: 'u2' })
+    expect(signals).toEqual([['u1'], ['u2']])
+  })
+
+  it('replaceOne with upsert without a string _id throws before any driver call', async () => {
+    const { t, spy } = setupSpied()
+    spy.reset()
+    await expect(t.replaceOne({ owner: 'u1' }, { owner: 'u1' }, { upsert: true })).rejects.toMatchObject({ code: 'bad_request' })
+    expect(spy.driverCalls()).toBe(0)
+  })
+})
+
+describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
+  it('findOneAndUpdate returns the doc before by default and the doc after on request', async () => {
+    const { t, real } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a', title: 'old' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'mid' } })).toEqual({ _id: 'a', owner: 'u1', scope: 'a', title: 'old' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'new' } }, { returnDocument: 'after' })).toEqual({
+      _id: 'a', owner: 'u1', scope: 'a', title: 'new', updatedAt: new Date(5_000),
+    })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after' })).toMatchObject({ owner: 'u2' })
+  })
+
+  it("findOneAndUpdate honours the caller's projection", async () => {
+    const { t, real } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a', title: 'old', body: 'b' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { projection: { title: 1 } })).toEqual({ _id: 'a', title: 'old' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u3' } }, { projection: { title: 1, _id: 0 }, returnDocument: 'after' })).toEqual({ title: 'old' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'x' } }, { projection: { owner: 0, body: 0 } })).toEqual({ _id: 'a', scope: 'a', title: 'old', updatedAt: new Date(5_000) })
+  })
+
+  it('findOneAndUpdate rejects a projection reaching inside a tracked field before any driver call', async () => {
+    const { t, spy } = setupSpied()
+    spy.reset()
+    await expect(t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'x' } }, { projection: { 'scope.x': 1 } })).rejects.toThrow(
+      'the projection must not reach inside the tracked field scope',
+    )
+    expect(spy.driverCalls()).toBe(0)
+  })
+
+  it('findOneAndUpdate that moves the doc logs the move', async () => {
+    const { t, real, signals, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { scope: 'b' } }, { returnDocument: 'after' })).toEqual({
+      _id: 'a', owner: 'u1', scope: 'b', updatedAt: new Date(5_000),
+    })
+    const ev = await events()
+    expect(ev).toHaveLength(1)
+    expect(ev[0]).toMatchObject({ id: 'a', access: 'u1', fields: { owner: 'u1', scope: 'a' } })
+    expect(signals.flat()).toContain('u1')
+  })
+
+  it('findOneAndUpdate makes at most one extra read', async () => {
+    const { t, real, spy } = setupSpied()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a', title: 't' })
+    for (const opts of [{}, { returnDocument: 'after' as const }, { projection: { title: 1 } }, { projection: { title: 1 }, returnDocument: 'after' as const }]) {
+      for (const u of [{ $set: { title: 'x' } }, { $set: { owner: 'u2' } }, { $set: { owner: 'u1' } }]) {
+        spy.reset()
+        await t.findOneAndUpdate({ _id: 'a' as any }, u, opts)
+        expect(spy.reads()).toBeLessThanOrEqual(1)
+      }
+    }
+    spy.reset()
+    await t.findOneAndUpdate({ _id: 'b' as any }, { $set: { owner: 'u5' } }, { upsert: true, returnDocument: 'after' })
+    expect(spy.reads()).toBeLessThanOrEqual(1)
+    spy.reset()
+    await t.findOneAndUpdate({ _id: 'c' as any }, { $set: { owner: 'u6' } }, { upsert: true })
+    expect(spy.reads()).toBeLessThanOrEqual(1)
+  })
+
+  it('findOneAndUpdate with upsert inserts and signals the new key', async () => {
+    const { t, real, signals } = setup()
+    expect(await t.findOneAndUpdate({ _id: 'n' as any }, { $set: { owner: 'u7' } }, { upsert: true })).toBeNull()
+    expect(await t.findOneAndUpdate({ _id: 'm' as any }, { $set: { owner: 'u8' } }, { upsert: true, returnDocument: 'after', projection: { owner: 1 } })).toEqual({ _id: 'm', owner: 'u8' })
+    expect(await real.countDocuments()).toBe(2)
+    expect(signals).toEqual([['u7'], ['u8']])
+  })
+
+  it("findOneAndUpdate with upsert and 'after' that does not move signals the inserted doc's key", async () => {
+    const { t, real, signals, spy } = setupSpied()
+    spy.reset()
+    expect(await t.findOneAndUpdate({ _id: 'p' as any, owner: 'u9' }, { $set: { title: 't' } }, { upsert: true, returnDocument: 'after', projection: { title: 1 } })).toEqual({
+      _id: 'p',
+      title: 't',
+    })
+    expect(spy.reads()).toBe(0)
+    expect(await real.findOne({ _id: 'p' as any })).toEqual({ _id: 'p', owner: 'u9', title: 't', updatedAt: new Date(5_000) })
+    expect(signals).toEqual([['u9']])
+  })
+
+  it('findOneAndUpdate with upsert reads nothing after the insert without an access field', async () => {
+    const { real, target } = setup()
+    const spy = spied(real)
+    const t = tracked({ options: { ...target.options, accessField: undefined, membershipFields: [], collection: spy.collection } })
+    spy.reset()
+    expect(await t.findOneAndUpdate({ _id: 'q' as any }, { $set: { title: 't' } }, { upsert: true })).toBeNull()
+    expect(spy.reads()).toBe(0)
+    expect(await t.findOneAndUpdate({ _id: 'r' as any }, { $set: { title: 't' } }, { upsert: true, returnDocument: 'after' })).toEqual({
+      _id: 'r',
+      title: 't',
+      updatedAt: new Date(5_000),
+    })
+    expect(spy.reads()).toBe(0)
+    expect(await real.countDocuments()).toBe(2)
+  })
+
+  it('a projection of only a truthy _id is inclusion: tracking fields are still read and stripped', async () => {
+    const { t, real, signals, events } = setup()
+    await real.insertMany([
+      { _id: 'a' as any, owner: 'u1', scope: 'a', title: 't' },
+      { _id: 'b' as any, owner: 'u3', scope: 'a', title: 't' },
+    ])
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { projection: { _id: 1 } })).toEqual({ _id: 'a' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'y' } }, { projection: { _id: true }, returnDocument: 'after' })).toEqual({ _id: 'a' })
+    expect(await t.findOneAndDelete({ _id: 'b' as any }, { projection: { _id: 1 } })).toEqual({ _id: 'b' })
+    expect((await events()).map((e) => [e.id, e.access])).toEqual([['a', 'u1'], ['b', 'u3']])
+    expect(signals).toEqual([['u1', 'u2'], ['u2'], ['u3']])
+  })
+
+  it('an expression in the projection is inclusion: tracking fields are still read and stripped', async () => {
+    const { t, real, signals } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 'a', title: 't' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'x' } }, { projection: { label: { $concat: ['$title', '!'] } } })).toEqual({
+      _id: 'a',
+      label: 't!',
+    })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'z' } }, { projection: { tags: { $slice: 1 } } })).toEqual({
+      _id: 'a', owner: 'u1', scope: 'a', title: 'x', updatedAt: new Date(5_000),
+    })
+    expect(signals).toEqual([['u1'], ['u1']])
+  })
+
+  it('findOneAndUpdate returns null and signals nothing when no doc matches', async () => {
+    const { t, real, signals, events } = setup()
+    expect(await t.findOneAndUpdate({ _id: 'nope' as any }, { $set: { title: 'x' } })).toBeNull()
+    expect(await t.findOneAndUpdate({ _id: 'nope' as any }, { $set: { owner: 'x' } }, { returnDocument: 'after' })).toBeNull()
+    expect(await real.countDocuments()).toBe(0)
+    expect(signals).toEqual([])
+    expect(await events()).toEqual([])
+  })
+
+  it('findOneAndDelete returns the whole doc and logs its removal', async () => {
+    const { t, real, signals, events, spy } = setupSpied()
+    await real.insertMany([
+      { _id: 'a' as any, owner: 'u1', scope: 'a', title: 't', body: 'b' },
+      { _id: 'b' as any, owner: 'u2', scope: 'b', title: 't2' },
+    ])
+    spy.reset()
+    expect(await t.findOneAndDelete({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u1', scope: 'a', title: 't', body: 'b' })
+    expect(spy.reads()).toBe(0)
+    expect(await t.findOneAndDelete({ _id: 'b' as any }, { projection: { title: 1, _id: 0 } })).toEqual({ title: 't2' })
+    expect(await t.findOneAndDelete({ _id: 'nope' as any })).toBeNull()
+    expect(await real.countDocuments()).toBe(0)
+    const ev = await events()
+    expect(ev.map((e) => [e.id, e.access])).toEqual([['a', 'u1'], ['b', 'u2']])
+    expect(signals).toEqual([['u1'], ['u2']])
+  })
+
+  it('insertMany stamps every doc and signals each access key once', async () => {
+    const { t, real, signals } = setup()
+    await t.insertMany([
+      { _id: 'a', owner: 'u1', updatedAt: new Date(1) },
+      { _id: 'b', owner: 'u2' },
+      { _id: 'c', owner: 'u1' },
+    ])
+    const docs = await real.find({}).sort({ _id: 1 }).toArray()
+    expect(docs.map((d) => d.updatedAt)).toEqual([new Date(5_000), new Date(5_000), new Date(5_000)])
+    expect(signals).toEqual([['u1', 'u2']])
+  })
+
+  it('insertMany rejects a non-string _id before inserting anything', async () => {
+    const { t, real } = setup()
+    await expect(t.insertMany([{ _id: 'a', owner: 'u1' }, { _id: 1, owner: 'u1' }])).rejects.toMatchObject({ code: 'bad_request' })
+    expect(await real.countDocuments()).toBe(0)
+  })
+})
+
+describe('tracked deleteOne options', () => {
+  it('deleteOne ignores includeResultMetadata: the count and the removal log stay right', async () => {
+    const { t, real, events } = setup()
+    await real.insertOne({ _id: 'a' as any, owner: 'u1' })
+    const opts = { includeResultMetadata: true } as any
+    expect(await t.deleteOne({ _id: 'nope' as any }, opts)).toBe(0)
+    expect(await t.deleteOne({ _id: 'a' as any }, opts)).toBe(1)
+    expect(await events()).toEqual([expect.objectContaining({ id: 'a', access: 'u1' })])
+  })
+})

@@ -29,6 +29,10 @@ describe('sync simulator on MongoDB', () => {
     await expect(runSim({ ...base, seed: 4, steps: 200, faults: faulty, breakage: 'leak-removals' })).rejects.toThrow(/L1 .* never showed this client there/)
   }, timeout)
 
+  it('self-check: a scope move that skips the re-read is caught', async () => {
+    await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'skip-move-read' })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
+  }, timeout)
+
   it('is deterministic for a seed', async () => {
     const o: SimOptions = { ...base, seed: 3, steps: 120, faults: faulty }
     const a = await runSim(o)
@@ -64,7 +68,7 @@ describe('sync simulator on MongoDB', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove']
+    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove', 'replaceWrite', 'upsertWrite', 'findAndUpdateWrite', 'bulkWrite', 'skippedRead']
     // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
     if (scale > 0) floors.push('ackCapped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)

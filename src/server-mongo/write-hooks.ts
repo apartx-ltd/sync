@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { TrackedTarget } from './tracked'
 
@@ -10,13 +11,31 @@ export interface WriteHooks {
   insert(doc: Doc): Doc
   /** The modifier with `updatedAt` added to `$set`. Throws on a replacement or pipeline update. */
   update(modifier: Record<string, unknown>): Record<string, unknown>
+  /** The replacement doc with `updatedAt` stamped (a caller's value is overwritten). Throws on an operator key or an array. */
+  replace(doc: Record<string, unknown>): Record<string, unknown>
+  /**
+   * Whether the modifier can change the access field or a membership field, or holds an operator this
+   * library does not know. `false` means the matched docs cannot leave their access value or scope, so
+   * the re-read after the write can be skipped. Always `false` without an access field.
+   */
+  moves(modifier: Record<string, unknown>): boolean
+  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write); no log. */
+  touched(docs: Doc[]): void
   /** After an insert: signals the doc's access key. */
   inserted(doc: Doc): void
-  /** After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access key or a membership, signals every key touched. */
-  updated(before: Doc[], after: Doc[]): Promise<void>
-  /** After a delete: logs removals, signals. */
-  removed(docs: Doc[]): Promise<void>
+  /**
+   * After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access
+   * key or a membership, signals every key touched. Pass the write's `session` so the log entry joins its transaction.
+   */
+  updated(before: Doc[], after: Doc[], o?: { session?: ClientSession }): Promise<void>
+  /** After a delete: logs removals (in the write's `session`, when given), signals. */
+  removed(docs: Doc[], o?: { session?: ClientSession }): Promise<void>
 }
+
+const KNOWN_OPERATORS = new Set([
+  '$set', '$unset', '$inc', '$mul', '$min', '$max', '$push', '$pull', '$pullAll',
+  '$addToSet', '$pop', '$currentDate', '$bit', '$setOnInsert', '$rename',
+])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
   const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
@@ -35,8 +54,8 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   }
 
   type Entry = { id: string; access: string; fields: Record<string, unknown>; logged: string[] }
-  const log = async (entries: Entry[]) => {
-    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries)
+  const log = async (entries: Entry[], opts: { session?: ClientSession } = {}) => {
+    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries, opts)
   }
 
   /**
@@ -51,8 +70,28 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return { id: String(doc._id), access, fields, logged }
   }
 
+  const watched = new Set(logged)
+  const reaches = (path: string) => watched.has(path.split('.', 1)[0])
+
   return {
     projection,
+
+    moves(modifier) {
+      if (!accessField) return false
+      for (const [op, spec] of Object.entries(modifier)) {
+        if (!KNOWN_OPERATORS.has(op)) return true
+        if (spec === null || typeof spec !== 'object') return true
+        for (const [path, value] of Object.entries(spec)) {
+          if (reaches(path)) return true
+          if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
+        }
+      }
+      return false
+    },
+
+    touched(docs) {
+      emit(docs)
+    },
 
     insert(doc) {
       if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
@@ -67,11 +106,18 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       return { ...modifier, $set: { ...set, [updatedAt]: new Date(now()) } }
     },
 
+    replace(doc) {
+      if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
+        throw new Error('replacement document required')
+      }
+      return { ...doc, [updatedAt]: new Date(now()) }
+    },
+
     inserted(doc) {
       emit([doc])
     },
 
-    async updated(before, after) {
+    async updated(before, after, opts) {
       if (!accessField) return
       // Keyed by the string form: an ObjectId `_id` differs by reference between the two reads.
       const byId = new Map(after.map((d) => [String(d._id), d]))
@@ -87,17 +133,18 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
           moved.push(entryOf(b, access))
         }
       }
-      await log(moved)
+      await log(moved, opts)
       emit(touched)
     },
 
-    async removed(docs) {
+    async removed(docs, opts) {
       if (!accessField) return
       await log(
         docs.flatMap((d) => {
           const access = keyOf(d)
           return access === undefined ? [] : [entryOf(d, access)]
         }),
+        opts,
       )
       emit(docs)
     },

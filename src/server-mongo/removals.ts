@@ -1,4 +1,4 @@
-import { ObjectId, type Db, type Document, type Filter } from 'mongodb'
+import { ObjectId, type ClientSession, type Db, type Document, type Filter } from 'mongodb'
 import { SyncError } from '../protocol'
 import { ACCESS_CHUNK, chunks, mergeSorted, missingHint } from './merge'
 
@@ -18,11 +18,13 @@ export interface Removals {
   /**
    * Failures reject; see `tracked` for what that means for the write. `fields` are the doc's access and
    * membership values before the write (only those it had), which `read` matches a scope against; `logged`
-   * names the fields the writer kept, present on the doc or not.
+   * names the fields the writer kept, present on the doc or not. With `session`, the events are written in it, so
+   * they commit or abort with the write they describe.
    */
   record(
     collection: string,
     entries: { id: string; access: string; fields?: Record<string, unknown>; logged?: string[] }[],
+    o?: { session?: ClientSession },
   ): Promise<void>
   /**
    * Events with `at <= untilMs`, strictly after `after` in (at, _id) order, oldest first.
@@ -66,7 +68,7 @@ export function mongoRemovals(
   return {
     ttlDays,
 
-    async record(collection, entries) {
+    async record(collection, entries, o = {}) {
       if (entries.length === 0) return
       const at = new Date(now())
       await coll.insertMany(
@@ -78,6 +80,7 @@ export function mongoRemovals(
           ...(e.fields ? { fields: e.fields } : {}),
           ...(e.logged ? { logged: e.logged } : {}),
         })),
+        { session: o.session },
       )
     },
 
