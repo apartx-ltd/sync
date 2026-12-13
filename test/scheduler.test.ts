@@ -133,6 +133,26 @@ describe('createScheduler', () => {
     expect(run).toHaveBeenCalledTimes(1)
     s.stop()
   })
+
+  it('without a window (a worker) hears online/offline on the global scope and has no visibility', async () => {
+    const listeners = new Map<string, () => void>()
+    vi.stubGlobal('window', undefined)
+    vi.stubGlobal('document', undefined)
+    vi.stubGlobal('addEventListener', (t: string, cb: () => void) => listeners.set(t, cb))
+    vi.stubGlobal('removeEventListener', (t: string) => listeners.delete(t))
+    const online: boolean[] = []
+    const run = vi.fn(async () => {})
+    const s = createScheduler({ run, pollInterval: 1000, onOnline: (v) => online.push(v) })
+    s.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect([...listeners.keys()].sort()).toEqual(['offline', 'online'])
+    listeners.get('offline')!()
+    listeners.get('online')!()
+    expect(online).toEqual([false, true])
+    expect(run).toHaveBeenCalledTimes(2)
+    s.stop()
+    expect(listeners.size).toBe(0)
+  })
 })
 
 type Task = { _id: string; owner: string; scope: null; n: number }
