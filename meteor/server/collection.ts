@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { Meteor } from 'meteor/meteor'
 import { Mongo, MongoInternals } from 'meteor/mongo'
 import { trackedCollection } from '@apartx/sync/server-mongo'
 import type { PublishRules, Published, WriteHooks } from '@apartx/sync/server-mongo'
@@ -53,6 +54,38 @@ const HOOKED_WRITES = ['insert', 'update', 'remove']
 
 const count = (result: any): number => (typeof result === 'number' ? result : (result?.numberAffected ?? 0))
 
+// The CollectionHooks object of matb33:collection-hooks, when the app has the package.
+const collectionHooks = (): any => (globalThis as any).Package?.['matb33:collection-hooks']?.CollectionHooks
+
+/**
+ * matb33:collection-hooks wraps the driver-level writes under `Mongo.Collection`'s, so its hooks would run
+ * inside the tracked write: a `before.update` that changes the modifier would move docs the write took for
+ * non-moving. Here its hooks run around the tracked writes instead, and the tracked writes run in its direct
+ * mode, which bypasses the inner wrappers (and `before.find` hooks on the tracking reads). `direct` writes go
+ * through the tracked writes, not the untracked ones of `Mongo.Collection.prototype`. The tracked writes are the
+ * instance's prototype's, so a subclass's overrides are honoured. Idempotent: it runs after every extension of
+ * collection-hooks (which rebinds `direct`).
+ */
+function withCollectionHooks(collection: Collection): void {
+  const CollectionHooks = collectionHooks()
+  const self = collection as any
+  if (!CollectionHooks || !self.direct) return
+  const proto = Object.getPrototypeOf(collection)
+  for (const method of DIRECT_WRITES) {
+    if (typeof self.direct[method] !== 'function') continue
+    self.direct[method] = (...args: unknown[]) => CollectionHooks.directOp(() => proto[method].apply(collection, args))
+  }
+  const transform = (doc: unknown) => (d: unknown) => (typeof self._transform === 'function' ? self._transform(d || doc) : d || doc)
+  for (const method of HOOKED_WRITES) {
+    const tracked = proto[`${method}Async`]
+    self[`${method}Async`] = (...args: unknown[]) => {
+      if (CollectionHooks.directEnv.get() === true) return tracked.apply(collection, args)
+      const hooks = self._hooks?.[method] ?? {}
+      return CollectionHooks.getWrapper(method).call(collection, CollectionHooks.getUserId(), tracked, collection, hooks, transform, args, false)
+    }
+  }
+}
+
 export class Collection<T extends { _id?: string } = any> extends Mongo.Collection<T> {
   readonly def: SyncCollectionDef
   #published: Published<Ctx, any> | undefined
@@ -65,37 +98,10 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const { scope, indexes, writes, version, ...mongoOptions } = options
     super(name, { defineMutationMethods: false, ...mongoOptions } as any)
     this.def = { name, scope, indexes, writes, version }
-    this.#withCollectionHooks()
-  }
-
-  /**
-   * matb33:collection-hooks wraps the driver-level writes under `Mongo.Collection`'s, so its hooks would run
-   * inside the tracked write: a `before.update` that changes the modifier would move docs the write took for
-   * non-moving. Here its hooks run around the tracked writes instead, and the tracked writes run in its direct
-   * mode, which bypasses the inner wrappers (and `before.find` hooks on the tracking reads). `direct` writes go
-   * through the tracked writes, not the untracked ones of `Mongo.Collection.prototype`.
-   */
-  #withCollectionHooks(): void {
-    const CollectionHooks = (globalThis as any).Package?.['matb33:collection-hooks']?.CollectionHooks
-    if (!CollectionHooks) return
-    this.#collectionHooks = CollectionHooks
-    const self = this as any
-    // The package's weak dependency loads collection-hooks first, so the constructor extended the instance;
-    // this covers a constructor wrapped after the package loaded.
-    if (!self.direct) CollectionHooks.extendCollectionInstance(this, Collection)
-    for (const method of DIRECT_WRITES) {
-      if (typeof self.direct[method] !== 'function') continue
-      self.direct[method] = (...args: unknown[]) => CollectionHooks.directOp(() => (Collection.prototype as any)[method].apply(this, args))
-    }
-    const transform = (doc: unknown) => (d: unknown) => (typeof self._transform === 'function' ? self._transform(d || doc) : d || doc)
-    for (const method of HOOKED_WRITES) {
-      const tracked = (Collection.prototype as any)[`${method}Async`]
-      self[`${method}Async`] = (...args: unknown[]) => {
-        if (CollectionHooks.directEnv.get() === true) return tracked.apply(this, args)
-        const hooks = self._hooks?.[method] ?? {}
-        return CollectionHooks.getWrapper(method).call(this, CollectionHooks.getUserId(), tracked, this, hooks, transform, args, false)
-      }
-    }
+    this.#collectionHooks = collectionHooks()
+    // collection-hooks extended the instance inside `super` when its lai:collection-extensions extension ran first
+    // (the usual case); otherwise the package's own extension (registered below) binds it once it has.
+    if ((this as any).direct) withCollectionHooks(this)
   }
 
   // Runs a tracked write in collection-hooks' direct mode, so the hooks it wraps below this class stay out of it.
@@ -109,6 +115,13 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     if (this.#published) throw new Error(`Sync.Collection(${name}): already published`)
     if ((this as unknown as MeteorCollectionInternals)._driver !== MongoInternals.defaultRemoteCollectionDriver()) {
       throw new Error(`Sync.Collection(${name}): publish() needs a collection of the local database`)
+    }
+    // allow/deny and insecure write through `_collection`, around the tracked writes.
+    if ((this as any)._prefix || (Meteor as any).server?.method_handlers?.[`/${name}/insertAsync`]) {
+      throw new Error(`Sync.Collection(${name}): publish() needs defineMutationMethods: false`)
+    }
+    if (rules.access?.field?.includes('.')) {
+      throw new Error(`Sync.Collection(${name}): publish() needs a top-level access.field, not '${rules.access.field}'`)
     }
     const published = server().publish({ name, scope: this.def.scope }, rules)
     this.#published = published
@@ -186,11 +199,13 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       const guard = moves ? this.#guard(before) : { _id: before._id }
       const result = await (super.updateAsync as any)({ $and: [sel, guard] }, stamped, rest)
       if (!(typeof result === 'number' ? result : result?.numberAffected)) {
-        if (moves) continue
+        // An upsert whose doc went away (or left the selector) meanwhile reads again and takes the insert path.
+        if (moves || opts.upsert) continue
         return result
       }
       if (moves) {
-        await hooks.updated([before], await this.#project({ _id: before._id }))
+        const after = await this.#after(before)
+        if (after) await hooks.updated([before], [after])
         return result
       }
       hooks.touched([before])
@@ -223,7 +238,15 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       const removed = count(await (super.removeAsync as any)({ $and: [sel, { $or: docs.map((d) => this.#guard(d)) }] }, options))
       total += removed
       let alive = new Set<string>()
-      if (removed < docs.length) alive = new Set((await this.#read({ _id: { $in: ids } }, { _id: 1 })).map((d) => String(d._id)))
+      if (removed < docs.length) {
+        try {
+          alive = new Set((await this.#read({ _id: { $in: ids } }, { _id: 1 })).map((d) => String(d._id)))
+        } catch (e) {
+          // Some docs went and which is unknown: log them all (an entry for a doc still there is safe).
+          if (removed > 0) await hooks.removed(docs)
+          throw e
+        }
+      }
       const gone = docs.filter((d) => !alive.has(String(d._id)))
       if (gone.length > 0) {
         await hooks.removed(gone)
@@ -281,7 +304,9 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     }
     for (let i = 0; i < before.length; i += BATCH) {
       const batch = before.slice(i, i + BATCH)
-      total += count(await (super.updateAsync as any)({ _id: { $in: batch.map((d) => d._id) } }, stamped, write))
+      // The selector stays in the filter: a doc another writer took out of it meanwhile (a concurrent claim) is
+      // not written twice.
+      total += count(await (super.updateAsync as any)({ $and: [sel, { _id: { $in: batch.map((d) => d._id) } }] }, stamped, write))
       hooks.touched(batch)
     }
     return _returnObject ? { numberAffected: total } : total
@@ -300,9 +325,27 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       if (!before) return null
       const written = count(await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamped, write))
       if (!written) continue
-      return { before, after: await this.#project({ _id: before._id }) }
+      const after = await this.#after(before)
+      return { before, after: after ? [after] : [] }
     }
     throw new Error(`Sync.Collection(${this.#name()}): the doc kept changing during the write`)
+  }
+
+  /**
+   * The projection of a doc a moving write changed, read by `_id`. When that read fails or finds the doc gone
+   * (removed meanwhile), the move is logged here as a removal from `before`, which is always safe (a pull drops
+   * an id still visible in the caller's scope), before the error is rethrown or undefined returned.
+   */
+  async #after(before: Doc): Promise<Doc | undefined> {
+    let after: Doc | undefined
+    try {
+      ;[after] = await this.#project({ _id: before._id })
+    } catch (e) {
+      await this.hooks.removed([before])
+      throw e
+    }
+    if (!after) await this.hooks.removed([before])
+    return after
   }
 
   // Matches the doc only while its `_id` and tracked fields hold the values of `before`.
@@ -378,4 +421,14 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
   #name(): string {
     return (this as unknown as MeteorCollectionInternals)._name
   }
+}
+
+// collection-hooks extends each new collection from a lai:collection-extensions extension. The extensions run
+// in registration order, all but the first after the constructor returned; this package loads after
+// collection-hooks (weak dependency), so its extension runs after collection-hooks' and binds the instance again
+// whenever collection-hooks extended it late (another extension registered before it).
+if (collectionHooks()) {
+  ;(globalThis as any).Package?.['lai:collection-extensions']?.CollectionExtensions?.addExtension((collection: unknown) => {
+    if (collection instanceof Collection) withCollectionHooks(collection)
+  })
 }

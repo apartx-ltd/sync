@@ -108,6 +108,111 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     assert.deepEqual(await removals(), [])
   })
 
+  it('upsertAsync is tracked and its hooks fire once per call', async () => {
+    let beforeUpsert = 0
+    let afterInsert = 0
+    let afterUpdate = 0
+    let beforeUpdate = 0
+    Notes.before.upsert(() => {
+      beforeUpsert++
+    })
+    Notes.after.insert(() => {
+      afterInsert++
+    })
+    Notes.after.update(() => {
+      afterUpdate++
+    })
+    Notes.before.update(() => {
+      beforeUpdate++
+    })
+    const res = await Notes.upsertAsync({ slug: 'u' }, { $set: { ownerId: 'u1', projectId: 'p1' } })
+    assert.equal(typeof res.insertedId, 'string')
+    assert.ok((await Notes.untracked().findOne({ _id: res.insertedId })).updatedAt instanceof Date)
+    assert.deepEqual([beforeUpsert, afterInsert, afterUpdate], [1, 1, 0])
+    assert.equal((await Notes.upsertAsync({ slug: 'u' }, { $set: { projectId: 'p2' } })).numberAffected, 1)
+    assert.deepEqual([beforeUpsert, afterInsert, afterUpdate], [2, 1, 1])
+    // The upsert hooks stand for the update ones, as on a plain collection.
+    assert.equal(beforeUpdate, 0)
+    const logged = await removals()
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].fields.projectId, 'p1')
+    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }, { collection: n, keys: ['u1'] }])
+  })
+
+  it('direct.upsertAsync is tracked and skips the hooks', async () => {
+    let fired = 0
+    Notes.before.upsert(() => {
+      fired++
+    })
+    Notes.before.update(() => {
+      fired++
+    })
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1', slug: 's' })
+    assert.equal((await Notes.direct.upsertAsync({ slug: 's' }, { $set: { projectId: 'p2' } })).numberAffected, 1)
+    const inserted = await Notes.direct.upsertAsync({ slug: 'new' }, { $set: { ownerId: 'u1' } })
+    assert.ok((await Notes.untracked().findOne({ _id: inserted.insertedId })).updatedAt instanceof Date)
+    assert.equal(fired, 0)
+    assert.ok((await Notes.untracked().findOne({ _id: 'a' })).updatedAt instanceof Date)
+    assert.equal((await removals()).length, 1)
+  })
+
+  it('a subclass override of a write runs under the hooks and from direct', async () => {
+    const calls: string[] = []
+    class Sub extends Sync.Collection<any> {
+      override updateAsync(selector: any, modifier: any, options?: any): Promise<any> {
+        calls.push('update')
+        return super.updateAsync(selector, modifier, options)
+      }
+    }
+    const c: any = new Sub('t_' + Random.id(), { scope: true })
+    c.publish(rules)
+    let fired = 0
+    c.before.update(() => {
+      fired++
+    })
+    await c.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    assert.equal(await c.updateAsync('a', { $set: { title: 't' } }), 1)
+    assert.deepEqual([calls.length, fired], [1, 1])
+    assert.equal(await c.direct.updateAsync('a', { $set: { title: 'u' } }), 1)
+    assert.deepEqual([calls.length, fired], [2, 1])
+    assert.equal((await c.untracked().findOne({ _id: 'a' })).title, 'u')
+  })
+
+  it('with a lai extension registered before collection-hooks, the hooks still run around tracked writes', async () => {
+    // collection-hooks then extends the instance after the constructor returned; the package's own extension,
+    // registered after collection-hooks', binds it again.
+    const extensions = (globalThis as any).Package['lai:collection-extensions'].CollectionExtensions._extensions
+    const earlier = async () => {}
+    extensions.unshift(earlier)
+    let c: any
+    try {
+      n = 't_' + Random.id()
+      c = new Sync.Collection<any>(n, { scope: true })
+      assert.equal(c.before, undefined)
+      // lai iterates the live list after the constructor: drop `earlier` only once the extensions ran.
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    } finally {
+      extensions.splice(extensions.indexOf(earlier), 1)
+    }
+    c.publish(rules)
+    let afterInsert = 0
+    let beforeUpdate = 0
+    c.after.insert(() => {
+      afterInsert++
+    })
+    c.before.update(() => {
+      beforeUpdate++
+    })
+    const id = await c.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.ok((await c.untracked().findOne({ _id: id })).updatedAt instanceof Date)
+    await c.updateAsync(id, { $set: { projectId: 'p2' } })
+    assert.deepEqual([afterInsert, beforeUpdate], [1, 1])
+    assert.equal((await removals()).length, 1)
+    await c.direct.updateAsync(id, { $set: { projectId: 'p3' } })
+    assert.equal(beforeUpdate, 1)
+    assert.equal((await removals()).length, 2)
+  })
+
   it('direct writes bypass the hooks and are still tracked', async () => {
     let fired = false
     Notes.before.update(() => {

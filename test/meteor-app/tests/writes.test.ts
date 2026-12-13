@@ -195,6 +195,50 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.equal(logged[0].fields.projectId, 'p3')
   })
 
+  // Runs `fn(k)` before the package's k-th read (from 1); a throw fails that read.
+  const beforeRead = (fn: (k: number) => unknown) => {
+    const find = Notes.find
+    let k = 0
+    ;(Notes as any).find = (...args: any[]) => {
+      const cursor = (find as any)(...args)
+      if (!ownRead(args)) return cursor
+      const at = ++k
+      return { fetchAsync: async () => {
+        await fn(at)
+        return cursor.fetchAsync()
+      } }
+    }
+  }
+
+  it('a moving update whose after-read fails logs the move as a removal and rethrows', async () => {
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    beforeRead((k) => {
+      if (k === 2) throw new Error('after-read failed')
+    })
+    await assert.rejects(() => Notes.updateAsync('a', { $set: { projectId: 'p2' } }), /after-read failed/)
+    assert.equal((await raw('a'))!.projectId, 'p2')
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['a', 'p1']])
+  })
+
+  it('a moving update whose doc is deleted before the after-read logs the move as a removal', async () => {
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    beforeRead(async (k) => {
+      if (k === 2) await Notes.untracked().deleteOne({ _id: 'a' } as any)
+    })
+    assert.equal(await Notes.updateAsync('a', { $set: { projectId: 'p2' } }), 1)
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['a', 'p1']])
+  })
+
+  it('a non-moving upsert whose doc left the selector between the read and the write inserts', async () => {
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', slug: 's' } as any)
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { slug: 'x' } }))
+    const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't', ownerId: 'u1' } })
+    assert.equal(res.numberAffected, 1)
+    assert.equal(typeof res.insertedId, 'string')
+    assert.equal((await raw(res.insertedId))!.title, 't')
+    assert.equal((await raw('a'))!.title, undefined)
+  })
+
   it('a replacement guards on an absent tracked field with $exists: false', async () => {
     await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1' } as any)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'p3' } }))

@@ -3,7 +3,7 @@ import { Meteor } from 'meteor/meteor'
 import { Random } from 'meteor/random'
 import { EJSON } from 'meteor/ejson'
 import { Sync } from 'meteor/apartx:sync'
-import { SyncRejected } from '@apartx/sync/server'
+import { SyncError, SyncRejected } from '@apartx/sync/server'
 
 const rules = { access: { field: 'ownerId', values: (ctx: any) => ctx.owners ?? [ctx.userId] }, scope: 'projectId' }
 const handlers = () => (Meteor as any).server.method_handlers
@@ -65,7 +65,7 @@ describe('Meteor methods transport', () => {
     assert.deepEqual(ids(res), ['a'])
     await assert.rejects(
       () => Sync.server.pull({ userId: 'u1' }, pullOf(n, 'p1') as any),
-      (e: any) => e.code === 'unauthorized' || e.error === 'unauthorized',
+      (e: any) => e instanceof SyncError && e.code === 'unauthorized',
     )
     assert.equal(await Sync.contextFor(null), null)
   })

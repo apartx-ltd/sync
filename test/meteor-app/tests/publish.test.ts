@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { MongoInternals } from 'meteor/mongo'
+import { Mongo, MongoInternals } from 'meteor/mongo'
 import { Random } from 'meteor/random'
 import { Sync } from 'meteor/apartx:sync'
 
@@ -99,5 +99,19 @@ describe('Sync.server, publish, rawCollection', () => {
   it('publish on a collection with its own connection throws', () => {
     const c = new Sync.Collection<any>(name(), { connection: null })
     assert.throws(() => c.publish(rules), /local/)
+  })
+
+  it('publish refuses a collection with Meteor mutation methods (allow/deny writes untracked)', () => {
+    const own = new Sync.Collection<any>(name(), { defineMutationMethods: true })
+    assert.throws(() => own.publish(rules), new RegExp(`Sync.Collection\\(${(own as any)._name}\\): publish\\(\\) needs defineMutationMethods: false`))
+    // Another collection of the same name defined them.
+    const n = name()
+    new Mongo.Collection(n)
+    assert.throws(() => new Sync.Collection<any>(n).publish(rules), /publish\(\) needs defineMutationMethods: false/)
+  })
+
+  it('publish refuses a dotted access.field', () => {
+    const c = new Sync.Collection<any>(name())
+    assert.throws(() => c.publish({ access: { field: 'owner.id', values: () => ['u1'] } }), /top-level access.field/)
   })
 })

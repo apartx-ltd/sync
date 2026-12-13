@@ -89,7 +89,7 @@ export const register = (name: string, p: Published<Ctx, any>, access?: (ctx: Ct
   if (access) accessValues.set(name, access)
 }
 
-/** Tests only: drops the server, the config, the registry and the bus listeners. */
+/** @internal Tests only: drops the server, the config, the registry and the bus listeners. */
 export function reset(): void {
   config = {}
   instance = undefined

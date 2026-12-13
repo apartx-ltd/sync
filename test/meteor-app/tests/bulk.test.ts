@@ -52,6 +52,65 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     }
   }
 
+  // Runs `fn(k)` before the package's k-th read (from 1); a throw fails that read.
+  const beforeRead = (fn: (k: number) => unknown) => {
+    const find = Notes.find
+    let k = 0
+    ;(Notes as any).find = (...args: any[]) => {
+      const cursor = (find as any)(...args)
+      if (!ownRead(args)) return cursor
+      const at = ++k
+      return { fetchAsync: async () => {
+        await fn(at)
+        return cursor.fetchAsync()
+      } }
+    }
+  }
+
+  it('two concurrent non-moving multi claims apply $inc once per doc', async () => {
+    await seed(3, { processed: false })
+    const claim = () => Notes.updateAsync({ processed: false }, { $set: { processed: true }, $inc: { n: 1 } }, { multi: true })
+    let second: unknown
+    raceAfterFirstRead(async () => {
+      second = await claim()
+    })
+    assert.equal(await claim(), 0)
+    assert.equal(second, 3)
+    for (const id of ['d0', 'd1', 'd2']) assert.equal((await raw(id))!.n, 1, id)
+  })
+
+  it('a moving multi update whose after-read fails logs the written doc as removed and rethrows', async () => {
+    await seed(2)
+    beforeRead((k) => {
+      if (k === 2) throw new Error('after-read failed')
+    })
+    await assert.rejects(() => Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), /after-read failed/)
+    assert.equal((await raw('d0'))!.projectId, 'p2')
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['d0', 'p1']])
+  })
+
+  it('a moving multi update whose doc is deleted before the after-read logs it as removed', async () => {
+    await seed(2)
+    beforeRead(async (k) => {
+      if (k === 2) await Notes.untracked().deleteOne({ _id: 'd0' } as any)
+    })
+    assert.equal(await Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), 2)
+    const logged = (await removals()).map((e) => [e.id, e.fields.projectId]).sort()
+    assert.deepEqual(logged, [['d0', 'p1'], ['d1', 'p1']])
+  })
+
+  it('removeAsync whose re-read fails after a partial removal logs the batch and rethrows', async () => {
+    await seed(2)
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
+    beforeRead((k) => {
+      if (k === 2) throw new Error('re-read failed')
+    })
+    await assert.rejects(() => Notes.removeAsync({}), /re-read failed/)
+    assert.equal(await raw('d0'), null)
+    const logged = await removals()
+    assert.equal(logged.find((e) => e.id === 'd0')?.fields.projectId, 'p1')
+  })
+
   it('multi update applies $inc once per doc across batches', async () => {
     await seed(1001)
     assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $inc: { n: 1 } }, { multi: true }), 1001)

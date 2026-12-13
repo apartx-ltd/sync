@@ -22,8 +22,8 @@ export const Sync = {
   contextFor: (userId: string | null): Promise<Ctx | null> => contextFor(userId),
   methods: (map: Record<string, MutationHandler<Ctx>>): void => server().methods(map),
   ensureIndexes: (): Promise<void> => server().ensureIndexes(),
-  /** Tests only: drops the server, the config, the registry and the bus listeners. */
+  /** @internal Tests only: drops the server, the config, the registry and the bus listeners. */
   _reset: reset,
-  /** Tests only: the signal bus. */
+  /** @internal Tests only: the signal bus. */
   _bus: bus,
 }
