@@ -27,7 +27,8 @@ export interface SyncConfig {
 let config: SyncConfig = {}
 let instance: MongoSyncServer<Ctx> | undefined
 const registry = new Map<string, Published<Ctx, any>>()
-const listeners = new Set<(event: SignalEvent) => void>()
+const accessValues = new Map<string, (ctx: Ctx) => string[] | Promise<string[]>>()
+const listeners =new Set<(event: SignalEvent) => void>()
 const users = new WeakMap<object, string>()
 
 const localBus: SignalBus = {
@@ -80,8 +81,12 @@ export function server(): MongoSyncServer<Ctx> {
 /** The published collections by name, for the transport and the signal. */
 export const published = (): ReadonlyMap<string, Published<Ctx, any>> => registry
 
-export const register = (name: string, p: Published<Ctx, any>): void => {
+/** The access values of a user per published collection; absent for a source in filter mode. */
+export const accessOf = (name: string): ((ctx: Ctx) => string[] | Promise<string[]>) | undefined => accessValues.get(name)
+
+export const register = (name: string, p: Published<Ctx, any>, access?: (ctx: Ctx) => string[] | Promise<string[]>): void => {
   registry.set(name, p)
+  if (access) accessValues.set(name, access)
 }
 
 /** Tests only: drops the server, the config, the registry and the bus listeners. */
@@ -89,5 +94,6 @@ export function reset(): void {
   config = {}
   instance = undefined
   registry.clear()
+  accessValues.clear()
   listeners.clear()
 }

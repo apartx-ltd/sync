@@ -112,7 +112,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     }
     const published = server().publish({ name, scope: this.def.scope }, rules)
     this.#published = published
-    register(name, published)
+    register(name, published, rules.access?.values)
     return this
   }
 
