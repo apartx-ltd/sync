@@ -155,9 +155,10 @@ function workerTransport(channel: Rpc, spec: TransportSpec, requestTimeout: numb
 
 /**
  * Serves one core over `port`: created by the `init` call, closed with the port. `version` is the library
- * version of this worker file (tests pass another to play an outdated copy).
+ * version of this worker file (tests pass another to play an outdated copy); `now`, the clock of scope
+ * leases (the simulator passes its simulated one: a page's `now` cannot cross to a real worker).
  */
-export function hostCore(port: Port, version: string = VERSION): void {
+export function hostCore(port: Port, version: string = VERSION, now: () => number = Date.now): void {
   const channel = rpc(port)
   let core: Core | undefined
   let applier: ReturnType<typeof remoteApplier> | undefined
@@ -189,7 +190,7 @@ export function hostCore(port: Port, version: string = VERSION): void {
       applier = remoteApplier(channel, mutations, applyTimeout)
       core = createCore(
         config,
-        { transport: workerTransport(channel, transport, config.requestTimeout), applier, now: Date.now },
+        { transport: workerTransport(channel, transport, config.requestTimeout), applier, now },
         {
           status: (patch) => channel.emit('status', patch),
           stale: () => channel.emit('stale'),

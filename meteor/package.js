@@ -1,6 +1,6 @@
 Package.describe({
   name: 'apartx:sync',
-  version: '0.7.0',
+  version: '0.8.0',
   summary: 'Offline-first sync for Meteor collections',
   git: 'https://github.com/apartx-ltd/sync',
   documentation: null,

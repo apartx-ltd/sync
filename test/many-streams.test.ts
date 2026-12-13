@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { defineCollection } from '../src/define'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
 import type { PullResponse } from '../src/protocol'
 import { createSyncServer } from '../src/server/index'

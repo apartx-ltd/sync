@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import Dexie from 'dexie'
 import { withLock } from '../src/lock'
 import { defineCollection } from '../src/define'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
 import { SyncError, type Transport } from '../src/protocol'
 import { createSyncServer } from '../src/server/index'
@@ -590,7 +590,9 @@ describe('createSync', () => {
     await sync.close()
   })
 
-  it('stops its scheduler and signal listener when another tab changes the schema', async () => {
+  // Worker mode: checks that the scheduler listens on this thread's `window`; in a worker it listens on the
+  // worker's own global, which the in-process worker shares only by accident, and `start()` lands one message later.
+  it.skipIf(process.env.SYNC_WORKER === '1')('stops its scheduler and signal listener when another tab changes the schema', async () => {
     const { transport, make } = setup()
     const window = { addEventListener: vi.fn(), removeEventListener: vi.fn() }
     vi.stubGlobal('window', window)

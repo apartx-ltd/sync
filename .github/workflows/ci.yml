@@ -29,6 +29,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      # Every client test again with each createSync running its core in an in-process worker.
+      - run: npm run test:worker
       # More simulator seeds than `npm test` runs (about two minutes).
       - run: npm run test:sim
         env:

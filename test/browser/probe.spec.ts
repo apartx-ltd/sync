@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
 test('a worker transaction survives waiting for the page', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/probe-page.html')
   const result = await page.evaluate(() => window.runProbe('run'))
   expect(result.error).toBeUndefined()
   expect(result.a).toHaveLength(3) // all three puts committed
@@ -10,7 +10,7 @@ test('a worker transaction survives waiting for the page', async ({ page }) => {
 })
 
 test('a throw after waiting rolls everything back', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/probe-page.html')
   const result = await page.evaluate(() => window.runProbe('abort'))
   expect(result.error).toContain('probe abort')
   expect(result.a).toHaveLength(0)

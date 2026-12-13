@@ -22,6 +22,7 @@ import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type Mon
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
+import { inProcessWorker, isCall } from './in-process-worker'
 import {
   LEASE,
   ONLINE,
@@ -49,6 +50,11 @@ export type SimOptions = {
   backend: 'memory' | 'mongo'
   /** The `mongo` backend: a fresh database per call (`useMongo()`). */
   mongo?: () => Db
+  /**
+   * Every tab runs its core in an in-process worker (`inProcessWorker`), one worker per tab. Default: on with
+   * `SYNC_WORKER=1`, otherwise on even seeds.
+   */
+  worker?: boolean
   /**
    * Test-only breakages proving the checks catch real defects (none in normal runs):
    * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
@@ -131,6 +137,13 @@ async function settle(): Promise<void> {
 
 class Violation extends Error {}
 
+/**
+ * Worker mode: how long a worker waits for its page inside a transaction (ms). The one real timer of the
+ * simulator: only `stepUnresponsive` (which awaits it) and a close with a parked call (which outlasts nothing
+ * the steps check) ever reach it.
+ */
+const APPLY_TIMEOUT = 100
+
 
 // ---------------------------------------------------------------------------------------------------------
 // The simulation
@@ -143,6 +156,10 @@ type Tab = {
   label: string
   sync: AnySync | null
   transport: Gated
+  /** Worker mode: the worker of the current instance. */
+  worker: ReturnType<typeof inProcessWorker> | null
+  /** Worker mode: whether a message between the page and the worker is lost (`stepUnresponsive`). */
+  drop: ((message: any, from: 'page' | 'worker') => boolean) | null
   clock: { t: number }
   scopes: string[]
   instance: number
@@ -525,6 +542,8 @@ class Simulation {
   watches: Watch[] = []
   /** A violation found inside a transport callback, thrown by the next `checkStep`. */
   pendingViolation: Violation | null = null
+  /** Every tab runs its core in a worker (`SimOptions.worker`). */
+  workerMode: boolean
 
   constructor(
     public o: SimOptions,
@@ -534,6 +553,7 @@ class Simulation {
     this.rand = mulberry32(o.seed)
     this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
     this.writeRand = mulberry32(o.seed ^ 0x2545f491)
+    this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
       // Every other seed, the first client reads through 250 access values.
@@ -938,6 +958,21 @@ class Simulation {
   openTab(client: Client, tab: Tab): void {
     tab.instance++
     tab.transport = this.makeTransport(client, tab)
+    // Worker mode: the tab's clock drives the worker's core (a page's `now` cannot cross to a worker).
+    tab.worker = this.workerMode ? inProcessWorker({ now: () => tab.clock.t }) : null
+    if (tab.worker) {
+      const worker = tab.worker
+      let readyCall: number | undefined
+      worker.faults.page = (m) => {
+        if (isCall(m, 'ready')) readyCall = m.id
+        return tab.worker === worker && tab.drop?.(m, 'page') ? 'drop' : 'deliver'
+      }
+      worker.faults.worker = (m) => {
+        // The worker's core is ready, its opening rebase done; the page's own open may still wait for the round lock.
+        if (m?.t === 'ok' && m.id === readyCall) this.rebaseKinds.add(`${client.name}|meta`)
+        return tab.worker === worker && tab.drop?.(m, 'worker') ? 'drop' : 'deliver'
+      }
+    }
     const sync = createSync({
       name: client.name,
       collections: { notes: notesDef },
@@ -945,7 +980,7 @@ class Simulation {
       transport: tab.transport,
       engine,
       autoStart: false,
-      now: () => tab.clock.t,
+      ...(tab.worker ? { worker: tab.worker, applyTimeout: APPLY_TIMEOUT } : { now: () => tab.clock.t }),
       scopeLease: LEASE,
       requestTimeout: 2_000_000_000,
       reconcileAfter: 1e15,
@@ -996,6 +1031,8 @@ class Simulation {
           label: `c${c}t${t}`,
           sync: null,
           transport: undefined as unknown as Gated,
+          worker: null,
+          drop: null,
           clock: { t: 1_000_000 },
           scopes: this.randomScopes(),
           instance: 0,
@@ -1113,6 +1150,10 @@ class Simulation {
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
+      // O1: one row per seq in the queue.
+      const seqs = s.outbox.map((row) => row.seq)
+      if (new Set(seqs).size !== seqs.length) throw new Violation(`O1 ${client.name}: two _outbox rows share a seq: ${canon(seqs)}`)
+      await this.checkView(client, s)
     }
     await this.checkG1()
     this.rebased.clear()
@@ -1137,6 +1178,18 @@ class Simulation {
     const id = misses[0]!
     const allowed = variants.map((v, i) => `${distinct[i][1]}=${distinct[i][0]}: ${canon(v.get(id) ?? null)}`).join(' | ')
     throw new Violation(`I1 ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
+  }
+
+  /**
+   * V1: what each ready tab's `find` returns is the table I1 just checked against the model ("server truth +
+   * unsent"). In worker mode the page reads through its own connection while the worker writes.
+   */
+  async checkView(client: Client, s: Snapshot): Promise<void> {
+    const table = canon([...s.table.values()].sort((a, b) => (a._id < b._id ? -1 : 1)))
+    for (const tab of this.openTabs(client).filter((t) => t.ready)) {
+      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()) as Note[]
+      if (canon(docs) !== table) throw new Violation(`V1 ${tab.label}: find() shows ${canon(docs)}, the table holds ${table}`)
+    }
   }
 
   /** The client rows behind one doc, for a violation message. */
@@ -1285,6 +1338,9 @@ class Simulation {
       [this.mongo && this.gated.length === 0 ? 1 : 0, () => this.stepServerClock()],
       [this.gated.length > 0 ? 3 : 0, () => this.openGate(this.pick(this.gated))],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
+      // Worker mode only (a zero weight leaves the draws of one-thread seeds as they were).
+      [this.workerMode ? 2 : 0, () => this.stepUnresponsive()],
+      [this.workerMode ? 2 : 0, () => this.stepWorkerRestart()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
     let r = this.rand() * total
@@ -1319,11 +1375,35 @@ class Simulation {
     return `missing${Math.floor(this.rand() * 5)}`
   }
 
-  async stepMutate(): Promise<void> {
+  /**
+   * A mutation on a random ready tab. `unresponsive` (worker mode): before it, the tab's page stops answering the
+   * next 1–3 messages of the `apply` exchange; the worker then waits `APPLY_TIMEOUT` and rolls the transaction back.
+   */
+  async stepMutate(unresponsive = false): Promise<void> {
     const picked = this.randomTab(true)
     if (!picked) return
     this.localOnly = true
     const { client, tab } = picked
+    let dropped = 0
+    if (unresponsive) {
+      let budget = 1 + Math.floor(this.rand() * 3)
+      tab.drop = (m, from) => {
+        const hit = from === 'page' ? isCall(m, 'apply.op') || isCall(m, 'apply.done') : m?.t === 'evt' && m.event === 'apply'
+        if (!hit || budget === 0) return false
+        budget--
+        dropped++
+        return true
+      }
+    }
+    try {
+      await this.mutateOn(client, tab, unresponsive)
+    } finally {
+      tab.drop = null
+      if (dropped > 0) this.count('pageUnresponsive')
+    }
+  }
+
+  async mutateOn(client: Client, tab: Tab, unresponsive: boolean): Promise<void> {
     const sync = tab.sync!
     const r = this.rand()
     let name: string
@@ -1389,6 +1469,15 @@ class Simulation {
       },
     )
     await settle()
+    // The page stopped answering: the worker gives up after APPLY_TIMEOUT, a real timer `settle()` does not see.
+    if (unresponsive && !ONLINE.has(name) && outcome === 'pending') {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, 50 * APPLY_TIMEOUT)))
+      await Promise.race([promise, bound])
+      clearTimeout(timer)
+      if (outcome === 'pending') throw new Violation(`mutate ${name} on an unresponsive page did not settle within ${50 * APPLY_TIMEOUT} ms`)
+      await settle()
+    }
     const after = (await this.snapshot(client)).meta.get('lastSeq') as number | undefined
     const seq = after !== undefined && after !== before ? after : undefined
     if (seq !== undefined && seq <= client.maxSeq) throw new Violation(`I2 ${client.name}: new seq ${seq} is not above ${client.maxSeq}`)
@@ -1420,8 +1509,10 @@ class Simulation {
     if (outcome === 'pending') throw new Violation(`mutate ${name} did not resolve with its seq while the network is held`)
     if (seq === undefined) {
       if (outcome === 'ok') throw new Violation(`mutate ${name} resolved but nothing was queued`)
-      this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${errText(value)})`)
-      this.count('refused')
+      // Which side's timer fired first decides the message of an unanswered apply: not part of the step text.
+      const timedOut = unresponsive && value instanceof SyncError && value.code === 'internal'
+      this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${timedOut ? 'the page did not answer' : errText(value)})`)
+      this.count(timedOut ? 'refusedUnresponsive' : 'refused')
       return
     }
     if (outcome !== 'ok') throw new Violation(`mutate ${name} queued #${seq} but rejected: ${errText(value)}`)
@@ -1624,6 +1715,27 @@ class Simulation {
     const picked = this.randomTab()
     if (!picked) return
     await this.crash(picked.tab)
+  }
+
+  /** Worker mode: a mutation while the tab's page stops answering a few messages of its `apply` exchange. */
+  async stepUnresponsive(): Promise<void> {
+    await this.stepMutate(true)
+  }
+
+  /**
+   * Worker mode: the tab's worker is killed and the tab opens a new instance, as a reload does. The killed
+   * instance is a crash (its calls in flight are lost), except that its worker's core closes with the port.
+   */
+  async stepWorkerRestart(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { client, tab } = picked
+    tab.worker!.kill()
+    this.count('workerRestart')
+    this.note(`${tab.label} worker killed`)
+    await this.crash(tab)
+    this.openTab(client, tab)
+    this.note(`${tab.label} reopened with a new worker (instance ${tab.instance})`)
   }
 
   async crash(tab: Tab): Promise<void> {

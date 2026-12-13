@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { defineCollection, defineMutation } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { SyncError, SyncRejected, type Transport } from '../src/protocol'

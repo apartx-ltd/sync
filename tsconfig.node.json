@@ -4,5 +4,6 @@
     "types": ["node"]
   },
   "include": ["src/server", "src/server-mongo", "test", "*.config.ts"],
-  "exclude": ["test/meteor-app"]
+  // app-page.ts imports the built library (dist/), which `npm run check` runs before.
+  "exclude": ["test/meteor-app", "test/browser/app-page.ts"]
 }

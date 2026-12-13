@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createSyncServer, memoryJournal, memorySource, type Journal } from '../src/server/index'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { inProcessTransport } from './support/in-process-transport'

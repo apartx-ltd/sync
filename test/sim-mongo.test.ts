@@ -20,26 +20,31 @@ const timeout = 120_000
 const regressions: number[] = []
 
 describe('sync simulator on MongoDB', () => {
-  it('self-check: an effect shown twice in the table fails the table check', async () => {
-    // Seed 2: at seed 1 a bulk removal makes Q1 fire before the table check.
-    await expect(runSim({ ...base, seed: 2, steps: 200, faults: faulty, breakage: 'under-ack' })).rejects.toThrow(/Table .* already has the effect/)
-  }, timeout)
+  // Each mode pins its own seeds: the worker steps change a seed's history.
+  for (const worker of [false, true]) {
+    const mode = worker ? 'worker' : 'one thread'
 
-  it('self-check: a removal log that ignores the scope leaks ids and fails L1', async () => {
-    await expect(runSim({ ...base, seed: 4, steps: 200, faults: faulty, breakage: 'leak-removals' })).rejects.toThrow(/L1 .* never showed this client there/)
-  }, timeout)
+    it(`self-check: an effect shown twice in the table fails the table check (${mode})`, async () => {
+      // Seed 2: at seed 1 a bulk removal makes Q1 fire before the table check (one thread).
+      await expect(runSim({ ...base, seed: worker ? 1 : 2, steps: 200, faults: faulty, breakage: 'under-ack', worker })).rejects.toThrow(/Table .* already has the effect/)
+    }, timeout)
 
-  it('self-check: a scope move that skips the re-read is caught', async () => {
-    await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'skip-move-read' })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
-  }, timeout)
+    it(`self-check: a removal log that ignores the scope leaks ids and fails L1 (${mode})`, async () => {
+      await expect(runSim({ ...base, seed: worker ? 1 : 4, steps: 200, faults: faulty, breakage: 'leak-removals', worker })).rejects.toThrow(/L1 .* never showed this client there/)
+    }, timeout)
 
-  it('is deterministic for a seed', async () => {
-    const o: SimOptions = { ...base, seed: 3, steps: 120, faults: faulty }
-    const a = await runSim(o)
-    const b = await runSim(o)
-    expect(b.steps).toEqual(a.steps)
-    expect(b.stats).toEqual(a.stats)
-  }, timeout)
+    it(`self-check: a scope move that skips the re-read is caught (${mode})`, async () => {
+      await expect(runSim({ ...base, seed: worker ? 3 : 1, steps: 200, faults: faulty, breakage: 'skip-move-read', worker })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
+    }, timeout)
+
+    it(`is deterministic for a seed (${mode})`, async () => {
+      const o: SimOptions = { ...base, seed: 3, steps: 120, faults: faulty, worker }
+      const a = await runSim(o)
+      const b = await runSim(o)
+      expect(b.steps).toEqual(a.steps)
+      expect(b.stats).toEqual(a.stats)
+    }, timeout)
+  }
 
   for (const seed of regressions) {
     it(`regression seed ${seed}`, async () => {

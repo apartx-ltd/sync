@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createScheduler } from '../src/replication/scheduler'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { createSyncServer } from '../src/server/index'
