@@ -17,3 +17,4 @@ hot-module-replacement@0.6.1  # Rebuilds the client if there is a change on the 
 
 meteortesting:mocha
 apartx:sync
+matb33:collection-hooks

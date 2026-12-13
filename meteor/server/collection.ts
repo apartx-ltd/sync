@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { Mongo, MongoInternals } from 'meteor/mongo'
 import { trackedCollection } from '@apartx/sync/server-mongo'
 import type { PublishRules, Published, WriteHooks } from '@apartx/sync/server-mongo'
@@ -40,6 +41,16 @@ interface MeteorCollectionStatics {
 
 type Doc = Record<string, any> & { _id: string }
 
+/** Docs per write of `updateAsync` with `multi` and of `removeAsync`. */
+const BATCH = 1000
+
+// The writes `collection.direct` of matb33:collection-hooks offers.
+const DIRECT_WRITES = ['insertAsync', 'updateAsync', 'removeAsync', 'upsertAsync']
+
+const count = (result: any): number => (typeof result === 'number' ? result : (result?.numberAffected ?? 0))
+
+const sameValue = (a: unknown, b: unknown) => (a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b)
+
 export class Collection<T extends { _id?: string } = any> extends Mongo.Collection<T> {
   readonly def: SyncCollectionDef
   #published: Published<Ctx, any> | undefined
@@ -50,6 +61,24 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const { scope, indexes, writes, version, ...mongoOptions } = options
     super(name, { defineMutationMethods: false, ...mongoOptions } as any)
     this.def = { name, scope, indexes, writes, version }
+    this.#withCollectionHooks()
+  }
+
+  /**
+   * matb33:collection-hooks extends each collection from the `Mongo.Collection` constructor it wraps. This class
+   * extends whichever constructor was there when the package loaded, often Meteor's own, so the instance is
+   * extended here when it was not. Either way `direct` writes go through this class's tracked writes, not the
+   * untracked ones of `Mongo.Collection.prototype` that collection-hooks binds them to.
+   */
+  #withCollectionHooks(): void {
+    const CollectionHooks = (globalThis as any).Package?.['matb33:collection-hooks']?.CollectionHooks
+    if (!CollectionHooks) return
+    const self = this as any
+    if (!self.direct) CollectionHooks.extendCollectionInstance(this, Collection)
+    for (const method of DIRECT_WRITES) {
+      if (typeof self.direct[method] !== 'function') continue
+      self.direct[method] = (...args: unknown[]) => CollectionHooks.directOp(() => (Collection.prototype as any)[method].apply(this, args))
+    }
   }
 
   /** Registers the collection with the sync server of this process; returns the collection. */
@@ -109,9 +138,9 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
   override async updateAsync(selector: any, modifier: any, options?: any): Promise<any> {
     const hooks = this.hooks
     const opts = options ?? {}
-    if (opts.multi) throw new Error('not implemented')
     const sel = (Mongo.Collection as unknown as MeteorCollectionStatics)._rewriteSelector(selector)
     const replacement = !Object.keys(modifier ?? {}).some((k) => k.startsWith('$'))
+    if (opts.multi) return this.#updateMulti(sel, modifier, replacement, opts)
     const stamped = replacement ? hooks.replace(modifier) : this.#withoutStampOnInsert(hooks.update(modifier))
     const moves = replacement || hooks.moves(modifier)
     const { upsert: _, ...rest } = opts
@@ -136,6 +165,116 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       }
       hooks.touched([before])
       return result
+    }
+    throw new Error(`Sync.Collection(${this.#name()}): the doc kept changing during the write`)
+  }
+
+  /**
+   * Removes the docs matching the selector in batches of BATCH, logging each removed doc with the access value and
+   * scope it had and signalling. Returns the count removed.
+   */
+  override async removeAsync(selector: any, options?: any): Promise<number> {
+    const hooks = this.hooks
+    const sel = (Mongo.Collection as unknown as MeteorCollectionStatics)._rewriteSelector(selector)
+    const tracked = Object.keys(hooks.projection)
+    let total = 0
+    // Batches in a row that removed nothing because other writers kept changing their docs.
+    let stalled = 0
+    for (;;) {
+      const docs = await this.#read(sel, hooks.projection, BATCH)
+      if (docs.length === 0) return total
+      // Only a doc still holding the tracked values read is removed, so its log entry is the one it really leaves;
+      // a doc changed meanwhile is read again by the next batch.
+      const removed = count(await (super.removeAsync as any)({ $and: [sel, { $or: docs.map((d) => this.#guard(d)) }] }, options))
+      total += removed
+      let alive = new Map<string, Doc>()
+      if (removed < docs.length) {
+        alive = new Map((await this.#read({ _id: { $in: docs.map((d) => d._id) } }, hooks.projection)).map((d) => [String(d._id), d]))
+      }
+      const gone = docs.filter((d) => !alive.has(String(d._id)))
+      if (gone.length > 0) await hooks.removed(gone)
+      if (gone.length > 0) {
+        stalled = 0
+        continue
+      }
+      // Nothing went: unless the docs changed meanwhile, nothing will (a collection-hooks veto), so the run ends.
+      const changed = docs.some((d) => tracked.some((f) => !isDeepStrictEqual(alive.get(String(d._id))?.[f], d[f])))
+      if (!changed) return total
+      if (++stalled === 5) throw new Error(`Sync.Collection(${this.#name()}): the docs kept changing during the removal`)
+    }
+  }
+
+  /** Not tracked: dropping logs no removal, so clients would keep the docs. */
+  override async dropCollectionAsync(): Promise<void> {
+    throw new Error(`Sync.Collection(${this.#name()}): dropCollectionAsync is not tracked; use untracked().drop()`)
+  }
+
+  /**
+   * `multi`: reads the projections of all matching docs once, then writes them in batches of BATCH. A batch that
+   * cannot move its docs is written by `_id` and signalled from the projections; one that can is guarded per doc,
+   * as a single moving write is, and the docs other writers changed meanwhile are retried.
+   */
+  async #updateMulti(sel: Record<string, any>, modifier: any, replacement: boolean, opts: any): Promise<any> {
+    if (opts.upsert) throw new Error('updateAsync: multi with upsert is not supported')
+    // Meteor itself would replace one doc and report success.
+    if (replacement) throw new Error('updateAsync: multi with a replacement document is not supported')
+    const hooks = this.hooks
+    const stamped = hooks.update(modifier)
+    const moves = hooks.moves(modifier)
+    const { _returnObject, ...write } = opts
+    const before = await this.#read(sel, moves ? { ...hooks.projection, [this.#stampField()]: 1 as const } : hooks.projection)
+    let total = 0
+    for (let i = 0; i < before.length; i += BATCH) {
+      const batch = before.slice(i, i + BATCH)
+      if (moves) {
+        total += await this.#updateMoving(sel, batch, stamped, write)
+        continue
+      }
+      total += count(await (super.updateAsync as any)({ _id: { $in: batch.map((d) => d._id) } }, stamped, write))
+      hooks.touched(batch)
+    }
+    return _returnObject ? { numberAffected: total } : total
+  }
+
+  /**
+   * One batch of a multi update that can move docs; `batch` holds the tracking projections and `updatedAt`.
+   * Each doc is written only while its tracked fields hold the values read, so a move is logged from the access
+   * value and scope the doc really leaves. Returns the count written.
+   */
+  async #updateMoving(sel: Record<string, any>, batch: Doc[], stamped: Record<string, any>, write: any): Promise<number> {
+    const hooks = this.hooks
+    const field = this.#stampField()
+    const stamp = stamped.$set[field]
+    const fields = { ...hooks.projection, [field]: 1 as const }
+    const tracked = Object.keys(hooks.projection)
+    let pending = batch
+    let total = 0
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const written = count(await (super.updateAsync as any)({ $or: pending.map((d) => this.#guard(d)) }, stamped, write))
+      total += written
+      const after = await this.#read({ _id: { $in: pending.map((d) => d._id) } }, fields)
+      if (written === pending.length) {
+        await hooks.updated(pending, after)
+        return total
+      }
+      // Only a doc proven unwritten is retried: its `updatedAt` is still the one read, not this write's stamp.
+      // Every other doc counts as written and is logged and signalled: a needless signal is harmless, while a
+      // second write would apply an `$inc` twice.
+      const byId = new Map(after.map((d) => [String(d._id), d]))
+      const unwritten = new Map<string, Doc>()
+      for (const b of pending) {
+        const a = byId.get(String(b._id))
+        if (a && sameValue(a[field], b[field]) && !sameValue(a[field], stamp)) unwritten.set(String(b._id), b)
+      }
+      const done = pending.filter((b) => !unwritten.has(String(b._id)))
+      if (done.length > 0) await hooks.updated(done, after.filter((a) => !unwritten.has(String(a._id))))
+      if (unwritten.size === 0) return total
+      // Read again under the selector: a doc that left it is dropped, and so is one whose tracked fields still hold
+      // the guarded values (something other than a move refused it, such as a collection-hooks veto).
+      const ids = [...unwritten.values()].map((d) => d._id)
+      const fresh = await this.#read({ $and: [sel, { _id: { $in: ids } }] }, fields)
+      pending = fresh.filter((f) => tracked.some((k) => !isDeepStrictEqual(f[k], unwritten.get(String(f._id))![k])))
+      if (pending.length === 0) return total
     }
     throw new Error(`Sync.Collection(${this.#name()}): the doc kept changing during the write`)
   }
@@ -184,7 +323,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
 
   // `updatedAt` must not also sit in `$setOnInsert` (a conflict for the driver); the `$set` stamp wins.
   #withoutStampOnInsert(stamped: Record<string, any>): Record<string, any> {
-    const field = this.#published!.source.options.updatedAt
+    const field = this.#stampField()
     const onInsert = stamped.$setOnInsert as Record<string, unknown> | undefined
     if (!onInsert || !(field in onInsert)) return { ...stamped }
     const { [field]: _, ...rest } = onInsert
@@ -193,7 +332,17 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
 
   // The tracking projection of the first doc matching a Meteor selector, read through this collection's `find`.
   #project(selector: Record<string, any>): Promise<Doc[]> {
-    return this.find(selector, { fields: this.hooks.projection, limit: 1, transform: null } as any).fetchAsync() as Promise<Doc[]>
+    return this.#read(selector, this.hooks.projection, 1)
+  }
+
+  // Docs matching a Meteor selector with the given fields, read through this collection's `find`.
+  #read(selector: Record<string, any>, fields: Record<string, 1>, limit?: number): Promise<Doc[]> {
+    return this.find(selector, { fields, limit, transform: null } as any).fetchAsync() as Promise<Doc[]>
+  }
+
+  // The field the published collection stamps on each write.
+  #stampField(): string {
+    return this.#published!.source.options.updatedAt
   }
 
   #internals(): MeteorCollectionInternals {

@@ -5,6 +5,9 @@ import { Sync } from 'meteor/apartx:sync'
 
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
 const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
+// matb33:collection-hooks (in the test app) reads through the instance's `find` too, with `reactive: false`;
+// the package never passes that option.
+const ownRead = (args: any[]) => args[1]?.reactive !== false
 
 describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => {
   let n: string
@@ -25,7 +28,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     reads = 0
     const find = Notes.find.bind(Notes)
     ;(Notes as any).find = (...args: any[]) => {
-      reads++
+      if (ownRead(args)) reads++
       return (find as any)(...args)
     }
   })
@@ -104,10 +107,6 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual(events, [])
   })
 
-  it('updateAsync with multi is not implemented yet', async () => {
-    await assert.rejects(() => Notes.updateAsync({}, { $set: { a: 1 } }, { multi: true }), /not implemented/)
-  })
-
   it('upsert without _id inserts under a Meteor id and signals', async () => {
     const res: any = await (Notes.updateAsync as any)({ slug: 'a' }, { $set: { ownerId: 'u1', projectId: 'p1' } }, { upsert: true, _returnObject: true })
     assert.equal(res.numberAffected, 1)
@@ -158,6 +157,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     const find = Notes.find
     ;(Notes as any).find = (...args: any[]) => {
       const cursor = (find as any)(...args)
+      if (!ownRead(args)) return cursor
       return { fetchAsync: async () => {
         const docs = await cursor.fetchAsync()
         await Notes.untracked().deleteOne({ _id: 'a' } as any)
@@ -175,7 +175,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     let first = true
     ;(Notes as any).find = (...args: any[]) => {
       const cursor = (find as any)(...args)
-      if (!first) return cursor
+      if (!first || !ownRead(args)) return cursor
       first = false
       return { fetchAsync: async () => {
         const docs = await cursor.fetchAsync()
@@ -210,6 +210,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     let k = 0
     ;(Notes as any).find = (...args: any[]) => {
       const cursor = (find as any)(...args)
+      if (!ownRead(args)) return cursor
       return { fetchAsync: async () => {
         const docs = await cursor.fetchAsync()
         await Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'q' + ++k } })

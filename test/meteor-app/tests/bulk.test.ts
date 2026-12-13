@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict'
+import { MongoInternals } from 'meteor/mongo'
+import { Random } from 'meteor/random'
+import { Sync } from 'meteor/apartx:sync'
+
+const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
+const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
+// matb33:collection-hooks (in the test app) reads through the instance's `find` too, with `reactive: false`;
+// the package never passes that option.
+const ownRead = (args: any[]) => args[1]?.reactive !== false
+
+describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', () => {
+  let n: string
+  let Notes: InstanceType<typeof Sync.Collection<any>>
+  let events: any[]
+  let reads: number
+
+  const removals = () => db().collection('sync-removals').find({ collection: n }).toArray()
+  const raw = (id: string) => Notes.untracked().findOne({ _id: id } as any)
+  const seed = (count: number, fields: Record<string, unknown> = {}) =>
+    Notes.untracked().insertMany(Array.from({ length: count }, (_, i) => ({ _id: 'd' + i, ownerId: 'u1', projectId: 'p1', n: 0, ...fields })) as any)
+
+  beforeEach(() => {
+    Sync._reset()
+    events = []
+    Sync.configure({ signal: { publish: (e) => events.push(e), subscribe: () => () => {} } })
+    n = 't_' + Random.id()
+    Notes = new Sync.Collection<any>(n, { scope: true })
+    Notes.publish(rules)
+    reads = 0
+    const find = Notes.find.bind(Notes)
+    ;(Notes as any).find = (...args: any[]) => {
+      if (ownRead(args)) reads++
+      return (find as any)(...args)
+    }
+  })
+  after(() => Sync._reset())
+
+  // Runs `between` once, after the first read of the write and before the write itself.
+  const raceAfterFirstRead = (between: () => Promise<unknown>) => {
+    const find = Notes.find
+    let first = true
+    ;(Notes as any).find = (...args: any[]) => {
+      const cursor = (find as any)(...args)
+      if (!first || !ownRead(args)) return cursor
+      first = false
+      return { fetchAsync: async () => {
+        const docs = await cursor.fetchAsync()
+        await between()
+        return docs
+      } }
+    }
+  }
+
+  it('multi update applies $inc once per doc across batches', async () => {
+    await seed(1001)
+    assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $inc: { n: 1 } }, { multi: true }), 1001)
+    assert.equal(await Notes.untracked().countDocuments({ n: 1 }), 1001)
+    assert.equal(await Notes.untracked().countDocuments({ updatedAt: { $type: 'date' } }), 1001)
+  })
+
+  it('multi update returns { numberAffected } with _returnObject', async () => {
+    await seed(2)
+    assert.deepEqual(await (Notes.updateAsync as any)({}, { $set: { t: 1 } }, { multi: true, _returnObject: true }), { numberAffected: 2 })
+  })
+
+  it('multi update that changes the scope field logs every move', async () => {
+    await seed(3)
+    assert.equal(await Notes.updateAsync({ projectId: 'p1' }, { $set: { projectId: 'p2' } }, { multi: true }), 3)
+    assert.equal(await Notes.untracked().countDocuments({ projectId: 'p2' }), 3)
+    const logged = await removals()
+    assert.equal(logged.length, 3)
+    assert.ok(logged.every((e) => e.fields.projectId === 'p1'))
+    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+  })
+
+  it('multi update that cannot move docs reads once and logs nothing', async () => {
+    await seed(2)
+    assert.equal(await Notes.updateAsync({}, { $set: { title: 't' } }, { multi: true }), 2)
+    assert.equal(reads, 1)
+    assert.deepEqual(await removals(), [])
+    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+  })
+
+  it('multi update on no match returns 0 and leaves no trace', async () => {
+    assert.equal(await Notes.updateAsync({ ownerId: 'nobody' }, { $set: { projectId: 'p2' } }, { multi: true }), 0)
+    assert.deepEqual(events, [])
+  })
+
+  it('multi with upsert throws', async () => {
+    await assert.rejects(
+      () => Notes.updateAsync({}, { $set: { a: 1 } }, { multi: true, upsert: true }),
+      /updateAsync: multi with upsert is not supported/,
+    )
+  })
+
+  it('multi with a replacement document throws and writes nothing', async () => {
+    await seed(2)
+    await assert.rejects(() => Notes.updateAsync({}, { ownerId: 'u1', projectId: 'p2' }, { multi: true }))
+    assert.equal(await Notes.untracked().countDocuments({ projectId: 'p1' }), 2)
+    assert.deepEqual(events, [])
+  })
+
+  it('a moving multi update retries a doc moved concurrently: the log carries its current scope', async () => {
+    await seed(3)
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
+    assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $set: { projectId: 'p2' } }, { multi: true }), 3)
+    assert.equal(await Notes.untracked().countDocuments({ projectId: 'p2' }), 3)
+    const logged = await removals()
+    assert.equal(logged.length, 3)
+    assert.equal(logged.find((e) => e.id === 'd1').fields.projectId, 'p3')
+  })
+
+  it('a moving multi update with $inc never writes a doc twice', async () => {
+    // d0 already sits in p2: written in the first attempt, its tracked fields look unchanged afterwards.
+    await seed(3)
+    await Notes.untracked().updateOne({ _id: 'd0' } as any, { $set: { projectId: 'p2' } })
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
+    assert.equal(await Notes.updateAsync({}, { $inc: { n: 1 }, $set: { projectId: 'p2' } }, { multi: true }), 3)
+    for (const id of ['d0', 'd1', 'd2']) assert.equal((await raw(id))!.n, 1, id)
+  })
+
+  it('a doc that leaves the selector before the retry is dropped', async () => {
+    await seed(2)
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3', ownerId: 'u2' } }))
+    assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $set: { projectId: 'p2' } }, { multi: true }), 1)
+    assert.equal((await raw('d1'))!.projectId, 'p3')
+    assert.equal((await removals()).length, 1)
+  })
+
+  it('a doc that keeps moving during a multi update throws after 5 attempts', async () => {
+    await seed(2)
+    const find = Notes.find
+    let k = 0
+    ;(Notes as any).find = (...args: any[]) => {
+      const cursor = (find as any)(...args)
+      if (!ownRead(args)) return cursor
+      return { fetchAsync: async () => {
+        const docs = await cursor.fetchAsync()
+        if (docs.some((d: any) => d._id === 'd1' && d.projectId !== 'p2')) {
+          await Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'q' + ++k } })
+        }
+        return docs
+      } }
+    }
+    await assert.rejects(() => Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), new RegExp(`${n}.*kept changing`))
+    assert.equal((await raw('d0'))!.projectId, 'p2')
+    assert.equal((await removals()).length, 1)
+  })
+
+  it('removeAsync by selector logs every removed doc across batches', async () => {
+    await seed(1001)
+    assert.equal(await Notes.removeAsync({ ownerId: 'u1' }), 1001)
+    assert.equal(await Notes.untracked().countDocuments({}), 0)
+    assert.equal((await removals()).length, 1001)
+    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }, { collection: n, keys: ['u1'] }])
+  })
+
+  it('removeAsync by id string removes and logs one', async () => {
+    await seed(2)
+    assert.equal(await Notes.removeAsync('d1'), 1)
+    assert.ok(await raw('d0'))
+    const logged = await removals()
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].id, 'd1')
+  })
+
+  it('removeAsync with no match returns 0 and leaves no trace', async () => {
+    assert.equal(await Notes.removeAsync({ ownerId: 'nobody' }), 0)
+    assert.equal(await Notes.removeAsync(undefined as any), 0)
+    assert.deepEqual(events, [])
+  })
+
+  it('removeAsync of a doc moved concurrently logs its current scope', async () => {
+    await seed(2)
+    raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
+    assert.equal(await Notes.removeAsync({}), 2)
+    const logged = await removals()
+    assert.equal(logged.length, 2)
+    assert.equal(logged.find((e) => e.id === 'd1').fields.projectId, 'p3')
+  })
+
+  it('removeAsync on an unpublished collection throws', async () => {
+    const c = new Sync.Collection<any>('t_' + Random.id())
+    await c.untracked().insertOne({ _id: 'a' } as any)
+    await assert.rejects(() => c.removeAsync('a'), new RegExp((c as any)._name))
+    assert.equal(await c.untracked().countDocuments({}), 1)
+  })
+
+  it('dropCollectionAsync throws with a hint', async () => {
+    await seed(1)
+    await assert.rejects(() => Notes.dropCollectionAsync(), new RegExp(`Sync.Collection\\(${n}\\): dropCollectionAsync is not tracked; use untracked\\(\\).drop\\(\\)`))
+    const c = new Sync.Collection<any>('t_' + Random.id())
+    await assert.rejects(() => c.dropCollectionAsync(), /dropCollectionAsync is not tracked/)
+    assert.equal(await Notes.untracked().countDocuments({}), 1)
+  })
+})
