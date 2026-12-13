@@ -71,3 +71,17 @@ jobs:
           echo "$HOME/.meteor" >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run test:meteor
+
+  # Worker and transaction behaviour in real Chromium and WebKit (Playwright).
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm run test:browser
