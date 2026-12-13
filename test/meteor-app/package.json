@@ -2,7 +2,7 @@
   "name": "meteor-app",
   "private": true,
   "scripts": {
-    "test": "meteor test --once --driver-package meteortesting:mocha"
+    "test": "sh ../../scripts/meteor-test.sh"
   },
   "dependencies": {
     "@babel/runtime": "^7.23.5",

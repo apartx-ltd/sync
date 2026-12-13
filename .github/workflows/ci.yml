@@ -51,6 +51,7 @@ jobs:
   # The Meteor package (meteor/) against a real Meteor test app, with the library built from this checkout.
   meteor:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: test
     steps:
       - uses: actions/checkout@v4
