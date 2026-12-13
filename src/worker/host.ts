@@ -69,10 +69,16 @@ function perform(ops: TxOps, op: ApplyOp): Promise<unknown> {
  * The applier of the worker: `run` asks the page to run `apply` and executes its reads and writes inside
  * the open transaction, kept alive by `Dexie.waitFor` while the page thinks.
  */
-function remoteApplier(channel: Rpc, mutations: MutationSpec[], wait: () => number): Applier & { receive: Record<string, (args: any) => unknown> } {
+function remoteApplier(
+  channel: Rpc,
+  mutations: MutationSpec[],
+  wait: () => number,
+): Applier & { receive: Record<string, (args: any) => unknown>; gone(): void } {
   const byName = new Map(mutations.map((m) => [m.name, m]))
   const runs = new Map<number, ReturnType<typeof runQueue>>()
   let nextRun = 1
+  /** The port closed: no page can answer any more. */
+  let gone = false
   const over = () => new SyncError('internal', 'the transaction of this apply is over')
 
   return {
@@ -81,11 +87,13 @@ function remoteApplier(channel: Rpc, mutations: MutationSpec[], wait: () => numb
       return spec && { apply: spec.apply, online: spec.online }
     },
     async run(name, args, ops) {
+      // A core may still open a transaction after its port closed (an open that waited for the round lock):
+      // it rolls back at once instead of holding the tables for applyTimeout, waiting for no page.
+      if (gone) throw new ApplierGone()
       const id = nextRun++
       const queue = runQueue()
       runs.set(id, queue)
       try {
-        // A closed channel drops the event; the wait below then times out like a silent page.
         channel.emit('apply', { run: id, name, args })
         for (;;) {
           // The safety margin keeps Dexie's own timeout from firing before the queue's.
@@ -121,6 +129,11 @@ function remoteApplier(channel: Rpc, mutations: MutationSpec[], wait: () => numb
       'apply.fail'(fail: ApplyFail) {
         runs.get(fail.run)?.push({ t: 'fail', fail })
       },
+    },
+    /** The port closed: every run waiting for the page rolls back now, as with a lost channel; later runs at once. */
+    gone() {
+      gone = true
+      for (const [run, queue] of runs) queue.push({ t: 'fail', fail: { run, lost: true } })
     },
   }
 }
@@ -224,6 +237,7 @@ export function hostCore(port: Port, o: HostOptions = {}): void {
   })
   channel.on('kick', (payload?: { now?: true }) => core?.kick(payload?.now))
   port.onClose?.(() => {
+    applier?.gone()
     core?.close().catch(() => {})
   })
 }

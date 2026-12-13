@@ -347,6 +347,38 @@ describe('worker mode', () => {
     await sync.close()
   })
 
+  it('the port closes while the worker waits for apply in a replay: the transaction rolls back at once, not after applyTimeout', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const worker = inProcessWorker()
+    // Far above the bound checked below: the worker must not wait for a page it can no longer reach.
+    const sync = makeSync(pushGate(inProcessTransport(server, { user: 'u1' })), { worker, applyTimeout: 10_000 })
+    await sync.pull().catch(() => {})
+    await sync.mutate.inc({ id: 'a' })
+    const name = nameOf(sync)
+    const checkpoints = async () => ((await dump(name, ['_streams']))._streams as { checkpoint: unknown }[]).map((s) => s.checkpoint)
+    const before = await checkpoints()
+    put({ _id: 'a', title: 'New', n: 10 })
+    let dead = false
+    // The worker dies as it asks the page to replay: the request is lost with it.
+    worker.faults.worker = (m) => {
+      if (m?.t !== 'evt' || m.event !== 'apply' || dead) return 'deliver'
+      dead = true
+      queueMicrotask(() => worker.kill())
+      return 'drop'
+    }
+    const pulling = sync.pull()
+    pulling.catch(() => {})
+    expect(await until(() => dead)).toBe(true)
+    await expect(pulling).rejects.toMatchObject({ code: 'closed' })
+    // A read waits for the worker's open transaction to end: it ends by rolling back, without waiting applyTimeout.
+    const started = Date.now()
+    expect(await checkpoints()).toEqual(before)
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1 }])
+    await sync.close()
+  })
+
   it('a plain error of the page headers() stays a network failure: the row stays queued past pushAttempts, as in one thread', async () => {
     for (const mode of [false, undefined] as const) {
       const transport = httpTransport({

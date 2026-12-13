@@ -104,8 +104,17 @@ export function mulberry32(seed: number): () => number {
 const realSetImmediate = globalThis.setImmediate
 let pendingImmediates = 0
 let installed = 0
+const realWaitFor = Dexie.waitFor
+/**
+ * Worker mode: the waits of workers for their page inside a transaction (`Dexie.waitFor` in the host). Dexie
+ * keeps the transaction alive with a request per turn, so the system never looks idle while one lasts.
+ */
+const pageWaits = new Set<Promise<unknown>>()
 
-/** Counts the `setImmediate` callbacks still due, so the simulator can tell when every async chain is parked or done. */
+/**
+ * Counts the `setImmediate` callbacks still due, so the simulator can tell when every async chain is parked or
+ * done, and tracks the waits of workers for their page (`pageWaits`).
+ */
 function installImmediateCounter(): () => void {
   if (installed++ === 0) {
     const counting = ((fn: (...args: unknown[]) => void, ...args: unknown[]) => {
@@ -116,16 +125,38 @@ function installImmediateCounter(): () => void {
       })
     }) as unknown as typeof setImmediate
     globalThis.setImmediate = counting
+    Dexie.waitFor = ((what: PromiseLike<unknown>, timeout?: number) => {
+      // The host waits for a plain promise (its run queue), which settles once the page answered or the wait timed out.
+      const waited = Promise.resolve(what).then(
+        () => {},
+        () => {},
+      )
+      pageWaits.add(waited)
+      void waited.then(() => pageWaits.delete(waited))
+      return realWaitFor(what, timeout)
+    }) as typeof Dexie.waitFor
   }
   return () => {
-    if (--installed === 0) globalThis.setImmediate = realSetImmediate
+    if (--installed > 0) return
+    globalThis.setImmediate = realSetImmediate
+    Dexie.waitFor = realWaitFor
   }
 }
 
-/** Waits until no IndexedDB work is due: every promise chain is now parked at a gate or finished. */
+/**
+ * Waits until no IndexedDB work is due: every promise chain is now parked at a gate or finished. While a worker
+ * waits for its page, its transaction is busy by design: settle waits for those waits to end (each is bounded by
+ * its applyTimeout) without counting turns, so how many turns fit in a wait (the speed of the machine) never
+ * decides whether the system went idle.
+ */
 async function settle(): Promise<void> {
   let quiet = 0
   for (let i = 0; i < 1_000_000; i++) {
+    if (pageWaits.size > 0) {
+      await Promise.all([...pageWaits])
+      quiet = 0
+      continue
+    }
     await new Promise<void>((resolve) => realSetImmediate(resolve))
     if (pendingImmediates === 0) {
       if (++quiet >= 3) return
@@ -1497,7 +1528,8 @@ class Simulation {
       },
     )
     await settle()
-    // The page stopped answering: the worker gives up after APPLY_TIMEOUT, a real timer `settle()` does not see.
+    // The page stopped answering: the worker gives up after APPLY_TIMEOUT, which `settle()` waits for; the page's
+    // own timers of the exchange are real ones it does not see.
     if (unresponsive && !ONLINE.has(name) && outcome === 'pending') {
       let timer: ReturnType<typeof setTimeout> | undefined
       const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, 50 * APPLY_TIMEOUT)))
