@@ -6,4 +6,5 @@ if (Meteor.isServer) {
   await import('./writes.test')
   await import('./bulk.test')
   await import('./collection-hooks.test')
+  await import('./transport.test')
 }

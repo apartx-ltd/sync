@@ -1,6 +1,7 @@
 import type { MutationHandler } from '@apartx/sync/server'
 import { Collection } from './server/collection'
 import { bus, configure, reset, server } from './server/state'
+import './server/transport'
 import type { Ctx } from './server/state'
 
 export type { SyncCollectionDef, SyncCollectionOptions } from './server/collection'
