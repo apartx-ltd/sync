@@ -2,6 +2,7 @@ import type { Core, CoreConfig, CoreEvents } from '../core'
 import type { MutationDef } from '../define'
 import { HTTP_DESCRIPTOR, type HttpDescriptor } from '../http-transport'
 import { SyncError, type Transport } from '../protocol'
+import { VERSION } from '../version'
 import type { QueryEngine } from '../query/engine'
 import type { OnlineOutcome } from '../write/overlay'
 import { storable, txFrom, type TxOps } from '../write/tx'
@@ -61,13 +62,19 @@ export function remoteCore(
   const unsubscribeSignal = spec.kind === 'page' ? transport.onSignal?.(() => channel.emit('kick')) : undefined
 
   const payload: InitPayload = {
+    version: VERSION,
     config,
     mutations: Object.values(mutations).map((def) => ({ name: def.name, apply: Boolean(def.apply), online: def.online === true })),
     transport: spec,
     applyTimeout,
   }
   const inited = channel.call('init', payload)
-  inited.catch(() => {})
+  // A worker that fails to start (version mismatch, load error) leaves `ready` rejected and the status in error.
+  inited.catch((error: unknown) => {
+    if (closed) return
+    const failure = error instanceof SyncError ? { code: error.code, message: error.message } : { code: 'internal', message: error instanceof Error ? error.message : String(error) }
+    events.status({ error: failure })
+  })
 
   /** Calls `method` once the worker is initialised. */
   const call = <T = unknown>(method: string, args?: unknown): Promise<T> => inited.then(() => channel.call<T>(method, args))

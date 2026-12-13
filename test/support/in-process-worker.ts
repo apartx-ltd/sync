@@ -34,22 +34,30 @@ function faulty(port: Port, fault: () => ((message: unknown) => Fault) | undefin
  * A "worker" in this process: a `memoryPorts` pair with `hostCore` on the far side. Messages are
  * cloned and delivered asynchronously; `faults` drops or delays them; `kill()` ends both sides.
  */
-export function inProcessWorker(): WorkerLike & { kill(): void; faults: Faults } {
+export function inProcessWorker(o: { version?: string } = {}): WorkerLike & { kill(): void; faults: Faults } {
   const faults: Faults = {}
   const { a, b, kill } = memoryPorts()
   const page = faulty(a, () => faults.page)
-  hostCore(faulty(b, () => faults.worker))
-  const listeners = new Map<(e: { data: unknown }) => void, () => void>()
+  hostCore(faulty(b, () => faults.worker), o.version)
+  const post = (message: unknown) => page.post(message)
+  // One entry per (type, callback): `error` and `messageerror` fire when the worker dies, like a real Worker.
+  const listeners = new Map<string, () => void>()
+  const key = (type: string, cb: object) => `${type}:${keys.get(cb) ?? (keys.set(cb, ++seq), seq)}`
+  const keys = new WeakMap<object, number>()
+  let seq = 0
   return {
     faults,
     kill: () => kill('a'),
-    postMessage: (message) => page.post(message),
-    addEventListener(_type, cb) {
-      if (!listeners.has(cb)) listeners.set(cb, page.listen((data) => cb({ data })))
+    postMessage: post,
+    addEventListener(type, cb) {
+      const k = key(type, cb)
+      if (listeners.has(k)) return
+      listeners.set(k, type === 'message' ? page.listen((data) => cb({ data })) : type === 'error' ? page.onClose!(() => cb({ data: undefined })) : () => {})
     },
-    removeEventListener(_type, cb) {
-      listeners.get(cb)?.()
-      listeners.delete(cb)
+    removeEventListener(type, cb) {
+      const k = key(type, cb)
+      listeners.get(k)?.()
+      listeners.delete(k)
     },
     terminate: () => page.close(),
   }

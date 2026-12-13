@@ -15,7 +15,7 @@ export type TransportSpec =
   | { kind: 'http'; url: string; timeout?: number; headers: boolean }
   | { kind: 'page'; push: boolean; digest: boolean; signal: boolean }
 
-export type InitPayload = { config: CoreConfig; mutations: MutationSpec[]; transport: TransportSpec; applyTimeout: number }
+export type InitPayload = { version: string; config: CoreConfig; mutations: MutationSpec[]; transport: TransportSpec; applyTimeout: number }
 
 /** An error as data: `plain` is any error that is neither a `SyncError` nor a `SyncRejected`. */
 export type ErrorData = { kind: 'sync'; code: SyncErrorCode; message: string } | { kind: 'rejected'; reason: Reason } | { kind: 'plain'; message: string }

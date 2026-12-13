@@ -5,6 +5,8 @@ import { defineCollection, defineMutation } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { httpTransport } from '../src/http-transport'
 import { SyncError, SyncRejected, type Transport } from '../src/protocol'
+import { VERSION } from '../src/version'
+import { portOf } from '../src/worker/port'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { fetchHandler } from '../src/server/fetch-handler'
 import { memorySource } from '../src/server/memory-source'
@@ -309,12 +311,15 @@ describe('worker mode', () => {
       }
       return 'deliver'
     }
-    // The page cannot yet learn that its worker died (`portOf` has no `onClose` until Task 6): the pull is left pending.
-    void sync.pull().catch(() => {})
+    const pulling = sync.pull()
+    pulling.catch(() => {})
     expect(await until(() => dead)).toBe(true)
+    // The page learns its worker died (the Worker's `error` event): the pending pull rejects.
+    await expect(pulling).rejects.toMatchObject({ code: 'closed' })
     // A read waits for the worker's open transaction to end, which it does by rolling back.
     expect(await checkpoints()).toEqual(before)
     expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1 }])
+    await sync.close()
   })
 
   it('a plain error of the page headers() stays a network failure: the row stays queued past pushAttempts, as in one thread', async () => {
@@ -450,5 +455,50 @@ describe('worker mode', () => {
     await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'closed' })
     await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
     await expect(sync.push()).rejects.toMatchObject({ code: 'closed' })
+  })
+
+  it('a worker file of another version: ready rejects bad_request naming both versions, status.error is set', async () => {
+    const { server } = setup()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker: inProcessWorker({ version: '0.0.0' }) })
+    const failure = await sync.ready.then(
+      () => undefined,
+      (e: unknown) => e as SyncError,
+    )
+    expect(failure).toBeInstanceOf(SyncError)
+    expect(failure).toMatchObject({ code: 'bad_request' })
+    expect(failure!.message).toContain('worker file version 0.0.0 does not match the library version')
+    expect(failure!.message).toContain(VERSION)
+    expect(failure!.message).toContain('update the copied worker file')
+    expect(sync.status.current.error).toMatchObject({ code: 'bad_request' })
+    await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'bad_request' })
+    await sync.close()
+  })
+
+  it('a worker that dies before init: ready rejects closed, status.error is set, mutate does not hang', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    worker.kill()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    await expect(sync.ready).rejects.toMatchObject({ code: 'closed' })
+    await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'closed' })
+    expect(sync.status.current.error).toMatchObject({ code: 'closed' })
+    await sync.close()
+  })
+
+  it('portOf turns the Worker error and messageerror events into onClose', () => {
+    const handlers = new Map<string, () => void>()
+    const target = {
+      postMessage() {},
+      addEventListener: (type: string, cb: (e: { data: unknown }) => void) => void handlers.set(type, () => cb({ data: undefined })),
+      removeEventListener: (type: string) => void handlers.delete(type),
+    }
+    const port = portOf(target)
+    const closed = vi.fn()
+    const off = port.onClose!(closed)
+    handlers.get('error')!()
+    handlers.get('messageerror')!()
+    expect(closed).toHaveBeenCalledTimes(2)
+    off()
+    expect(handlers.size).toBe(0)
   })
 })

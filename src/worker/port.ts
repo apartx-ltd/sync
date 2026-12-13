@@ -3,7 +3,7 @@ import { SyncError, SyncRejected, type SyncErrorCode } from '../protocol'
 /**
  * One end of a message channel; a Worker and `self` in a worker both fit after `portOf`.
  * `onClose` is optional: ports that can learn of the other side going away (memoryPorts) implement
- * it so `rpc` rejects pending calls; `portOf` cannot know and leaves it out.
+ * it so `rpc` rejects pending calls; `portOf` implements it from the Worker's `error` and `messageerror`.
  */
 export interface Port {
   post(message: unknown): void
@@ -14,8 +14,8 @@ export interface Port {
 
 export function portOf(target: {
   postMessage(m: unknown): void
-  addEventListener(t: 'message', cb: (e: { data: unknown }) => void): void
-  removeEventListener(t: 'message', cb: (e: { data: unknown }) => void): void
+  addEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: { data: unknown }) => void): void
+  removeEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: { data: unknown }) => void): void
   terminate?(): void
 }): Port {
   return {
@@ -26,6 +26,17 @@ export function portOf(target: {
       return () => target.removeEventListener('message', handler)
     },
     close: () => target.terminate?.(),
+    // A Worker that fails to load or throws fires `error`; one that cannot read a message, `messageerror`.
+    // Either way the other side cannot be relied on any more.
+    onClose(cb) {
+      const handler = () => cb()
+      target.addEventListener('error', handler)
+      target.addEventListener('messageerror', handler)
+      return () => {
+        target.removeEventListener('error', handler)
+        target.removeEventListener('messageerror', handler)
+      }
+    },
   }
 }
 
@@ -207,6 +218,11 @@ export function memoryPorts(o?: { fault?(message: unknown, from: 'a' | 'b'): 'dr
     },
     close: kill,
     onClose(cb) {
+      if (dead) {
+        // Already gone (killed before this side attached): tell it, as a Worker that failed to start does.
+        queueMicrotask(cb)
+        return () => {}
+      }
       closers.add(cb)
       return () => closers.delete(cb)
     },

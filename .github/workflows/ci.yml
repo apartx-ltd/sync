@@ -48,6 +48,17 @@ jobs:
             grep -q "\"$entry/package.json\"" pack.json || { echo "missing $entry/package.json in the tarball"; exit 1; }
           done
 
+      # The worker file is copied by apps as a static asset: one classic script, nothing to resolve at runtime.
+      - name: Worker file is self-contained
+        run: |
+          grep -q '"dist/worker.js"' pack.json || { echo "dist/worker.js is missing from the tarball"; exit 1; }
+          if grep -Eq '^[[:space:]]*import[[:space:]]*[{"'"'"'*A-Za-z_$]' dist/worker.js; then
+            echo "dist/worker.js has a top-level import"; exit 1
+          fi
+          if grep -qi 'mingo' dist/worker.js; then
+            echo "dist/worker.js mentions mingo"; exit 1
+          fi
+
   # The Meteor package (meteor/) against a real Meteor test app, with the library built from this checkout.
   meteor:
     runs-on: ubuntu-latest

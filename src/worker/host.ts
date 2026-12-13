@@ -2,6 +2,7 @@ import Dexie from 'dexie'
 import { createCore, type Core } from '../core'
 import { httpTransport } from '../http-transport'
 import { SyncError, type Transport } from '../protocol'
+import { VERSION } from '../version'
 import { ApplierGone, type Applier } from '../write/applier'
 import type { TxOps } from '../write/tx'
 import { unsettle, type ApplyFail, type ApplyOp, type ErrorData, type Failed, type InitPayload, type MutationSpec, type Settled, type TransportSpec } from './messages'
@@ -152,8 +153,11 @@ function workerTransport(channel: Rpc, spec: TransportSpec, requestTimeout: numb
   return transport
 }
 
-/** Serves one core over `port`: created by the `init` call, closed with the port. */
-export function hostCore(port: Port): void {
+/**
+ * Serves one core over `port`: created by the `init` call, closed with the port. `version` is the library
+ * version of this worker file (tests pass another to play an outdated copy).
+ */
+export function hostCore(port: Port, version: string = VERSION): void {
   const channel = rpc(port)
   let core: Core | undefined
   let applier: ReturnType<typeof remoteApplier> | undefined
@@ -177,8 +181,11 @@ export function hostCore(port: Port): void {
   }
 
   channel.serve({
-    init({ config, mutations, transport, applyTimeout }: InitPayload) {
+    init({ version: pageVersion, config, mutations, transport, applyTimeout }: InitPayload) {
       if (core) throw new SyncError('bad_request', 'the worker is already initialised')
+      if (pageVersion !== version) {
+        throw new SyncError('bad_request', `worker file version ${version} does not match the library version ${pageVersion}: update the copied worker file`)
+      }
       applier = remoteApplier(channel, mutations, applyTimeout)
       core = createCore(
         config,
