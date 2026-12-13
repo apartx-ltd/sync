@@ -22,7 +22,10 @@ function cloneable(value: unknown): unknown {
   }
 }
 
-const isFailed = (answer: unknown): answer is Failed => typeof answer === 'object' && answer !== null && 'failed' in answer
+/** Calls that a close cuts short end quietly in one thread (a round or push stops without an error). */
+const QUIET = new Set(['pull', 'push', 'resync', 'setScopes'])
+
+const isFailed =(answer: unknown): answer is Failed => typeof answer === 'object' && answer !== null && 'failed' in answer
 
 /**
  * The page side of a core in a worker: the same `Core`, every call a message. The page runs `apply` when
@@ -85,8 +88,43 @@ export function remoteCore(
     events.status({ error: errorValue(error) })
   })
 
-  /** Calls `method` once the worker is initialised. */
-  const call = <T = unknown>(method: string, args?: unknown): Promise<T> => inited.then(() => channel.call<T>(method, args))
+  /** Calls still waiting for the worker; `close()` lets them settle before it shuts the channel. */
+  const flights = new Set<{ result: Promise<unknown>; giveUp(): void }>()
+
+  /**
+   * Calls `method` once the worker is initialised. After `close()` it rejects `closed` at once. A call in
+   * flight at `close()` gets the worker's own answer, or, when none comes in time, the one-thread outcome
+   * of a call cut short by close: these methods end quietly, the others reject `closed`.
+   */
+  function call<T = unknown>(method: string, args?: unknown): Promise<T> {
+    if (closed) return Promise.reject(new SyncError('closed', 'sync is closed'))
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const result = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)))
+    const flight = {
+      result,
+      giveUp: () => (QUIET.has(method) ? resolve(undefined as T) : reject(new SyncError('closed', 'sync is closed'))),
+    }
+    flights.add(flight)
+    inited
+      .then(() => channel.call<T>(method, args))
+      .then(resolve, reject)
+      .finally(() => flights.delete(flight))
+    return result
+  }
+
+  /** Waits up to `applyTimeout` for the calls in flight, settles the rest as one thread would, then shuts the channel. */
+  async function drain(): Promise<void> {
+    if (flights.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, applyTimeout)))
+      await Promise.race([Promise.allSettled([...flights].map((f) => f.result)), bound])
+      clearTimeout(timer)
+    }
+    for (const flight of flights) flight.giveUp()
+    flights.clear()
+    channel.close()
+  }
 
   /** A fire-and-forget call: a failure is warned about unless closed. */
   function fire(method: string): void {
@@ -207,9 +245,10 @@ export function remoteCore(
           await inited
           await channel.call('close', undefined, { timeout: 5000 })
         } catch {
-          // The worker failed to start or is gone: terminating it below is all that is left.
+          // The worker failed to start or is gone: terminating it is all that is left.
         }
-        channel.close()
+        // As in one thread, close() does not wait for a round it cut short; the channel stays up for its answer.
+        void drain()
       })()
       return closing
     },

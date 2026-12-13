@@ -324,8 +324,9 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       closed = true
       unlistenVisible()
       await core.close()
-      // Worker mode: this thread's own read connection (in one thread the core closed the shared one).
-      if (options.worker !== undefined) await database.then((db) => db.close(), () => {})
+      // Worker mode: this thread's own read connection (in one thread the core closed the shared one). Not
+      // awaited: its open waits for the round lock, which a round the close cut short may still hold.
+      if (options.worker !== undefined) void database.then((db) => db.close(), () => {})
     },
     ready,
   }

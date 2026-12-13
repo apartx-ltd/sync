@@ -457,6 +457,37 @@ describe('worker mode', () => {
     await expect(sync.push()).rejects.toMatchObject({ code: 'closed' })
   })
 
+  it('close() while the worker never answers a pull: close resolves, the pull resolves within applyTimeout, the worker is terminated', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    worker.faults.page = (m) => (isCall(m, 'pull') ? 'drop' : 'deliver')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 200 })
+    await sync.ready
+    const pulling = sync.pull()
+    const started = Date.now()
+    await sync.close()
+    expect(Date.now() - started).toBeLessThan(200)
+    expect(terminate).not.toHaveBeenCalled() // the channel waits for the pull's answer
+    await expect(pulling).resolves.toBeUndefined()
+    expect(Date.now() - started).toBeGreaterThanOrEqual(190)
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(terminate).toHaveBeenCalled()
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+  })
+
+  it('close() while the worker never answers a mutate: the mutate rejects closed after applyTimeout', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    worker.faults.page = (m) => (isCall(m, 'mutate') ? 'drop' : 'deliver')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 200 })
+    await sync.ready
+    const mutating = sync.mutate.inc({ id: 'a' })
+    mutating.catch(() => {})
+    await sync.close()
+    await expect(mutating).rejects.toMatchObject({ code: 'closed' })
+  })
+
   it('a worker file of another version: ready rejects bad_request naming both versions, status.error is set', async () => {
     const { server } = setup()
     const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker: inProcessWorker({ version: '0.0.0' }) })
