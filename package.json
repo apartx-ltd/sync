@@ -45,8 +45,9 @@
   },
   "scripts": {
     "build": "sh scripts/build.sh",
-    "check": "sh scripts/check-runes.sh && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "check": "sh scripts/check-runes.sh && tsc --noEmit && tsc --noEmit -p tsconfig.node.json && sh scripts/check-versions.sh && tsc --noEmit -p tsconfig.meteor.json",
     "test": "vitest run",
+    "test:meteor": "sh scripts/meteor-test.sh",
     "test:sim": "SIM_SEEDS=${SIM_SEEDS:-200} vitest run test/sim.test.ts test/sim-mongo.test.ts"
   },
   "peerDependencies": {
@@ -68,6 +69,7 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/meteor": "^2.9.11",
     "@types/node": "^22.20.8",
     "dexie": "^4.4.7",
     "fake-indexeddb": "^6.2.9",

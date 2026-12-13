@@ -10,7 +10,7 @@ export default defineConfig({
         test: {
           name: 'node',
           include: ['test/**/*.test.ts'],
-          exclude: ['**/node_modules/**', ...svelteTests],
+          exclude: ['**/node_modules/**', 'test/meteor-app/**', ...svelteTests],
           setupFiles: ['fake-indexeddb/auto'],
         },
       },

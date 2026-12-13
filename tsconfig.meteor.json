@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["meteor", "node"],
+    "noEmit": true,
+    "paths": {
+      "@apartx/sync/server-mongo": ["./src/server-mongo/index.ts"],
+      "@apartx/sync/server": ["./src/server/index.ts"]
+    }
+  },
+  "include": ["meteor/**/*.ts"],
+  "exclude": []
+}
