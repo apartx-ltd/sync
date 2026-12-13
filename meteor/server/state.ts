@@ -28,7 +28,7 @@ let config: SyncConfig = {}
 let instance: MongoSyncServer<Ctx> | undefined
 const registry = new Map<string, Published<Ctx, any>>()
 const accessValues = new Map<string, (ctx: Ctx) => string[] | Promise<string[]>>()
-const listeners =new Set<(event: SignalEvent) => void>()
+const listeners = new Set<(event: SignalEvent) => void>()
 const users = new WeakMap<object, string>()
 
 const localBus: SignalBus = {

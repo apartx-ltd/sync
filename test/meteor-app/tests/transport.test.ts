@@ -43,13 +43,20 @@ describe('Meteor methods transport', () => {
 
   it('responses hold only EJSON values', async () => {
     await Notes.insertAsync({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
-    const res = await call('u1', 'pull', pullOf(n, 'p1'))
+    Sync.methods({ 'notes/echo': async (_ctx, args) => ({ echoed: args, at: new Date(0) }) })
     const walk = (v: any, path: string) => {
       assert.notEqual(v, undefined, path)
       if (v && typeof v === 'object' && !(v instanceof Date)) for (const k of Object.keys(v)) walk(v[k], `${path}.${k}`)
     }
-    walk(res, 'res')
-    assert.deepEqual(EJSON.parse(EJSON.stringify(res)), res)
+    const responses = [
+      await call('u1', 'pull', pullOf(n, 'p1')),
+      await call('u1', 'digest', { collection: n, scope: 'p1', want: 'total' }),
+      await call('u1', 'push', { ...pushOf('notes/echo', { x: 1 }), online: true }),
+    ]
+    for (const res of responses) {
+      walk(res, 'res')
+      assert.deepEqual(EJSON.parse(EJSON.stringify(res)), res)
+    }
   })
 
   it('pull without a user is unauthorized', async () => {

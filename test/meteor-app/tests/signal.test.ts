@@ -115,6 +115,22 @@ describe('signal publication', () => {
     assert.equal(errors.length, 1)
   })
 
+  it('an access(ctx) that throws reports, then the publication is ready and silent', async () => {
+    const errors: any[] = []
+    await setup({ onError: (e: any) => errors.push(e) })
+    const bad = 't_' + Random.id()
+    new Sync.Collection<any>(bad, { scope: true }).publish({
+      access: { field: 'ownerId', values: () => { throw new Error('boom') } },
+      scope: 'projectId',
+    })
+    const s = subscribe('u1')
+    await s.done
+    assert.deepEqual(s.calls, [['ready']])
+    assert.equal(errors.length, 1)
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.deepEqual(s.calls, [['ready']])
+  })
+
   it('methods: false makes the publication ready without documents', async () => {
     await setup({ methods: false })
     const s = subscribe('u1')

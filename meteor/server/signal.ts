@@ -43,9 +43,17 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
   })
 
   const next = new Map<string, Set<string> | null>()
-  for (const name of published().keys()) {
-    const access = accessOf(name)
-    next.set(name, access ? new Set(await access(ctx)) : null)
+  try {
+    for (const name of published().keys()) {
+      if (stopped) return
+      const access = accessOf(name)
+      next.set(name, access ? new Set(await access(ctx)) : null)
+    }
+  } catch (err) {
+    ;(currentConfig().onError ?? ((e: unknown) => console.error(e)))(err, {})
+    stopped = true
+    unsubscribe()
+    return this.ready()
   }
   if (stopped) return
   for (const name of next.keys()) {
