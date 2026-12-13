@@ -27,6 +27,23 @@ async function inTx<R>(db: Dexie, fn: (tx: MutationTx) => Promise<R>, flush = tr
 }
 
 describe('createTxBuffer + txFrom', () => {
+  it('a selector read goes through the filter cursor of select, never all; ops without select fall back to all, same result', async () => {
+    const db = await setup([{ _id: 'a', n: 1 }, { _id: 'b', n: 2 }, { _id: 'c', n: 3 }])
+    await db.transaction('rw', db.tables, async () => {
+      const { ops } = createTxBuffer(db, defs)
+      await ops.put('notes', { _id: 'd', n: 4 })
+      await ops.remove('notes', 'c')
+      let allCalls = 0
+      const streaming = txFrom({ ...ops, all: (c) => (allCalls++, ops.all(c)) }, ['notes'], engine)
+      const fallback = txFrom({ ...ops, select: undefined }, ['notes'], engine)
+      const fromSelect = await streaming.notes.find({ n: { $gte: 2 } }).fetchAsync()
+      expect(allCalls).toBe(0)
+      expect(fromSelect).toEqual([{ _id: 'b', n: 2 }, { _id: 'd', n: 4 }])
+      expect(await fallback.notes.find({ n: { $gte: 2 } }).fetchAsync()).toEqual(fromSelect)
+    })
+    db.close()
+  })
+
   it('exposes one collection per def and nothing else', async () => {
     const db = await setup()
     await inTx(db, async (tx) => {

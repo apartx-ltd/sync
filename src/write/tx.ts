@@ -22,6 +22,11 @@ export interface TxOps {
   get(collection: string, id: string): Promise<Doc | undefined>
   /** Every doc of the collection as the mutation sees it: the table with the buffered writes applied. */
   all(collection: string): Promise<Doc[]>
+  /**
+   * Optional: the docs of `all` that `match` accepts, in the same order, without holding the others in
+   * memory. Without it `txFrom` filters `all`.
+   */
+  select?(collection: string, match: (doc: Doc) => boolean): Promise<Doc[]>
   /** Buffers a write; `doc` must be storable and carry the string `_id` it is written under. */
   put(collection: string, doc: Doc): Promise<void>
   remove(collection: string, id: string): Promise<void>
@@ -52,22 +57,26 @@ export function createTxBuffer(db: Dexie, defs: CollectionDef[]): { ops: TxOps; 
     docs.set(id, doc)
   }
 
+  /** The table with the buffered writes applied, only the docs `match` accepts: a filter cursor, not the whole table. */
+  async function select(collection: string, match: (doc: Doc) => boolean): Promise<Doc[]> {
+    const docs = buffered(collection)
+    // Rows read from IndexedDB are fresh copies; buffered docs are cloned and come last.
+    const result: Doc[] = await db
+      .table(collection)
+      .filter((doc: Doc) => !docs.has(doc._id) && match(doc))
+      .toArray()
+    for (const doc of docs.values()) if (doc && match(doc)) result.push(structuredClone(doc))
+    return result
+  }
+
   const ops: TxOps = {
     async get(collection, id) {
       const docs = buffered(collection)
       const doc: Doc | undefined = docs.has(id) ? (docs.get(id) ?? undefined) : await db.table(collection).get(id)
       return doc && structuredClone(doc)
     },
-    async all(collection) {
-      const docs = buffered(collection)
-      // Rows read from IndexedDB are fresh copies; buffered docs are cloned and come last.
-      const result: Doc[] = await db
-        .table(collection)
-        .filter((doc: Doc) => !docs.has(doc._id))
-        .toArray()
-      for (const doc of docs.values()) if (doc) result.push(structuredClone(doc))
-      return result
-    },
+    all: (collection) => select(collection, () => true),
+    select: (collection, match) => select(collection, match),
     async put(collection, doc) {
       buffered(collection)
       if (typeof doc?._id !== 'string' || doc._id === '') {
@@ -107,7 +116,8 @@ export function txFrom(ops: TxOps, collections: string[], engine: QueryEngine): 
     selector: Selector,
     options: { sort?: SortSpec; limit?: number; skip?: number },
   ): Promise<Doc[]> {
-    let result = (await ops.all(collection)).filter(engine.matcher(selector))
+    const match = engine.matcher(selector)
+    let result = ops.select ? await ops.select(collection, match) : (await ops.all(collection)).filter(match)
     if (options.sort) result = result.sort(engine.sorter(options.sort))
     const skip = options.skip ?? 0
     return result.slice(skip, options.limit === undefined ? undefined : skip + options.limit)
