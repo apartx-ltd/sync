@@ -106,46 +106,78 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
    * signalling; with `upsert`, an inserted doc gets a string `_id` (the selector's, the inserted doc's, or Meteor's).
    * Returns what `Mongo.Collection#updateAsync` returns. `upsertAsync` is the native one, which calls this.
    */
-  override async updateAsync(selector: any, modifier: any, options: any = {}): Promise<any> {
+  override async updateAsync(selector: any, modifier: any, options?: any): Promise<any> {
     const hooks = this.hooks
-    if (options.multi) throw new Error('not implemented')
+    const opts = options ?? {}
+    if (opts.multi) throw new Error('not implemented')
     const sel = (Mongo.Collection as unknown as MeteorCollectionStatics)._rewriteSelector(selector)
     const replacement = !Object.keys(modifier ?? {}).some((k) => k.startsWith('$'))
-    const stamped = replacement ? hooks.replace(modifier) : hooks.update(modifier)
-    const [before] = await this.#project(sel)
-    if (!before) {
-      if (!options.upsert) return options._returnObject ? { numberAffected: 0 } : 0
-      return this.#upsertInsert(sel, stamped, replacement, options)
-    }
-    const { upsert: _, ...rest } = options
-    const result = await (super.updateAsync as any)({ $and: [sel, { _id: before._id }] }, stamped, rest)
-    if (!(typeof result === 'number' ? result : result?.numberAffected)) return result
-    if (replacement || hooks.moves(modifier)) {
-      await hooks.updated([before], await this.#project({ _id: before._id }))
+    const stamped = replacement ? hooks.replace(modifier) : this.#withoutStampOnInsert(hooks.update(modifier))
+    const moves = replacement || hooks.moves(modifier)
+    const { upsert: _, ...rest } = opts
+    // Up to 5 attempts while other writers keep changing the tracked fields of the doc.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const [before] = await this.#project(sel)
+      if (!before) {
+        if (!opts.upsert) return opts._returnObject ? { numberAffected: 0 } : 0
+        return this.#upsertInsert(sel, stamped, replacement, opts)
+      }
+      // A write that can move the doc only applies while its tracked fields still hold the values read, so
+      // the move is logged from the access value and scope the doc really leaves.
+      const guard = moves ? this.#guard(before) : { _id: before._id }
+      const result = await (super.updateAsync as any)({ $and: [sel, guard] }, stamped, rest)
+      if (!(typeof result === 'number' ? result : result?.numberAffected)) {
+        if (moves) continue
+        return result
+      }
+      if (moves) {
+        await hooks.updated([before], await this.#project({ _id: before._id }))
+        return result
+      }
+      hooks.touched([before])
       return result
     }
-    hooks.touched([before])
-    return result
+    throw new Error(`Sync.Collection(${this.#name()}): the doc kept changing during the write`)
+  }
+
+  // Matches the doc only while its `_id` and tracked fields hold the values of `before`.
+  #guard(before: Doc): Record<string, unknown> {
+    const guard: Record<string, unknown> = {}
+    for (const f of Object.keys(this.hooks.projection)) guard[f] = before[f] === undefined ? { $exists: false } : before[f]
+    return guard
   }
 
   // No doc matched the read before the write: insert under a string `_id`, then signal what the write did.
   async #upsertInsert(sel: Record<string, any>, stamped: Record<string, any>, replacement: boolean, options: any): Promise<any> {
     const hooks = this.hooks
-    const doc = replacement ? { ...stamped } : this.#withoutStampOnInsert(stamped)
+    const doc = { ...stamped }
+    const fromSelector = typeof sel._id === 'string' ? sel._id : typeof sel._id?.$eq === 'string' ? sel._id.$eq : undefined
     const own = replacement ? doc._id : doc.$setOnInsert?._id
-    if (typeof sel._id !== 'string' && typeof own !== 'string') {
+    let id = fromSelector ?? (typeof own === 'string' ? own : undefined)
+    if (id === undefined) {
       if (sel._id !== undefined || own !== undefined) throw new SyncError('bad_request', 'upsert needs a string _id')
-      const id = typeof options.insertedId === 'string' ? options.insertedId : this.#internals()._makeNewID()
-      if (replacement) doc._id = id
-      else doc.$setOnInsert = { ...doc.$setOnInsert, _id: id }
+      id = typeof options.insertedId === 'string' ? options.insertedId : this.#internals()._makeNewID()
     }
-    const result = await (super.updateAsync as any)(sel, doc, { ...options, _returnObject: true })
+    // The insert attempt is pinned to `id`, so it never updates a doc of the selector that appeared meanwhile;
+    // the `_id` it carries in the filter is the inserted doc's (Mongo and Meteor both take it from there).
+    let filter = sel
+    if (fromSelector === undefined) {
+      filter = { $and: [sel, { _id: id }] }
+      if (replacement) delete doc._id
+      else if (own === id) {
+        const { _id: _, ...onInsert } = doc.$setOnInsert
+        if (Object.keys(onInsert).length > 0) doc.$setOnInsert = onInsert
+        else delete doc.$setOnInsert
+      }
+    }
+    const result = await (super.updateAsync as any)(filter, doc, { ...options, _returnObject: true })
     if (result.insertedId !== undefined) {
       const [inserted] = await this.#project({ _id: result.insertedId })
       if (inserted) hooks.inserted(inserted)
     } else if (result.numberAffected) {
-      // The doc appeared between the read and the write, and the write updated it.
-      hooks.touched(await this.#project(sel))
+      // Only when the caller gave the `_id` and a doc with it appeared between the read and the write: the write
+      // updated it. A move this write made to that doc is not logged (it is signalled from after the write).
+      hooks.touched(await this.#project({ _id: id }))
     }
     return options._returnObject ? result : result.numberAffected
   }
