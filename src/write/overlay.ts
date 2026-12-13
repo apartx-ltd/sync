@@ -1,7 +1,7 @@
 import type Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import { SyncError, type Doc, type Reason } from '../protocol'
-import type { Applier } from './applier'
+import { ApplierGone, type Applier } from './applier'
 import { createTxBuffer } from './tx'
 
 export type OutboxRow = {
@@ -159,6 +159,8 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
     try {
       await deps.applier.run(row.name, structuredClone(row.args), ops)
     } catch (error) {
+      // No answer from the thread running `apply`: server data must not be committed without this replay.
+      if (error instanceof ApplierGone) throw error
       // A sent mutation may fail over server truth that already holds its effect (a delivered insert): expected.
       if (!row.sent) warnReplay(deps, row, error)
       continue

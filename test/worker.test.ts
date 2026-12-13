@@ -1,0 +1,346 @@
+import Dexie from 'dexie'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createSync } from '../src/create-sync'
+import { defineCollection, defineMutation } from '../src/define'
+import { mingoEngine } from '../src/engine-mingo'
+import { httpTransport } from '../src/http-transport'
+import { SyncError, SyncRejected, type Transport } from '../src/protocol'
+import { createSyncServer, memoryJournal } from '../src/server/index'
+import { fetchHandler } from '../src/server/fetch-handler'
+import { memorySource } from '../src/server/memory-source'
+import { inProcessTransport } from './support/in-process-transport'
+import { inProcessWorker, isCall } from './support/in-process-worker'
+
+type Note = { _id: string; title: string; n: number; tag?: string; fn?: unknown }
+type Ctx = { user: string }
+
+let counter = 0
+const uniqueName = () => `worker-${++counter}-${Math.random().toString(36).slice(2)}`
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/** Polls `check` until it holds or a bounded deadline passes. */
+async function until(check: () => boolean | Promise<boolean>, ms = 2000): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (!(await check())) {
+    if (Date.now() > deadline) return false
+    await sleep(5)
+  }
+  return true
+}
+
+const notes = defineCollection<Note>({ name: 'notes' })
+const boom = new Error('boom')
+const mutations = {
+  mix: defineMutation<{ id: string }>({
+    name: 'notes/mix',
+    async apply(tx, args) {
+      const a = (await tx.notes.findOneAsync('a')) as Note
+      const tagged = (await tx.notes.find({ tag: 'x' }, { sort: { _id: 1 } }).fetchAsync()) as Note[]
+      await tx.notes.insertAsync({ _id: args.id, title: tagged.map((d) => d._id).join(','), n: a.n })
+      await tx.notes.updateAsync('a', { $inc: { n: tagged.length } })
+    },
+  }),
+  inc: defineMutation<{ id: string }>({
+    name: 'notes/inc',
+    async apply(tx, args) {
+      await tx.notes.updateAsync(args.id, { $inc: { n: 1 } })
+    },
+  }),
+  boom: defineMutation<{ id: string }>({
+    name: 'notes/boom',
+    async apply(tx, args) {
+      await tx.notes.insertAsync({ _id: args.id, title: 'never', n: 0 })
+      throw boom
+    },
+  }),
+  fn: defineMutation<{ id: string }>({
+    name: 'notes/fn',
+    async apply(tx, args) {
+      await tx.notes.insertAsync({ _id: args.id, title: 'fn', n: 0, fn: () => 1 })
+    },
+  }),
+  pay: defineMutation<{ amount: number }, unknown>({ name: 'notes/pay', online: true }),
+}
+
+function setup() {
+  const source = memorySource<Ctx, Note>({ visible: () => true })
+  const docs = new Map<string, Note>()
+  const put = (doc: Note) => {
+    docs.set(doc._id, doc)
+    source.put(doc)
+  }
+  const server = createSyncServer<Ctx>({
+    identify: (ctx) => ctx.user,
+    sources: { notes: source },
+    journal: memoryJournal(),
+    onError: () => {},
+    mutations: {
+      async 'notes/inc'(_ctx, args) {
+        const doc = docs.get((args as { id: string }).id)!
+        put({ ...doc, n: doc.n + 1 })
+      },
+      async 'notes/pay'(_ctx, args) {
+        const { amount } = args as { amount: number }
+        if (amount < 0) throw new SyncRejected({ code: 'declined', message: 'amount must be positive' })
+        if (amount > 1000) return 'x'.repeat(500)
+        return { paid: amount }
+      },
+    },
+    limits: { result: 100 },
+  })
+  return { source, put, server }
+}
+
+type Made = ReturnType<typeof makeSync>
+/** The database name of each sync `makeSync` made. */
+const names = new WeakMap<object, string>()
+const nameOf = (sync: Made) => names.get(sync)!
+
+function makeSync(transport: Transport, o: { worker?: ReturnType<typeof inProcessWorker> | false; applyTimeout?: number; name?: string; autoStart?: boolean } = {}) {
+  const name = o.name ?? uniqueName()
+  const sync = createSync({
+    name,
+    collections: { notes },
+    mutations,
+    transport,
+    engine: mingoEngine(),
+    autoStart: o.autoStart ?? false,
+    ...(o.worker === false ? {} : { worker: o.worker ?? inProcessWorker() }),
+    ...(o.applyTimeout ? { applyTimeout: o.applyTimeout } : {}),
+  })
+  names.set(sync, name)
+  return sync
+}
+
+/** The rows of `tables`, read through a separate connection; `_outbox` without its timestamps. */
+async function dump(name: string, tables = ['notes', '_base', '_outbox']): Promise<Record<string, unknown[]>> {
+  const db = new Dexie(name)
+  await db.open()
+  const out: Record<string, unknown[]> = {}
+  for (const table of tables) {
+    const rows = (await db.table(table).toArray()) as Record<string, unknown>[]
+    out[table] = table === '_outbox' ? rows.map(({ at: _at, ...row }) => row) : rows
+  }
+  db.close()
+  return out
+}
+
+const view = async (sync: Made) => (await sync.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()).map((d) => `${d._id}:${d.title}:${d.n}`)
+
+/** A transport whose push fails with a network error while `down.push` is set. */
+function pushGate(transport: Transport): Transport & { down: { push: boolean } } {
+  const down = { push: true }
+  return {
+    down,
+    pull: (req) => transport.pull(req),
+    push: (req) => (down.push ? Promise.reject(new Error('network')) : transport.push!(req)),
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('worker mode', () => {
+  it('a mutation that reads by _id and by selector and writes two docs leaves the same tables as in one thread', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 1, tag: 'x' })
+    put({ _id: 'b', title: 'B', n: 2, tag: 'x' })
+    put({ _id: 'z', title: 'Z', n: 3 })
+    const names = { thread: uniqueName(), worker: uniqueName() }
+    const thread = makeSync(inProcessTransport(server, { user: 'u1' }), { worker: false, name: names.thread })
+    const worker = makeSync(inProcessTransport(server, { user: 'u1' }), { name: names.worker })
+    for (const sync of [thread, worker]) {
+      await sync.pull()
+      expect(await sync.mutate.mix({ id: 'c' })).toBe(1)
+    }
+    expect(await view(worker)).toEqual(['a:A:3', 'b:B:2', 'c:a,b:1', 'z:Z:3'])
+    expect(await dump(names.worker)).toEqual(await dump(names.thread))
+    await thread.close()
+    await worker.close()
+  })
+
+  it('rebase: a queued $inc lands on the new server version; the live query fires as in one thread, never without the $inc', async () => {
+    /** What the live query saw over one rebase, in either mode. */
+    async function observe(worker: false | undefined): Promise<string[][]> {
+      const { put, server } = setup()
+      put({ _id: 'a', title: 'A', n: 0 })
+      const sync = makeSync(pushGate(inProcessTransport(server, { user: 'u1' })), { worker })
+      await sync.pull().catch(() => {})
+      await sync.mutate.inc({ id: 'a' })
+      expect(await view(sync)).toEqual(['a:A:1'])
+      const seen: string[][] = []
+      const handle = sync.collections.notes.find({}).observe((docs) => seen.push(docs.map((d) => `${d._id}:${d.title}:${d.n}`)))
+      expect(await until(() => seen.length === 1)).toBe(true)
+      put({ _id: 'a', title: 'New', n: 10 })
+      await sync.pull().catch(() => {})
+      expect(await view(sync)).toEqual(['a:New:11'])
+      await sleep(50)
+      handle.stop()
+      await sync.close()
+      return seen
+    }
+    const seen = await observe(undefined)
+    // One commit for the server page, then the drained round's own rebase (same view) — in one thread too.
+    expect(seen).toEqual(await observe(false))
+    expect(seen[0]).toEqual(['a:A:1'])
+    for (const docs of seen.slice(1)) expect(docs).toEqual(['a:New:11'])
+  })
+
+  it('apply throws on the page: mutate rejects with that very error, nothing is written', async () => {
+    const { server } = setup()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }))
+    await expect(sync.mutate.boom({ id: 'q' })).rejects.toBe(boom)
+    expect(await sync.outbox.list()).toEqual([])
+    expect(await view(sync)).toEqual([])
+    await sync.close()
+  })
+
+  it('apply writes a doc holding a function: bad_request, nothing is written', async () => {
+    const { server } = setup()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }))
+    const err = await sync.mutate.fn({ id: 'f' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'bad_request' })
+    expect((err as Error).message).toMatch(/^Document cannot be stored/)
+    expect(await sync.outbox.list()).toEqual([])
+    expect(await view(sync)).toEqual([])
+    await sync.close()
+  })
+
+  it('the page does not answer inside a transaction: mutate rejects internal, nothing is written; the next one goes through', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const worker = inProcessWorker()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 50 })
+    await sync.pull()
+    const before = await dump(nameOf(sync))
+    worker.faults.page = (m) => (isCall(m, 'apply.op', 'get') ? 'drop' : 'deliver')
+    const err = await sync.mutate.inc({ id: 'a' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'internal', message: 'the page did not answer inside a transaction' })
+    expect(await dump(nameOf(sync))).toEqual(before)
+    worker.faults.page = undefined
+    expect(await sync.mutate.inc({ id: 'a' })).toBe(1)
+    expect(await view(sync)).toEqual(['a:A:1'])
+    await sync.close()
+  })
+
+  it('the page does not answer during a rebase: the server page is not written, status.error is set; later pull() passes', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const worker = inProcessWorker()
+    const transport = pushGate(inProcessTransport(server, { user: 'u1' }))
+    const sync = makeSync(transport, { worker, applyTimeout: 50 })
+    await sync.pull().catch(() => {})
+    await sync.mutate.inc({ id: 'a' })
+    const name = nameOf(sync)
+    // Leases are renewed in a transaction of their own; the checkpoint moves only with the page.
+    const checkpoints = async () => ((await dump(name, ['_streams']))._streams as { checkpoint: unknown }[]).map((s) => s.checkpoint)
+    const before = await checkpoints()
+    put({ _id: 'a', title: 'New', n: 10 })
+    worker.faults.page = (m) => (isCall(m, 'apply.op') ? 'drop' : 'deliver')
+    const lost = { code: 'internal', message: 'the page did not answer inside a transaction' }
+    await expect(sync.pull()).rejects.toMatchObject(lost)
+    expect(sync.status.current.error).toEqual(lost)
+    expect(await checkpoints()).toEqual(before)
+    expect(await view(sync)).toEqual(['a:A:1'])
+    worker.faults.page = undefined
+    transport.down.push = false
+    await sync.pull()
+    expect(await view(sync)).toEqual(['a:New:11'])
+    expect(await sync.outbox.list()).toEqual([])
+    expect(sync.status.current.error).toBeNull()
+    await sync.close()
+  })
+
+  it('a transport with HTTP_DESCRIPTOR runs in the worker: the page gives headers, the request skips the page transport', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const handler = fetchHandler(server, { authenticate: (r) => (r.headers.get('authorization') === 'u1' ? { user: 'u1' } : null), onError: () => {} })
+    const steps: string[] = []
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      steps.push('fetch')
+      return handler(new Request(input, init))
+    })
+    const transport = httpTransport({
+      url: 'http://x/sync',
+      headers: () => {
+        steps.push('headers')
+        return { authorization: 'u1' }
+      },
+    })
+    const pull = vi.spyOn(transport, 'pull')
+    const sync = makeSync(transport)
+    await sync.pull()
+    expect(await view(sync)).toEqual(['a:A:0'])
+    expect(steps.slice(0, 2)).toEqual(['headers', 'fetch'])
+    expect(pull).not.toHaveBeenCalled()
+    await sync.close()
+  })
+
+  it('a custom transport runs on the page: its pull is called, its signal starts a round', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = makeSync(transport, { autoStart: true })
+    expect(await until(async () => (await view(sync)).length === 1)).toBe(true)
+    const calls = transport.calls.length
+    expect(calls).toBeGreaterThan(0)
+    put({ _id: 'b', title: 'B', n: 0 })
+    transport.signal()
+    expect(await until(async () => (await view(sync)).length === 2)).toBe(true)
+    expect(transport.calls.length).toBeGreaterThan(calls)
+    await sync.close()
+  })
+
+  it('online mutations: the value and each error reach the caller with the same classes', async () => {
+    const { server } = setup()
+    const transport = inProcessTransport(server, { user: 'u1' })
+    const sync = makeSync(transport)
+    expect(await sync.mutate.pay({ amount: 5 })).toEqual({ seq: 1, result: { paid: 5 } })
+
+    const rejected = await sync.mutate.pay({ amount: -1 }).catch((e: unknown) => e)
+    expect(rejected).toBeInstanceOf(SyncRejected)
+    expect((rejected as SyncRejected).reason).toEqual({ code: 'declined', message: 'amount must be positive' })
+
+    const large = await sync.mutate.pay({ amount: 5000 }).catch((e: unknown) => e)
+    expect(large).toBeInstanceOf(SyncError)
+    expect(large).toMatchObject({ code: 'result_too_large' })
+
+    transport.hold()
+    const unknown = sync.mutate.pay({ amount: 7 }).catch((e: unknown) => e)
+    expect(await until(() => transport.pending().length === 1)).toBe(true)
+    await transport.release(transport.pending()[0].id, 'drop-request')
+    const lost = await unknown
+    expect(lost).toBeInstanceOf(SyncError)
+    expect(lost).toMatchObject({ code: 'outcome_unknown' })
+    await sync.close()
+  })
+
+  it('online mutations: offline at call time rejects with offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    const { server } = setup()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }))
+    await sync.ready
+    const err = await sync.mutate.pay({ amount: 5 }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'offline' })
+    expect(await sync.outbox.list()).toEqual([])
+    await sync.close()
+  })
+
+  it('close() closes the core and the port; calls after it reject with closed', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    await sync.ready
+    await sync.close()
+    expect(terminate).toHaveBeenCalled()
+    await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'closed' })
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+    await expect(sync.push()).rejects.toMatchObject({ code: 'closed' })
+  })
+})

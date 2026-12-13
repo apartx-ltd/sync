@@ -59,6 +59,13 @@ function errorFrom(status: number, text: string, op: string): SyncError | SyncRe
   )
 }
 
+/**
+ * Set on the object `httpTransport` returns when it can be rebuilt in a worker (no custom `fetch`): the
+ * worker copies `url` and `timeout` and asks this thread for `headers` before every request.
+ */
+export const HTTP_DESCRIPTOR: unique symbol = Symbol('apartx-sync http transport')
+export type HttpDescriptor = { url: string; timeout?: number; headers?: HttpTransportOptions['headers'] }
+
 /** A transport that talks to `fetchHandler` over HTTP. Pull-only: there is no `onSignal`. */
 export function httpTransport(options: HttpTransportOptions): Transport {
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init))
@@ -102,9 +109,15 @@ export function httpTransport(options: HttpTransportOptions): Transport {
     }
   }
 
-  return {
+  const transport: Transport = {
     pull: (req): Promise<PullResponse> => call('pull', req),
     push: (req): Promise<PushResponse> => call('push', req),
     digest: (req): Promise<DigestResponse> => call('digest', req),
   }
+  // Not enumerable: a wrapper made by spreading this object must not pass for it and be bypassed in a worker.
+  if (!options.fetch) {
+    const descriptor: HttpDescriptor = { url: options.url, timeout, headers: options.headers }
+    Object.defineProperty(transport, HTTP_DESCRIPTOR, { value: descriptor })
+  }
+  return transport
 }

@@ -5,7 +5,8 @@ import type { QueryEngine, Selector, SortSpec } from '../query/engine'
 
 export type Touched = { collection: string; id: string }
 
-function clone<T>(value: T): T {
+/** A copy of a doc to store; an uncloneable doc fails with `bad_request`. */
+export function storable<T>(value: T): T {
   try {
     return structuredClone(value)
   } catch (error) {
@@ -72,7 +73,7 @@ export function createTxBuffer(db: Dexie, defs: CollectionDef[]): { ops: TxOps; 
       if (typeof doc?._id !== 'string' || doc._id === '') {
         throw new SyncError('bad_request', `A write to "${collection}" needs a string _id`)
       }
-      write(collection, doc._id, clone(doc))
+      write(collection, doc._id, storable(doc))
     },
     async remove(collection, id) {
       write(collection, id, null)

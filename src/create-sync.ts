@@ -1,6 +1,6 @@
 import type Dexie from 'dexie'
-import { randomId } from './db'
-import { coreDatabase, createCore, defsData, initiallyOnline, liveQueries, STALE_MESSAGE } from './core'
+import { openDatabase, randomId } from './db'
+import { coreDatabase, createCore, defsData, initiallyOnline, liveQueries, STALE_MESSAGE, type Core, type CoreConfig, type CoreEvents } from './core'
 import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef, ResultOf } from './define'
 import { SyncError, SyncRejected, type Doc, type Transport } from './protocol'
@@ -10,8 +10,13 @@ import { BACKOFF_CAP } from './replication/scheduler'
 import { createStatus, type Status } from './status'
 import { localApplier } from './write/applier'
 import { hasWrites, type OnlineOutcome, type OutboxRow, type RejectedRow } from './write/overlay'
+import { portOf } from './worker/port'
+import { remoteCore } from './worker/remote-core'
 
 type Mutations = Record<string, MutationDef<any, any>>
+
+/** A `Worker`, or anything that talks like one. */
+export type WorkerLike = Parameters<typeof portOf>[0]
 
 export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   name: string
@@ -43,6 +48,10 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
   mutations?: M
   /** Server errors a queued mutation may get before it is rejected as `server_error`. Default 5. */
   pushAttempts?: number
+  /** A worker running `dist/worker.js` (or its URL): the sync runs there. Unset: everything runs in this thread. */
+  worker?: string | WorkerLike
+  /** How long the worker waits for this thread to answer inside a transaction (ms). Default 5000. */
+  applyTimeout?: number
 }
 
 type DocOf<D> = D extends CollectionDef<infer T extends Doc> ? T : never
@@ -117,6 +126,18 @@ function tell(seq: number, outcome: OnlineOutcome): { seq: number; result: unkno
   throw new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown; it is being cancelled`)
 }
 
+/** The worker has no document: this thread tells it when the tab comes back to the screen. Returns the unsubscriber. */
+function forwardVisible(core: Core): () => void {
+  type Doc = { visibilityState?: string; addEventListener(t: string, cb: () => void): void; removeEventListener(t: string, cb: () => void): void }
+  const doc = (globalThis as { document?: Doc }).document
+  if (!doc) return () => {}
+  const visible = () => {
+    if (doc.visibilityState === 'visible') core.kick()
+  }
+  doc.addEventListener('visibilitychange', visible)
+  return () => doc.removeEventListener('visibilitychange', visible)
+}
+
 /** Ties the local database, the collections and the transport together. Returns synchronously. */
 export function createSync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}>(
   options: SyncOptions<C, M>,
@@ -154,32 +175,46 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
 
-  const core = createCore(
-    {
-      name: options.name,
-      defs: defsData(defs),
-      writes,
-      pollInterval,
-      pullLimit,
-      maxStreamsPerRequest,
-      reconcileAfter: options.reconcileAfter ?? 86_400_000,
-      requestTimeout,
-      scopeLease,
-      pushAttempts,
-      autoStart: options.autoStart !== false,
+  const config: CoreConfig = {
+    name: options.name,
+    defs: defsData(defs),
+    writes,
+    pollInterval,
+    pullLimit,
+    maxStreamsPerRequest,
+    reconcileAfter: options.reconcileAfter ?? 86_400_000,
+    requestTimeout,
+    scopeLease,
+    pushAttempts,
+    autoStart: options.autoStart !== false,
+  }
+  const events: CoreEvents = {
+    status: (patch) => status.set(patch),
+    stale() {
+      closed = true
+      closedError = new SyncError('closed', STALE_MESSAGE)
+      queries.unsubscribeAll()
     },
-    { transport: options.transport, applier: localApplier(byName, defs, options.engine), now },
-    {
-      status: (patch) => status.set(patch),
-      stale() {
-        closed = true
-        closedError = new SyncError('closed', STALE_MESSAGE)
-        queries.unsubscribeAll()
-      },
-    },
-  )
-  const database = coreDatabase(core)!
-  const ready = core.ready()
+  }
+  let core: Core
+  let database: Promise<Dexie>
+  let ready: Promise<void>
+  /** Worker mode: stops forwarding the tab's return to the screen. */
+  let unlistenVisible = () => {}
+  if (options.worker === undefined) {
+    core = createCore(config, { transport: options.transport, applier: localApplier(byName, defs, options.engine), now }, events)
+    database = coreDatabase(core)!
+    ready = core.ready()
+  } else {
+    const applyTimeout = positive('applyTimeout', options.applyTimeout, 5000, false)
+    const target = typeof options.worker === 'string' ? new Worker(options.worker) : options.worker
+    core = remoteCore(portOf(target), config, { transport: options.transport, mutations: byName, engine: options.engine, applyTimeout }, events)
+    // The worker settled the schema by now: this connection only reads.
+    database = core.ready().then(() => openDatabase(options.name, config.defs, { onStale: () => events.stale() }))
+    ready = database.then(() => {})
+    ready.catch(() => {})
+    unlistenVisible = forwardVisible(core)
+  }
   /** The database once the core is ready (orphans claimed, the queue rebased). */
   const opened = ready.then(() => database)
   opened.catch(() => {})
@@ -218,7 +253,11 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
         if (list.some((s) => typeof s !== 'string' || s === '')) throw new SyncError('bad_request', 'a scope must be a non-empty string')
         const next = [...new Set(list)]
         activeScopes.set(collection, next)
-        core.setScopes(collection, next).catch(() => {})
+        core.setScopes(collection, next).catch((error: unknown) => {
+          // In one thread this never fails; a worker's port can.
+          if (closed) return
+          console.warn(`@apartx/sync: could not set the scopes of "${collection}": ${error instanceof Error ? error.message : String(error)}`)
+        })
       },
     }
   }
@@ -282,7 +321,10 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     async close() {
       queries.unsubscribeAll()
       closed = true
+      unlistenVisible()
       await core.close()
+      // Worker mode: this thread's own read connection (in one thread the core closed the shared one).
+      if (options.worker !== undefined) await database.then((db) => db.close(), () => {})
     },
     ready,
   }

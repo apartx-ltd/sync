@@ -11,6 +11,16 @@ export interface Applier {
   run(name: string, args: unknown, ops: TxOps): Promise<unknown>
 }
 
+/**
+ * Thrown by an applier that lost the thread running `apply` mid-transaction (it stopped answering): the
+ * transaction must roll back as a whole, so a replay rethrows it instead of skipping the mutation.
+ */
+export class ApplierGone extends SyncError {
+  constructor() {
+    super('internal', 'the page did not answer inside a transaction')
+  }
+}
+
 /** The applier in the same thread: the mutations by their wire name, `apply` over `txFrom(ops)`. */
 export function localApplier(mutations: Record<string, MutationDef<any>>, defs: CollectionDef[], engine: QueryEngine): Applier {
   const collections = defs.map((def) => def.name)
