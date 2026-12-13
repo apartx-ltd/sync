@@ -96,7 +96,10 @@ type Made = ReturnType<typeof makeSync>
 const names = new WeakMap<object, string>()
 const nameOf = (sync: Made) => names.get(sync)!
 
-function makeSync(transport: Transport, o: { worker?: ReturnType<typeof inProcessWorker> | false; applyTimeout?: number; name?: string; autoStart?: boolean } = {}) {
+function makeSync(
+  transport: Transport,
+  o: { worker?: ReturnType<typeof inProcessWorker> | false; applyTimeout?: number; name?: string; autoStart?: boolean; pushAttempts?: number } = {},
+) {
   const name = o.name ?? uniqueName()
   const sync = createSync({
     name,
@@ -107,6 +110,7 @@ function makeSync(transport: Transport, o: { worker?: ReturnType<typeof inProces
     autoStart: o.autoStart ?? false,
     ...(o.worker === false ? {} : { worker: o.worker ?? inProcessWorker() }),
     ...(o.applyTimeout ? { applyTimeout: o.applyTimeout } : {}),
+    ...(o.pushAttempts ? { pushAttempts: o.pushAttempts } : {}),
   })
   names.set(sync, name)
   return sync
@@ -176,16 +180,17 @@ describe('worker mode', () => {
       put({ _id: 'a', title: 'New', n: 10 })
       await sync.pull().catch(() => {})
       expect(await view(sync)).toEqual(['a:New:11'])
-      await sleep(50)
+      // The drained round's rebase commits before pull() resolves; its emission may still be on its way.
+      expect(await until(() => seen.length === 3)).toBe(true)
       handle.stop()
       await sync.close()
       return seen
     }
-    const seen = await observe(undefined)
-    // One commit for the server page, then the drained round's own rebase (same view) — in one thread too.
-    expect(seen).toEqual(await observe(false))
-    expect(seen[0]).toEqual(['a:A:1'])
-    for (const docs of seen.slice(1)) expect(docs).toEqual(['a:New:11'])
+    // One commit for the server page, then the drained round's own rebase (src/replication/round.ts, the
+    // `rebase(ctx.write, …)` after a drained round), which rewrites the same view: the same in both modes.
+    const expected = [['a:A:1'], ['a:New:11'], ['a:New:11']]
+    expect(await observe(false)).toEqual(expected)
+    expect(await observe(undefined)).toEqual(expected)
   })
 
   it('apply throws on the page: mutate rejects with that very error, nothing is written', async () => {
@@ -253,6 +258,96 @@ describe('worker mode', () => {
     expect(await sync.outbox.list()).toEqual([])
     expect(sync.status.current.error).toBeNull()
     await sync.close()
+  })
+
+  it("the worker's answers to apply come too late during a rebase: the page reports a lost channel, the server page is not written", async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const worker = inProcessWorker()
+    const transport = pushGate(inProcessTransport(server, { user: 'u1' }))
+    const sync = makeSync(transport, { worker, applyTimeout: 50 })
+    await sync.pull().catch(() => {})
+    await sync.mutate.inc({ id: 'a' })
+    const name = nameOf(sync)
+    const checkpoints = async () => ((await dump(name, ['_streams']))._streams as { checkpoint: unknown }[]).map((s) => s.checkpoint)
+    const before = await checkpoints()
+    put({ _id: 'a', title: 'New', n: 10 })
+    // Every answer to an `apply.op` reaches the page after the page stopped waiting for it.
+    const ops = new Set<number>()
+    worker.faults.page = (m) => {
+      if (isCall(m, 'apply.op')) ops.add(m.id)
+      return 'deliver'
+    }
+    worker.faults.worker = (m) => (m?.t === 'ok' && ops.has(m.id) ? { delay: 150 } : 'deliver')
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'internal', message: 'the page did not answer inside a transaction' })
+    expect(await checkpoints()).toEqual(before)
+    expect(await view(sync)).toEqual(['a:A:1'])
+    worker.faults.page = undefined
+    worker.faults.worker = undefined
+    transport.down.push = false
+    await sync.pull()
+    expect(await view(sync)).toEqual(['a:New:11'])
+    await sync.close()
+  })
+
+  it('the port closes in the middle of a replay: the transaction rolls back, the server page is not written', async () => {
+    const { put, server } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    const worker = inProcessWorker()
+    const sync = makeSync(pushGate(inProcessTransport(server, { user: 'u1' })), { worker, applyTimeout: 50 })
+    await sync.pull().catch(() => {})
+    await sync.mutate.inc({ id: 'a' })
+    const name = nameOf(sync)
+    const checkpoints = async () => ((await dump(name, ['_streams']))._streams as { checkpoint: unknown }[]).map((s) => s.checkpoint)
+    const before = await checkpoints()
+    put({ _id: 'a', title: 'New', n: 10 })
+    let dead = false
+    worker.faults.page = (m) => {
+      if (isCall(m, 'apply.op') && !dead) {
+        dead = true
+        queueMicrotask(() => worker.kill())
+      }
+      return 'deliver'
+    }
+    // The page cannot yet learn that its worker died (`portOf` has no `onClose` until Task 6): the pull is left pending.
+    void sync.pull().catch(() => {})
+    expect(await until(() => dead)).toBe(true)
+    // A read waits for the worker's open transaction to end, which it does by rolling back.
+    expect(await checkpoints()).toEqual(before)
+    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1 }])
+  })
+
+  it('a plain error of the page headers() stays a network failure: the row stays queued past pushAttempts, as in one thread', async () => {
+    for (const mode of [false, undefined] as const) {
+      const transport = httpTransport({
+        url: 'http://x/sync',
+        headers: () => {
+          throw new Error('token gone')
+        },
+      })
+      const sync = makeSync(transport, { worker: mode, pushAttempts: 2 })
+      await sync.mutate.inc({ id: 'a' }).catch(() => {}) // no doc a: apply updates nothing, the row is queued
+      for (let i = 0; i < 4; i++) await expect(sync.push()).rejects.toThrow('token gone')
+      expect((await sync.outbox.list()).map((row) => row.name)).toEqual(['notes/inc'])
+      expect(await sync.rejected.list()).toEqual([])
+      await sync.close()
+    }
+  })
+
+  it('now together with worker is a bad_request, before any worker is built', () => {
+    const { server } = setup()
+    expect(() =>
+      createSync({
+        name: uniqueName(),
+        collections: { notes },
+        mutations,
+        transport: inProcessTransport(server, { user: 'u1' }),
+        engine: mingoEngine(),
+        now: () => 1,
+        // A URL: building a Worker in Node would fail with a ReferenceError, not this.
+        worker: '/no-such-worker.js',
+      }),
+    ).toThrowError(expect.objectContaining({ name: 'SyncError', code: 'bad_request', message: 'now cannot cross to a worker; omit it' }))
   })
 
   it('a transport with HTTP_DESCRIPTOR runs in the worker: the page gives headers, the request skips the page transport', async () => {
@@ -335,9 +430,22 @@ describe('worker mode', () => {
     const { server } = setup()
     const worker = inProcessWorker()
     const terminate = vi.spyOn(worker, 'terminate')
+    // The worker answers the `close` call only once its core has closed (scheduler stopped, database closed).
+    let closeCall: number | undefined
+    let coreClosed = false
+    worker.faults.page = (m) => {
+      if (isCall(m, 'close')) closeCall = m.id
+      return 'deliver'
+    }
+    worker.faults.worker = (m) => {
+      if (m?.t === 'ok' && m.id === closeCall) coreClosed = true
+      return 'deliver'
+    }
     const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
     await sync.ready
     await sync.close()
+    expect(closeCall).toBeDefined()
+    expect(coreClosed).toBe(true)
     expect(terminate).toHaveBeenCalled()
     await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'closed' })
     await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })

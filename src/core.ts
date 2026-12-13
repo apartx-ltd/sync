@@ -50,8 +50,11 @@ export interface Core {
   setScopes(collection: string, scopes: string[]): Promise<void>
   discardRejected(seq: number): Promise<void>
   retryRejected(seq: number): Promise<number>
-  /** A transport signal or the tab becoming visible: one round soon. */
-  kick(): void
+  /**
+   * A transport signal: one round soon (signals in a row become one). `now`: the tab came back to the
+   * screen: one round at once, as the scheduler does for visibility in one thread.
+   */
+  kick(now?: boolean): void
   start(): void
   stop(): void
   close(): Promise<void>
@@ -85,6 +88,8 @@ function errorValue(error: unknown): { code: string; message: string } {
 
 /** Live queries over one database, stopped together. */
 export function liveQueries(database: Promise<Dexie>, isClosed: () => boolean) {
+  // A database that failed to open is reported by `ready`; here it only means no live query ever starts.
+  database.catch(() => {})
   const subscriptions = new Set<{ unsubscribe(): void }>()
   return {
     /** Runs `run` with the result of `query` now and after every change of the tables it reads. */
@@ -551,8 +556,10 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
       scheduler.kick()
       return next
     },
-    kick() {
-      if (!closed) kick()
+    kick(now) {
+      if (closed) return
+      if (now) scheduler.kick()
+      else kick()
     },
     start: () => scheduler.start(),
     stop,

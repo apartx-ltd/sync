@@ -1,25 +1,15 @@
 import type { Core, CoreConfig, CoreEvents } from '../core'
 import type { MutationDef } from '../define'
 import { HTTP_DESCRIPTOR, type HttpDescriptor } from '../http-transport'
-import { SyncError, SyncRejected, type Transport } from '../protocol'
+import { SyncError, type Transport } from '../protocol'
 import type { QueryEngine } from '../query/engine'
 import type { OnlineOutcome } from '../write/overlay'
 import { storable, txFrom, type TxOps } from '../write/tx'
-import { errorData, errorFrom, type Failed, type OpRequest, type InitPayload, type Settled, type TransportSpec } from './host'
+import { errorData, errorFrom, settle, type ApplyFail, type Failed, type InitPayload, type OpRequest, type TransportSpec } from './messages'
 import { rpc, type Port } from './port'
 
 /** How many original errors of failed `apply` runs the page keeps for `mutate` to throw (replays never claim theirs). */
 const FAILURES_KEPT = 100
-
-/** Runs a page transport call; a failure that is not a `SyncError` crosses as data so it stays a network error. */
-async function settle<T>(work: () => Promise<T>): Promise<Settled<T>> {
-  try {
-    return { value: await work() }
-  } catch (error) {
-    if (error instanceof SyncError || error instanceof SyncRejected) throw error
-    return { error: error instanceof Error ? error.message : String(error) }
-  }
-}
 
 /** `value` when it can cross to the worker, otherwise `undefined` (what a user mutation's `apply` returns is not used). */
 function cloneable(value: unknown): unknown {
@@ -65,7 +55,7 @@ export function remoteCore(
     'transport.pull': (req) => settle(() => transport.pull(req)),
     'transport.push': (req) => settle(() => transport.push!(req)),
     'transport.digest': (req) => settle(() => transport.digest!(req)),
-    headers: async () => (await descriptor?.headers?.()) ?? {},
+    headers: () => settle(async () => (await descriptor?.headers?.()) ?? {}),
   })
   // The signal stays here; each one asks the worker for a round.
   const unsubscribeSignal = spec.kind === 'page' ? transport.onSignal?.(() => channel.emit('kick')) : undefined
@@ -90,8 +80,33 @@ export function remoteCore(
     })
   }
 
-  function remoteOps(run: number): TxOps {
-    const op = <T>(args: OpRequest) => channel.call<T>('apply.op', { run, ...args }, { timeout: applyTimeout })
+  /**
+   * The ops of run `run` over the channel. When the channel itself fails under one (no answer within
+   * `applyTimeout`, or the port closed) `onLost` runs: that is no failure of `apply`, and the worker must
+   * roll the transaction back rather than skip the mutation in a replay.
+   */
+  function remoteOps(run: number, onLost: () => void): TxOps {
+    const op = async <T>(args: OpRequest): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let timedOut = false
+      const expired = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          reject(new SyncError('internal', 'the worker did not answer inside a transaction'))
+        }, applyTimeout)
+      })
+      // The call's own timer only clears the pending entry once this side gave up.
+      const reply = channel.call<T>('apply.op', { run, ...args }, { timeout: applyTimeout + 1000 })
+      reply.catch(() => {})
+      try {
+        return await Promise.race([reply, expired])
+      } catch (error) {
+        if (timedOut || (error instanceof SyncError && error.code === 'closed')) onLost()
+        throw error
+      } finally {
+        clearTimeout(timer)
+      }
+    }
     return {
       get: (collection, id) => op({ op: 'get', collection, id }),
       all: (collection) => op({ op: 'all', collection }),
@@ -102,15 +117,22 @@ export function remoteCore(
   }
 
   async function runApply({ run, name, args }: { run: number; name: string; args: unknown }): Promise<void> {
+    let lost = false
     try {
       const def = find(name)
       if (!def?.apply) throw new SyncError('bad_request', `Mutation "${name}" has no local apply`)
-      const value = await def.apply(txFrom(remoteOps(run), collections, engine), args)
+      const value = await def.apply(txFrom(remoteOps(run, () => (lost = true)), collections, engine), args)
+      // Even an `apply` that caught the failure ran on a broken channel: its result does not count.
+      if (lost) throw new SyncError('internal', 'the worker did not answer inside a transaction')
       await channel.call('apply.done', { run, value: cloneable(value) }, { timeout: applyTimeout })
     } catch (error) {
+      if (lost) {
+        await channel.call('apply.fail', { run, lost: true } satisfies ApplyFail, { timeout: applyTimeout }).catch(() => {})
+        return
+      }
       failures.set(run, error)
       if (failures.size > FAILURES_KEPT) failures.delete(failures.keys().next().value!)
-      await channel.call('apply.fail', { run, error: errorData(error) }, { timeout: applyTimeout }).catch(() => {})
+      await channel.call('apply.fail', { run, error: errorData(error) } satisfies ApplyFail, { timeout: applyTimeout }).catch(() => {})
     }
   }
 
@@ -151,10 +173,10 @@ export function remoteCore(
     async retryRejected(seq) {
       return unless(await call<number | Failed>('retryRejected', seq))
     },
-    kick() {
+    kick(now) {
       if (closed) return
       inited.then(
-        () => channel.emit('kick'),
+        () => channel.emit('kick', now ? { now: true } : undefined),
         () => {},
       )
     },

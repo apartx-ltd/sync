@@ -1,55 +1,11 @@
 import Dexie from 'dexie'
-import { createCore, type Core, type CoreConfig } from '../core'
+import { createCore, type Core } from '../core'
 import { httpTransport } from '../http-transport'
-import { SyncError, SyncRejected, type Doc, type Reason, type SyncErrorCode, type Transport } from '../protocol'
+import { SyncError, type Transport } from '../protocol'
 import { ApplierGone, type Applier } from '../write/applier'
 import type { TxOps } from '../write/tx'
+import { unsettle, type ApplyFail, type ApplyOp, type ErrorData, type Failed, type InitPayload, type MutationSpec, type Settled, type TransportSpec } from './messages'
 import { rpc, type Port, type Rpc } from './port'
-
-// The channel between the page and the worker, on top of `rpc`:
-//   page → worker calls: `init`, one per `Core` method, and `apply.op` / `apply.done` / `apply.fail` of a run.
-//   page → worker event: `kick`.
-//   worker → page events: `status`, `stale`, `apply` (a run starts).
-//   worker → page calls: `transport.pull|push|digest`, `headers`.
-
-/** What the worker knows of a mutation: no functions cross. */
-export type MutationSpec = { name: string; apply: boolean; online: boolean }
-
-/** `http`: the worker rebuilds `httpTransport`; `page`: it calls the page's transport. */
-export type TransportSpec =
-  | { kind: 'http'; url: string; timeout?: number; headers: boolean }
-  | { kind: 'page'; push: boolean; digest: boolean; signal: boolean }
-
-export type InitPayload = { config: CoreConfig; mutations: MutationSpec[]; transport: TransportSpec; applyTimeout: number }
-
-/** An error as data: `plain` is any error that is neither a `SyncError` nor a `SyncRejected`. */
-export type ErrorData = { kind: 'sync'; code: SyncErrorCode; message: string } | { kind: 'rejected'; reason: Reason } | { kind: 'plain'; message: string }
-
-/** A read or write of `apply`, executed by the worker inside its transaction. */
-export type OpRequest =
-  | { op: 'get'; collection: string; id: string }
-  | { op: 'all'; collection: string }
-  | { op: 'put'; collection: string; doc: Doc }
-  | { op: 'remove'; collection: string; id: string }
-export type ApplyOp = { run: number } & OpRequest
-
-/** The answer of `mutate` and `retryRejected` when `apply` failed on the page in run `failed`. */
-export type Failed = { failed: number; error: ErrorData }
-
-/** The answer of a page transport call: a failure that is not a `SyncError` (a network error) comes as `error`. */
-export type Settled<T> = { value: T } | { error: string }
-
-export function errorData(error: unknown): ErrorData {
-  if (error instanceof SyncRejected) return { kind: 'rejected', reason: { code: error.reason.code, message: error.reason.message } }
-  if (error instanceof SyncError) return { kind: 'sync', code: error.code, message: error.message }
-  return { kind: 'plain', message: error instanceof Error ? error.message : String(error) }
-}
-
-export function errorFrom(data: ErrorData): Error {
-  if (data.kind === 'rejected') return new SyncRejected(data.reason)
-  if (data.kind === 'sync') return new SyncError(data.code, data.message)
-  return new Error(data.message)
-}
 
 /** `apply` failed on the page in run `run`: the page still holds the original error. */
 class PageApplyFailed extends Error {
@@ -64,7 +20,7 @@ class PageApplyFailed extends Error {
 type Entry =
   | { t: 'op'; op: ApplyOp; resolve(value: unknown): void; reject(error: unknown): void }
   | { t: 'done'; value: unknown }
-  | { t: 'fail'; error: ErrorData }
+  | { t: 'fail'; fail: ApplyFail }
 
 /** The messages of one run, in arrival order; `next` waits at most `timeout` ms for one. */
 function runQueue() {
@@ -134,7 +90,11 @@ function remoteApplier(channel: Rpc, mutations: MutationSpec[], applyTimeout: nu
           // The safety margin keeps Dexie's own timeout from firing before the queue's.
           const entry = await Dexie.waitFor(queue.next(applyTimeout), applyTimeout + 1000)
           if (entry.t === 'done') return entry.value
-          if (entry.t === 'fail') throw new PageApplyFailed(id, entry.error)
+          if (entry.t === 'fail') {
+            // The channel failed under `apply` (not `apply` itself): roll back like a silent page.
+            if ('lost' in entry.fail) throw new ApplierGone()
+            throw new PageApplyFailed(id, entry.fail.error)
+          }
           // Back in the transaction zone: the Dexie operations of `ops` join the open transaction.
           try {
             entry.resolve(await perform(ops, entry.op))
@@ -156,8 +116,8 @@ function remoteApplier(channel: Rpc, mutations: MutationSpec[], applyTimeout: nu
       'apply.done'({ run, value }: { run: number; value: unknown }) {
         runs.get(run)?.push({ t: 'done', value })
       },
-      'apply.fail'({ run, error }: { run: number; error: ErrorData }) {
-        runs.get(run)?.push({ t: 'fail', error })
+      'apply.fail'(fail: ApplyFail) {
+        runs.get(fail.run)?.push({ t: 'fail', fail })
       },
     },
   }
@@ -176,16 +136,16 @@ function workerTransport(channel: Rpc, spec: TransportSpec, requestTimeout: numb
     return httpTransport({
       url: spec.url,
       timeout: spec.timeout,
-      headers: spec.headers ? () => channel.call<Record<string, string>>('headers', undefined, { timeout }) : undefined,
+      // A plain error of the page's `headers()` stays plain here, so the pusher reads it as a network failure.
+      headers: spec.headers
+        ? async () => unsettle(await channel.call<Settled<Record<string, string>>>('headers', undefined, { timeout }))
+        : undefined,
     })
   }
   const via =
     <Req, Res>(op: string) =>
-    async (req: Req): Promise<Res> => {
-      const settled = await channel.call<Settled<Res>>(`transport.${op}`, req, { timeout })
-      if ('error' in settled) throw new Error(settled.error)
-      return settled.value
-    }
+    async (req: Req): Promise<Res> =>
+      unsettle(await channel.call<Settled<Res>>(`transport.${op}`, req, { timeout }))
   const transport: Transport = { pull: via('pull') }
   if (spec.push) transport.push = via('push')
   if (spec.digest) transport.digest = via('digest')
@@ -245,7 +205,7 @@ export function hostCore(port: Port): void {
     'apply.done': (args: unknown) => receive('apply.done', args),
     'apply.fail': (args: unknown) => receive('apply.fail', args),
   })
-  channel.on('kick', () => core?.kick())
+  channel.on('kick', (payload?: { now?: true }) => core?.kick(payload?.now))
   port.onClose?.(() => {
     core?.close().catch(() => {})
   })

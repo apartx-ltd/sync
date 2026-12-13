@@ -40,7 +40,7 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
    * Default 900_000 (15 minutes).
    */
   scopeLease?: number
-  /** The clock for scope leases. Default `Date.now`. */
+  /** The clock for scope leases. Default `Date.now`. Not with `worker` (`bad_request`): a function cannot cross to it. */
   now?(): number
   /** Default true. */
   autoStart?: boolean
@@ -132,7 +132,7 @@ function forwardVisible(core: Core): () => void {
   const doc = (globalThis as { document?: Doc }).document
   if (!doc) return () => {}
   const visible = () => {
-    if (doc.visibilityState === 'visible') core.kick()
+    if (doc.visibilityState === 'visible') core.kick(true)
   }
   doc.addEventListener('visibilitychange', visible)
   return () => doc.removeEventListener('visibilitychange', visible)
@@ -206,6 +206,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     database = coreDatabase(core)!
     ready = core.ready()
   } else {
+    if (options.now) throw new SyncError('bad_request', 'now cannot cross to a worker; omit it')
     const applyTimeout = positive('applyTimeout', options.applyTimeout, 5000, false)
     const target = typeof options.worker === 'string' ? new Worker(options.worker) : options.worker
     core = remoteCore(portOf(target), config, { transport: options.transport, mutations: byName, engine: options.engine, applyTimeout }, events)
