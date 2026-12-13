@@ -22,6 +22,7 @@ import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type Mon
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
+import { inProcessWorker, isCall } from './in-process-worker'
 import {
   LEASE,
   ONLINE,
@@ -49,6 +50,11 @@ export type SimOptions = {
   backend: 'memory' | 'mongo'
   /** The `mongo` backend: a fresh database per call (`useMongo()`). */
   mongo?: () => Db
+  /**
+   * Every tab runs its core in an in-process worker (`inProcessWorker`), one worker per tab. Default: on with
+   * `SYNC_WORKER=1`, otherwise on even seeds.
+   */
+  worker?: boolean
   /**
    * Test-only breakages proving the checks catch real defects (none in normal runs):
    * - `duplicate-push`: the transport runs a delivered push's handler a second time, bypassing the journal;
@@ -98,8 +104,17 @@ export function mulberry32(seed: number): () => number {
 const realSetImmediate = globalThis.setImmediate
 let pendingImmediates = 0
 let installed = 0
+const realWaitFor = Dexie.waitFor
+/**
+ * Worker mode: the waits of workers for their page inside a transaction (`Dexie.waitFor` in the host). Dexie
+ * keeps the transaction alive with a request per turn, so the system never looks idle while one lasts.
+ */
+const pageWaits = new Set<Promise<unknown>>()
 
-/** Counts the `setImmediate` callbacks still due, so the simulator can tell when every async chain is parked or done. */
+/**
+ * Counts the `setImmediate` callbacks still due, so the simulator can tell when every async chain is parked or
+ * done, and tracks the waits of workers for their page (`pageWaits`).
+ */
 function installImmediateCounter(): () => void {
   if (installed++ === 0) {
     const counting = ((fn: (...args: unknown[]) => void, ...args: unknown[]) => {
@@ -110,16 +125,38 @@ function installImmediateCounter(): () => void {
       })
     }) as unknown as typeof setImmediate
     globalThis.setImmediate = counting
+    Dexie.waitFor = ((what: PromiseLike<unknown>, timeout?: number) => {
+      // The host waits for a plain promise (its run queue), which settles once the page answered or the wait timed out.
+      const waited = Promise.resolve(what).then(
+        () => {},
+        () => {},
+      )
+      pageWaits.add(waited)
+      void waited.then(() => pageWaits.delete(waited))
+      return realWaitFor(what, timeout)
+    }) as typeof Dexie.waitFor
   }
   return () => {
-    if (--installed === 0) globalThis.setImmediate = realSetImmediate
+    if (--installed > 0) return
+    globalThis.setImmediate = realSetImmediate
+    Dexie.waitFor = realWaitFor
   }
 }
 
-/** Waits until no IndexedDB work is due: every promise chain is now parked at a gate or finished. */
+/**
+ * Waits until no IndexedDB work is due: every promise chain is now parked at a gate or finished. While a worker
+ * waits for its page, its transaction is busy by design: settle waits for those waits to end (each is bounded by
+ * its applyTimeout) without counting turns, so how many turns fit in a wait (the speed of the machine) never
+ * decides whether the system went idle.
+ */
 async function settle(): Promise<void> {
   let quiet = 0
   for (let i = 0; i < 1_000_000; i++) {
+    if (pageWaits.size > 0) {
+      await Promise.all([...pageWaits])
+      quiet = 0
+      continue
+    }
     await new Promise<void>((resolve) => realSetImmediate(resolve))
     if (pendingImmediates === 0) {
       if (++quiet >= 3) return
@@ -130,6 +167,14 @@ async function settle(): Promise<void> {
 
 
 class Violation extends Error {}
+
+/**
+ * Worker mode: how long a worker waits for its page inside a transaction while `stepUnresponsive` drops
+ * messages (ms); otherwise it waits the default 5000 ms, which no GC pause reaches. The one real timer the
+ * steps await: `stepUnresponsive` waits for it (a close with a parked call also meets the default one, which
+ * outlasts nothing the steps check).
+ */
+const APPLY_TIMEOUT = 100
 
 
 // ---------------------------------------------------------------------------------------------------------
@@ -143,6 +188,10 @@ type Tab = {
   label: string
   sync: AnySync | null
   transport: Gated
+  /** Worker mode: the worker of the current instance. */
+  worker: ReturnType<typeof inProcessWorker> | null
+  /** Worker mode: whether a message between the page and the worker is lost (`stepUnresponsive`). */
+  drop: ((message: any, from: 'page' | 'worker') => boolean) | null
   clock: { t: number }
   scopes: string[]
   instance: number
@@ -194,6 +243,8 @@ type Client = {
   candidates: Map<number, string> | null
   /** Docs `stepResync` deleted from local storage: I3m skips them. */
   lost: Set<string>
+  /** O1: the queue row each mutation of a step got (by seq), until it leaves the queue for good. */
+  queued: Map<number, { name: string; args: string; online: boolean }>
 }
 
 /** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
@@ -525,6 +576,8 @@ class Simulation {
   watches: Watch[] = []
   /** A violation found inside a transport callback, thrown by the next `checkStep`. */
   pendingViolation: Violation | null = null
+  /** Every tab runs its core in a worker (`SimOptions.worker`). */
+  workerMode: boolean
 
   constructor(
     public o: SimOptions,
@@ -534,6 +587,7 @@ class Simulation {
     this.rand = mulberry32(o.seed)
     this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
     this.writeRand = mulberry32(o.seed ^ 0x2545f491)
+    this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
       // Every other seed, the first client reads through 250 access values.
@@ -938,6 +992,16 @@ class Simulation {
   openTab(client: Client, tab: Tab): void {
     tab.instance++
     tab.transport = this.makeTransport(client, tab)
+    // Worker mode: the tab's clock drives the worker's core (a page's `now` cannot cross to a worker).
+    // Only while it drops messages does the worker wait for its page the short `APPLY_TIMEOUT`.
+    let worker: ReturnType<typeof inProcessWorker> | null = null
+    const dropping = () => tab.worker === worker && tab.drop !== null
+    worker = this.workerMode ? inProcessWorker({ now: () => tab.clock.t, applyTimeout: (page) => (dropping() ? APPLY_TIMEOUT : page) }) : null
+    tab.worker = worker
+    if (worker) {
+      worker.faults.page = (m) => (dropping() && tab.drop!(m, 'page') ? 'drop' : 'deliver')
+      worker.faults.worker = (m) => (dropping() && tab.drop!(m, 'worker') ? 'drop' : 'deliver')
+    }
     const sync = createSync({
       name: client.name,
       collections: { notes: notesDef },
@@ -945,7 +1009,7 @@ class Simulation {
       transport: tab.transport,
       engine,
       autoStart: false,
-      now: () => tab.clock.t,
+      ...(worker ? { worker } : { now: () => tab.clock.t }),
       scopeLease: LEASE,
       requestTimeout: 2_000_000_000,
       reconcileAfter: 1e15,
@@ -990,12 +1054,15 @@ class Simulation {
         last: null,
         candidates: null,
         lost: new Set(),
+        queued: new Map(),
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
           label: `c${c}t${t}`,
           sync: null,
           transport: undefined as unknown as Gated,
+          worker: null,
+          drop: null,
           clock: { t: 1_000_000 },
           scopes: this.randomScopes(),
           instance: 0,
@@ -1113,6 +1180,8 @@ class Simulation {
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
+      this.checkO1(client, s)
+      await this.checkView(client, s)
     }
     await this.checkG1()
     this.rebased.clear()
@@ -1139,6 +1208,18 @@ class Simulation {
     throw new Violation(`I1 ${client.name}: doc ${id} is ${canon(s.table.get(id) ?? null)}, the model says ${allowed}\n${await this.explain(client, s, id)}`)
   }
 
+  /**
+   * V1: what each ready tab's `find` returns is the table I1 just checked against the model ("server truth +
+   * unsent"). In worker mode the page reads through its own connection while the worker writes.
+   */
+  async checkView(client: Client, s: Snapshot): Promise<void> {
+    const table = canon([...s.table.values()].sort((a, b) => (a._id < b._id ? -1 : 1)))
+    for (const tab of this.openTabs(client).filter((t) => t.ready)) {
+      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()) as Note[]
+      if (canon(docs) !== table) throw new Violation(`V1 ${tab.label}: find() shows ${canon(docs)}, the table holds ${table}`)
+    }
+  }
+
   /** The client rows behind one doc, for a violation message. */
   async explain(client: Client, s: Snapshot, id: string): Promise<string> {
     const outcomes = s.outbox.map((r) => `#${r.seq}:${canon(this.outcomeOf.get(`${client.clientId}:${r.seq}`) ?? null)}`)
@@ -1151,6 +1232,35 @@ class Simulation {
       `  meta acked: ${String(s.meta.get('acked'))}`,
       `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
     ].join('\n')
+  }
+
+  /**
+   * O1: a seq names one mutation for good. `_outbox` is keyed by seq, so a seq handed out twice (two workers of
+   * one client) shows as a row whose name or arguments changed, or a row gone without its outcome. While queued,
+   * every recorded row keeps its name and arguments; a queued (not online) row leaves only when the server
+   * finished it or it moved to `_rejected`.
+   */
+  checkO1(client: Client, s: Snapshot): void {
+    for (const [seq, was] of client.queued) {
+      const row = s.outbox.find((r) => r.seq === seq)
+      if (row) {
+        const now = { name: row.name, args: canon(row.args) }
+        if (now.name !== was.name || now.args !== was.args) {
+          throw new Violation(`O1 ${client.name}: queued #${seq} was ${was.name} ${was.args}, the queue now holds ${now.name} ${now.args} under it`)
+        }
+        continue
+      }
+      client.queued.delete(seq)
+      if (was.online) continue // an online row may also be dropped unsent (offline)
+      const rejected = s.rejected.find((r) => r.seq === seq)
+      if (rejected) {
+        if (rejected.name !== was.name) throw new Violation(`O1 ${client.name}: queued #${seq} was ${was.name}, rejected as ${rejected.name}`)
+        continue
+      }
+      if (!this.outcomeOf.has(`${client.clientId}:${seq}`)) {
+        throw new Violation(`O1 ${client.name}: queued #${seq} ${was.name} left the queue without a server outcome or a rejection`)
+      }
+    }
   }
 
   checkI2(client: Client, s: Snapshot): void {
@@ -1285,6 +1395,9 @@ class Simulation {
       [this.mongo && this.gated.length === 0 ? 1 : 0, () => this.stepServerClock()],
       [this.gated.length > 0 ? 3 : 0, () => this.openGate(this.pick(this.gated))],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
+      // Worker mode only (a zero weight leaves the draws of one-thread seeds as they were).
+      [this.workerMode ? 2 : 0, () => this.stepUnresponsive()],
+      [this.workerMode ? 2 : 0, () => this.stepWorkerRestart()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
     let r = this.rand() * total
@@ -1319,11 +1432,37 @@ class Simulation {
     return `missing${Math.floor(this.rand() * 5)}`
   }
 
-  async stepMutate(): Promise<void> {
+  /**
+   * A mutation on a random ready tab. `unresponsive` (worker mode): before it, the tab's page stops answering the
+   * next 1–3 messages of the `apply` exchange; the worker then waits `APPLY_TIMEOUT` and rolls the transaction back.
+   */
+  async stepMutate(unresponsive = false): Promise<void> {
     const picked = this.randomTab(true)
     if (!picked) return
     this.localOnly = true
     const { client, tab } = picked
+    let dropped = 0
+    if (unresponsive) {
+      let budget = 1 + Math.floor(this.rand() * 3)
+      tab.drop = (m, from) => {
+        const hit = from === 'page' ? isCall(m, 'apply.op') || isCall(m, 'apply.done') : m?.t === 'evt' && m.event === 'apply'
+        if (!hit || budget === 0) return false
+        budget--
+        dropped++
+        return true
+      }
+    }
+    try {
+      await this.mutateOn(client, tab, unresponsive ? () => dropped : null)
+    } finally {
+      tab.drop = null
+      if (dropped > 0) this.count('pageUnresponsive')
+    }
+  }
+
+  /** `dropped`: on an unresponsive page, how many messages of the exchange were lost so far. */
+  async mutateOn(client: Client, tab: Tab, dropped: (() => number) | null): Promise<void> {
+    const unresponsive = dropped !== null
     const sync = tab.sync!
     const r = this.rand()
     let name: string
@@ -1389,10 +1528,27 @@ class Simulation {
       },
     )
     await settle()
-    const after = (await this.snapshot(client)).meta.get('lastSeq') as number | undefined
+    // The page stopped answering: the worker gives up after APPLY_TIMEOUT, which `settle()` waits for; the page's
+    // own timers of the exchange are real ones it does not see.
+    if (unresponsive && !ONLINE.has(name) && outcome === 'pending') {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, 50 * APPLY_TIMEOUT)))
+      await Promise.race([promise, bound])
+      clearTimeout(timer)
+      if (outcome === 'pending') throw new Violation(`mutate ${name} on an unresponsive page did not settle within ${50 * APPLY_TIMEOUT} ms`)
+      await settle()
+    }
+    const snap = await this.snapshot(client)
+    const after = snap.meta.get('lastSeq') as number | undefined
     const seq = after !== undefined && after !== before ? after : undefined
     if (seq !== undefined && seq <= client.maxSeq) throw new Violation(`I2 ${client.name}: new seq ${seq} is not above ${client.maxSeq}`)
     const online = ONLINE.has(name)
+    // The page dropped part of the `apply` exchange: the transaction must have rolled back.
+    if (dropped && dropped() > 0 && !online && seq !== undefined) {
+      throw new Violation(`mutate ${name} queued #${seq} though the page dropped ${dropped()} messages of its apply`)
+    }
+    const row = seq === undefined ? undefined : snap.outbox.find((r) => r.seq === seq)
+    if (row) client.queued.set(seq!, { name: row.name, args: canon(row.args), online })
     if (online) {
       if (seq === undefined) {
         this.note(`${tab.label} mutate ${name} ${canon(args)} → not queued (${outcome} ${errText(value)})`)
@@ -1420,8 +1576,14 @@ class Simulation {
     if (outcome === 'pending') throw new Violation(`mutate ${name} did not resolve with its seq while the network is held`)
     if (seq === undefined) {
       if (outcome === 'ok') throw new Violation(`mutate ${name} resolved but nothing was queued`)
-      this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${errText(value)})`)
-      this.count('refused')
+      // `_outbox` rows are added, never put: a seq handed out twice fails the add instead of overwriting.
+      if (/ConstraintError|Key already exists|constraint was not satisfied/.test(`${(value as Error)?.name} ${errText(value)}`)) {
+        throw new Violation(`O1 ${client.name}: mutate ${name} was refused because its seq is taken: ${errText(value)}`)
+      }
+      // Which side's timer fired first decides the message of an unanswered apply: not part of the step text.
+      const timedOut = unresponsive && value instanceof SyncError && value.code === 'internal'
+      this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${timedOut ? 'the page did not answer' : errText(value)})`)
+      this.count(timedOut ? 'refusedUnresponsive' : 'refused')
       return
     }
     if (outcome !== 'ok') throw new Violation(`mutate ${name} queued #${seq} but rejected: ${errText(value)}`)
@@ -1624,6 +1786,27 @@ class Simulation {
     const picked = this.randomTab()
     if (!picked) return
     await this.crash(picked.tab)
+  }
+
+  /** Worker mode: a mutation while the tab's page stops answering a few messages of its `apply` exchange. */
+  async stepUnresponsive(): Promise<void> {
+    await this.stepMutate(true)
+  }
+
+  /**
+   * Worker mode: the tab's worker is killed and the tab opens a new instance, as a reload does. The killed
+   * instance is a crash (its calls in flight are lost), except that its worker's core closes with the port.
+   */
+  async stepWorkerRestart(): Promise<void> {
+    const picked = this.randomTab()
+    if (!picked) return
+    const { client, tab } = picked
+    tab.worker!.kill()
+    this.count('workerRestart')
+    this.note(`${tab.label} worker killed`)
+    await this.crash(tab)
+    this.openTab(client, tab)
+    this.note(`${tab.label} reopened with a new worker (instance ${tab.instance})`)
   }
 
   async crash(tab: Tab): Promise<void> {

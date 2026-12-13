@@ -3,7 +3,7 @@ import type Dexie from 'dexie'
 import { defineCollection, type MutationTx } from '../src/define'
 import { openDatabase } from '../src/db'
 import { mingoEngine } from '../src/engine-mingo'
-import { createTx } from '../src/write/tx'
+import { createTxBuffer, txFrom } from '../src/write/tx'
 
 let counter = 0
 const dbName = () => `tx-test-${++counter}-${Math.random().toString(36).slice(2)}`
@@ -19,14 +19,31 @@ async function setup(docs: Record<string, unknown>[] = []): Promise<Dexie> {
 /** Runs `fn` with a fresh tx inside one rw transaction, then flushes when asked. */
 async function inTx<R>(db: Dexie, fn: (tx: MutationTx) => Promise<R>, flush = true) {
   return db.transaction('rw', db.tables, async () => {
-    const created = createTx(db, defs, engine)
-    const result = await fn(created.tx)
+    const created = createTxBuffer(db, defs)
+    const result = await fn(txFrom(created.ops, defs.map((d) => d.name), engine))
     const touched = flush ? await created.flush() : []
     return { result, touched }
   })
 }
 
-describe('createTx', () => {
+describe('createTxBuffer + txFrom', () => {
+  it('a selector read goes through the filter cursor of select, never all; ops without select fall back to all, same result', async () => {
+    const db = await setup([{ _id: 'a', n: 1 }, { _id: 'b', n: 2 }, { _id: 'c', n: 3 }])
+    await db.transaction('rw', db.tables, async () => {
+      const { ops } = createTxBuffer(db, defs)
+      await ops.put('notes', { _id: 'd', n: 4 })
+      await ops.remove('notes', 'c')
+      let allCalls = 0
+      const streaming = txFrom({ ...ops, all: (c) => (allCalls++, ops.all(c)) }, ['notes'], engine)
+      const fallback = txFrom({ ...ops, select: undefined }, ['notes'], engine)
+      const fromSelect = await streaming.notes.find({ n: { $gte: 2 } }).fetchAsync()
+      expect(allCalls).toBe(0)
+      expect(fromSelect).toEqual([{ _id: 'b', n: 2 }, { _id: 'd', n: 4 }])
+      expect(await fallback.notes.find({ n: { $gte: 2 } }).fetchAsync()).toEqual(fromSelect)
+    })
+    db.close()
+  })
+
   it('exposes one collection per def and nothing else', async () => {
     const db = await setup()
     await inTx(db, async (tx) => {

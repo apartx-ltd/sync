@@ -92,7 +92,7 @@ this tab syncs itself needs no such step. A scope that lost
 documents this way re-syncs fully when it is turned back on; otherwise it continues where it stopped. A tab
 whose rounds stop for longer than `scopeLease` (after `sync.stop()`, or a background tab the browser froze)
 stops pinning its scopes the same way and re-syncs them as needed when it resumes. `now` (default
-`Date.now`) is the clock for these leases.
+`Date.now`) is the clock for these leases; it cannot be combined with `worker`.
 
 A collection without `scope: true` is one stream for the whole collection. `createSync` returns at once;
 `sync.ready` resolves when the database is open. Rounds run on start, every `pollInterval` (default
@@ -171,6 +171,84 @@ Tracker.autorun(() => {
 ```
 
 Outside a computation, sync reads throw `SyncError('reactive_context_required')`; use the async ones.
+
+## Worker
+
+Without the `worker` option everything runs in the page's thread. Rounds, writing server pages to IndexedDB,
+reconciliation and sending the queue then compete with the interface; on a first load or a large
+reconciliation the page stutters. With `worker` they run in a dedicated worker, and the page keeps only
+what must stay there.
+
+```ts
+const sync = createSync({
+  name: 'my-app',
+  collections: { notes },
+  mutations,
+  transport: httpTransport({ url: '/sync', headers: async () => ({ authorization: `Bearer ${await getToken()}` }) }),
+  engine: mingoEngine(),
+  worker: '/apartx-sync-worker.js', // the copied worker file, or a Worker you created
+  applyTimeout: 5000, // the default
+})
+```
+
+The worker file ships built: `node_modules/@apartx/sync/dist/worker.js` (also `@apartx/sync/worker.js` in
+`exports`). It is one classic script with Dexie inside and none of your code: copy it to your static files
+(e.g. `cp node_modules/@apartx/sync/dist/worker.js public/apartx-sync-worker.js` in your build) and pass its
+URL. Copy it again on every upgrade: at start the page and the worker compare library versions, and an
+outdated copy makes `sync.ready` reject with `bad_request` naming both versions (`status.error` says the
+same). A URL that does not load rejects `sync.ready` and sets `status.error` too. A worker that has not
+answered the start within 30 s rejects `sync.ready` with `internal`; in every one of these cases the worker is
+terminated.
+
+You may pass a `Worker` you created instead of a URL. Hand it to `createSync` before awaiting anything: an
+`error` event the worker fired before `createSync` listened (a failed load) is missed, and `ready` then
+rejects only after those 30 s. A URL has no such gap.
+
+**What runs where.**
+
+| Where | What |
+|---|---|
+| Worker | rounds, writing server pages, reconciliation, the queue and its sending, rebasing, scope leases, schema changes: every write to the database |
+| Page | queries (`find`, `observe`, `live`, Tracker), the query engine, `apply` functions, `status`, the queue and rejected lists |
+
+The page opens the same database and only reads it; Dexie's `liveQuery` sees the worker's commits, so query
+results never cross the channel. One server page is still one transaction and one live-query update, and
+after every commit the data is server truth with the unsent mutations replayed, as in one thread.
+
+**`apply` runs on the page, inside the worker's transaction.** `mutate` sends the name and arguments to the
+worker; the worker opens the transaction, asks the page to run `apply`, and every read and write of `tx` is
+a message executed inside that transaction. A rebase asks the page the same way for every queued mutation with
+an `apply`. A read by selector (`tx.x.find(selector)`) sends the collection's documents (with the writes so far
+applied) to the page, which matches them with its own engine: the same full pass as in one thread (which
+keeps only the matching ones), now copied across. Reads by `_id` copy only that document. Arguments and documents must be structured-cloneable
+(they are stored anyway); a function in a document is `bad_request`, as in one thread.
+
+**`applyTimeout`.** The worker waits for the page at most this long (default 5000 ms, at most 2147483647) for each step of an
+`apply`. A page that does not answer in time (frozen, closing, or an `apply` that awaits something slow)
+rolls the transaction back: `mutate` rejects with `internal` and nothing is written; a rebase rolls back the
+whole server page, which is written again by a later round. Keep `apply` fast and local: read and write
+through `tx`, nothing else.
+
+**Transport.** `httpTransport` runs in the worker: its URL and timeout are copied, and before every request
+the worker asks the page for `headers()` (your token stays on the page). Responses are parsed in the worker.
+A relative `url` resolves against the worker script's location, not the page's: pass an absolute path
+(`/sync`) or a full URL.
+Any other transport (a Meteor method, your own object) runs on the page; the worker calls it over the
+channel and gets its answers copied. Writing and reconciliation stay in the worker either way. A transport's
+`onSignal` stays on the page and asks the worker for a round; the page also tells the worker when the tab
+becomes visible. `now` cannot be used with `worker` (a function cannot cross; `bad_request`): leases use the
+worker's clock.
+
+**Tabs and failures.** Each tab has its own worker; tabs share the work through Web Locks and IndexedDB
+transactions exactly as tabs without workers do. Closing a tab kills its worker: an open transaction is
+lost whole and the next round of any tab continues from the last commit. An uncaught error inside the
+worker is logged there and does not stop it. An `error` event of the `Worker` after start (the worker
+died) is final for this instance: `status.error` is `closed` with the event's message, calls reject with
+`closed` and the worker is terminated; create a new `createSync` to recover. `sync.close()` asks the worker
+to close; calls already in flight get the worker's answer (a round or a push cut short by the close ends
+quietly, as in one thread), and after `applyTimeout` a call still unanswered settles as one thread would
+(`pull`, `push`, `resync` and a scope change from `scopes().set` end quietly; the others reject `closed`).
+The close itself waits for the worker at most `applyTimeout`, then terminates it.
 
 ## Server
 
@@ -1040,6 +1118,13 @@ next round, seconds apart:
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
 
+## Upgrading from 0.7
+
+Nothing breaks. Without the `worker` option nothing changes: everything runs in one thread as before. New:
+`worker` and `applyTimeout`, see [Worker](#worker), and the built worker file `dist/worker.js`. Internally the
+write path was split into a core and its applier: `WriteDeps` changed shape and `createTx` is gone, neither
+of them public.
+
 ## Upgrading from 0.6
 
 Nothing breaks. The core did not change behaviour; the package now also ships the stub directories of the
@@ -1135,8 +1220,29 @@ Once the system is quiet:
 - **Q4** — no handler succeeded twice for one `seq` (and ran only once where no failure was injected);
 - **Q5** — the server's data equals the mutations it recorded as run, replayed in order.
 
+- **O1** — no two queued rows share a `seq`;
+- **V1** — what each open tab's `find` returns is the table I1 checked (in worker mode the page reads through
+  its own connection while the worker writes).
+
 `npm test` runs a few dozen seeds. `npm run test:sim` runs more: `SIM_SEEDS=200` by default, set it to scale
 (`SIM_SEEDS=50 npm run test:sim` takes about two minutes). Seeds that once found a defect stay in every run.
+
+**Worker mode.** Tests and the simulator run the worker in the same process: `inProcessWorker()` connects the
+page side to the worker side through a pair of ports that copy every message (`structuredClone`) and deliver
+it asynchronously, and can drop or delay messages or kill the worker. `npm run test:worker` (`SYNC_WORKER=1`)
+runs every client test with each `createSync` in worker mode; one test that inspects the page thread's
+scheduler listeners is skipped there. In the simulator even seeds run in worker mode (every seed with
+`SYNC_WORKER=1`), one worker per tab, so two tabs of a client write the same database through two workers.
+Worker seeds add two steps: the page stops answering a few messages of an `apply` exchange (the worker must
+roll back after `applyTimeout`, nothing half-written), and a tab's worker is killed and the tab reopens with a
+new one, as a reload does. The self-checks run in both modes.
+
+**Browsers.** `npm run test:browser` builds the library and runs Playwright specs in Chromium and WebKit
+against the built `dist/` and the real `dist/worker.js`, synced over HTTP with a `memorySource` behind
+`fetchHandler`: the worker file loads and the first round reaches `find`; a mutation's local effect shows at
+once and survives a rebase run through the page's `apply`; while 5000 documents load, every count the page
+reads is a whole number of server pages; a wrong worker URL rejects `ready` and sets `status.error`. A probe
+spec checks that a worker's Dexie transaction stays open while it waits for the page.
 
 ## License
 

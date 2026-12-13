@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { httpTransport } from '../src/http-transport'

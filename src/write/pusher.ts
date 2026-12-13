@@ -1,7 +1,7 @@
 import type Dexie from 'dexie'
 import { isHeld, withLock } from '../lock'
 import { SyncError, SyncRejected, type PushResponse, type Reason, type Transport } from '../protocol'
-import { timed } from '../replication/reconcile'
+import { timed } from '../timed'
 import { withTruth, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './overlay'
 
 export type PushContext = {

@@ -6,7 +6,8 @@ import { mingoEngine } from '../src/engine-mingo'
 import type { PullRequest, PullResponse, StreamKey, StreamResponse } from '../src/protocol'
 import { applyResponse, claimStreams, dropMembers, readStreams, sweepLapsed } from '../src/replication/store'
 import { runRound, type RoundContext } from '../src/replication/round'
-import { enqueue, rebase, type WriteDeps } from '../src/write/overlay'
+import { localApplier } from '../src/write/applier'
+import { enqueue, hasWrites, rebase, type WriteDeps } from '../src/write/overlay'
 
 let counter = 0
 const dbName = () => `rebase-test-${++counter}-${Math.random().toString(36).slice(2)}`
@@ -62,7 +63,7 @@ const resp = (changes: StreamResponse['changes'], extra: Partial<StreamResponse>
 })
 
 function depsFor(db: Dexie, d: CollectionDef[] = defs, m = mutations): WriteDeps {
-  return { db, defs: d, engine: mingoEngine(), mutations: m, now: () => 1 }
+  return { db, defs: d, applier: localApplier(m, d, mingoEngine()), now: () => 1 }
 }
 
 async function setup(name = dbName(), d: CollectionDef[] = defs): Promise<WriteDeps> {
@@ -212,7 +213,8 @@ describe('rebase over server writes', () => {
 
   it('an instance without writes opens the page transaction on its own tables only', async () => {
     const db = await openDatabase(dbName(), defs)
-    const plain = depsFor(db, defs, {})
+    // As createSync: an instance without writes passes no write deps.
+    const plain = hasWrites({ defs, mutations: {} }) ? depsFor(db, defs, {}) : undefined
     const table = db.table('notes')
     const bulkPut = table.bulkPut.bind(table)
     let scope: string[] | undefined

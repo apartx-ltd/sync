@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type Dexie from 'dexie'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { openDatabase } from '../src/db'
 import { defineCollection } from '../src/define'
 import { bucketOf } from '../src/digest'

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { defineCollection } from '../src/define'
-import { createSync } from '../src/create-sync'
+import { createSync } from './support/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
 import { SyncRejected, type PushRequest } from '../src/protocol'
 import { createSyncServer, memoryJournal } from '../src/server/index'

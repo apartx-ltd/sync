@@ -56,7 +56,9 @@ export function createScheduler(o: {
   }
 
   function listen(): () => void {
-    const g = globalThis as { window?: Target; document?: Target & { visibilityState?: string } }
+    const g = globalThis as Partial<Target> & { window?: Target; document?: Target & { visibilityState?: string } }
+    // A worker has no window: `online` and `offline` come to its global scope. Visibility only where there is a document.
+    const network: Target | undefined = g.window ?? (typeof g.addEventListener === 'function' ? (g as Target) : undefined)
     const online = () => {
       o.onOnline?.(true)
       kick()
@@ -65,12 +67,12 @@ export function createScheduler(o: {
     const visible = () => {
       if (g.document?.visibilityState === 'visible') kick()
     }
-    g.window?.addEventListener('online', online)
-    g.window?.addEventListener('offline', offline)
+    network?.addEventListener('online', online)
+    network?.addEventListener('offline', offline)
     g.document?.addEventListener('visibilitychange', visible)
     return () => {
-      g.window?.removeEventListener('online', online)
-      g.window?.removeEventListener('offline', offline)
+      network?.removeEventListener('online', online)
+      network?.removeEventListener('offline', offline)
       g.document?.removeEventListener('visibilitychange', visible)
     }
   }

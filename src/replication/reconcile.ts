@@ -1,6 +1,7 @@
 import type Dexie from 'dexie'
 import { bucketOf, digestIds } from '../digest'
 import { SyncError, type BucketDigest, type DigestRequest, type DigestResponse, type StreamKey, type Transport } from '../protocol'
+import { timed } from '../timed'
 import type { WriteDeps } from '../write/overlay'
 import { dropMembers, markReset, markSuspects, memberIds, readStreams, touchDigest } from './store'
 
@@ -21,16 +22,6 @@ export type ReconcileContext = {
   write?: WriteDeps
 }
 
-/** Rejects with `SyncError('internal', 'request timed out')` when `request` takes longer than `ms`. */
-export function timed<T>(request: Promise<T>, ms: number | undefined): Promise<T> {
-  if (ms === undefined) return request
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new SyncError('internal', 'request timed out')), ms)
-  })
-  request.catch(() => {}) // a late rejection after the timeout must not be unhandled
-  return Promise.race([request, timeout]).finally(() => clearTimeout(timer))
-}
 
 /** How old suspects must be before a reconciliation that sees them again resets the stream. */
 export const SUSPECT_AGE = 30_000

@@ -80,7 +80,8 @@ export interface OpenOptions {
   onStale?(): void
 }
 
-export async function openDatabase(name: string, defs: CollectionDef[], options: OpenOptions = {}): Promise<Dexie> {
+/** A connection to `name` that closes for good when another connection upgrades the schema. */
+function connection(name: string, options: OpenOptions): Dexie {
   const db = new Dexie(name)
   db.on('versionchange', () => {
     db.close({ disableAutoOpen: true })
@@ -88,6 +89,28 @@ export async function openDatabase(name: string, defs: CollectionDef[], options:
     return false
   })
   db.on('blocked', () => options.onBlocked?.())
+  return db
+}
+
+/**
+ * A reader's connection to a database whose schema and collection versions another connection (a worker)
+ * already settled: opened as it is, at its current version, with no upgrade, no lock and no write.
+ */
+export async function openExisting(name: string, options: OpenOptions = {}): Promise<Dexie> {
+  const db = connection(name, options)
+  try {
+    // Relies on the worker answering `ready` only after its open committed: Dexie's no-version open of a
+    // database that does not exist yet deletes it again.
+    await db.open()
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+export async function openDatabase(name: string, defs: CollectionDef[], options: OpenOptions = {}): Promise<Dexie> {
+  const db = connection(name, options)
   try {
     await openWithSchema(db, name, defs)
     // Under the round lock: a clear must not land in the middle of another tab's round.

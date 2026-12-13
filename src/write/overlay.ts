@@ -1,8 +1,8 @@
 import type Dexie from 'dexie'
-import type { CollectionDef, MutationDef } from '../define'
+import type { CollectionDef } from '../define'
 import { SyncError, type Doc, type Reason } from '../protocol'
-import type { QueryEngine } from '../query/engine'
-import { createTx } from './tx'
+import { ApplierGone, type Applier } from './applier'
+import { createTxBuffer } from './tx'
 
 export type OutboxRow = {
   seq: number
@@ -29,13 +29,7 @@ export type OutboxRow = {
 export type OnlineOutcome = { ok: true; result?: unknown; tooLarge?: true } | { rejected: Reason } | { unknown: true } | { offline: true }
 export type RejectedRow = OutboxRow & { reason: Reason; rejectedAt: number }
 
-export type WriteDeps = {
-  db: Dexie
-  defs: CollectionDef[]
-  engine: QueryEngine
-  mutations: Record<string, MutationDef<any>>
-  now(): number
-}
+export type WriteDeps = { db: Dexie; defs: CollectionDef[]; applier: Applier; now(): number }
 
 /**
  * Queues a mutation and returns its `seq`. Unless the mutation is online-only, its `apply` runs at once
@@ -49,7 +43,7 @@ export async function enqueue(
   args: unknown,
   flags: { online?: true; tab?: string; applied?(value: unknown): void } = {},
 ): Promise<number> {
-  const def = Object.hasOwn(deps.mutations, name) ? deps.mutations[name] : undefined
+  const def = deps.applier.describe(name)
   if (!def) throw new SyncError('bad_request', `Unknown mutation "${name}"`)
   let stored: unknown
   try {
@@ -57,7 +51,7 @@ export async function enqueue(
   } catch (error) {
     throw new SyncError('bad_request', `Arguments of "${name}" cannot be stored: ${(error as Error).message}`)
   }
-  const online = flags.online === true || def.online === true
+  const online = flags.online === true || def.online
   const { db } = deps
   let applied: unknown
 
@@ -68,9 +62,9 @@ export async function enqueue(
     await db.table('_meta').put({ key: 'lastSeq', value: seq })
 
     if (def.apply && !online) {
-      const { tx, flush } = createTx(db, deps.defs, deps.engine)
+      const { ops, flush } = createTxBuffer(db, deps.defs)
       // The value `apply` resolves with (CRUD mutations return one), handed out only once the row is queued.
-      const value: unknown = await def.apply(tx, structuredClone(stored))
+      const value = await deps.applier.run(name, structuredClone(stored), ops)
       await flush()
       applied = value
     }
@@ -85,9 +79,12 @@ export async function enqueue(
   return seq
 }
 
-/** Whether the write path is in use: any mutation, or any collection with CRUD writes. */
-export function hasWrites(deps: Pick<WriteDeps, 'defs' | 'mutations'>): boolean {
-  return Object.keys(deps.mutations).length > 0 || deps.defs.some((def) => def.writes === 'crud')
+/**
+ * Whether the write path is in use: any mutation (`mutations` keyed by name), or any collection with
+ * CRUD writes. An instance without writes passes no `WriteDeps` to the write path.
+ */
+export function hasWrites(o: { defs: CollectionDef[]; mutations: Record<string, unknown> }): boolean {
+  return Object.keys(o.mutations).length > 0 || o.defs.some((def) => def.writes === 'crud')
 }
 
 export type RebaseOptions = {
@@ -113,7 +110,7 @@ const warnedReplays = new WeakMap<WriteDeps, Set<number>>()
  * Runs a write of server data so the tables stay "server truth with every queued mutation replayed":
  * in one `rw` transaction over all tables it restores the server versions saved in `_base`, runs `fn`,
  * takes acknowledged rows off the queue and replays the remaining ones in `seq` order. Without write
- * deps (or with no writes defined) it is a plain `rw` transaction on `tables`.
+ * deps (an instance with no writes defined passes none) it is a plain `rw` transaction on `tables`.
  */
 export async function withTruth<T>(
   db: Dexie,
@@ -122,7 +119,7 @@ export async function withTruth<T>(
   fn: () => Promise<T>,
   o: RebaseOptions = {},
 ): Promise<T> {
-  if (!deps || !hasWrites(deps)) return db.transaction('rw', tables, fn)
+  if (!deps) return db.transaction('rw', tables, fn)
   return db.transaction('rw', db.tables, async () => {
     await restoreTruth(db)
     const result = await fn()
@@ -157,12 +154,13 @@ async function replay(deps: WriteDeps, o: RebaseOptions): Promise<void> {
   // `_outbox` is keyed by seq, so `toArray` is already in seq order.
   for (const row of rows) {
     if (gone.has(row.seq) || row.online || row.cancel) continue
-    const def = Object.hasOwn(deps.mutations, row.name) ? deps.mutations[row.name] : undefined
-    if (!def?.apply) continue
-    const { tx, flush } = createTx(deps.db, deps.defs, deps.engine)
+    if (!deps.applier.describe(row.name)?.apply) continue
+    const { ops, flush } = createTxBuffer(deps.db, deps.defs)
     try {
-      await def.apply(tx, structuredClone(row.args))
+      await deps.applier.run(row.name, structuredClone(row.args), ops)
     } catch (error) {
+      // No answer from the thread running `apply`: server data must not be committed without this replay.
+      if (error instanceof ApplierGone) throw error
       // A sent mutation may fail over server truth that already holds its effect (a delivered insert): expected.
       if (!row.sent) warnReplay(deps, row, error)
       continue
@@ -214,6 +212,5 @@ function warnReplay(deps: WriteDeps, row: OutboxRow, error: unknown): void {
 
 /** Rebuilds the tables from server truth and the queue, dropping acknowledged rows. */
 export async function rebase(deps: WriteDeps, o: RebaseOptions = {}): Promise<void> {
-  if (!hasWrites(deps)) return
   await withTruth(deps.db, deps, [], async () => {}, o)
 }

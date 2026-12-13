@@ -1,21 +1,22 @@
-import { liveQuery } from 'dexie'
 import type Dexie from 'dexie'
-import { clientId as readClientId, openDatabase, randomId } from './db'
+import { openExisting, randomId } from './db'
+import { coreDatabase, createCore, defsData, errorValue, initiallyOnline, liveQueries, STALE_MESSAGE, type Core, type CoreConfig, type CoreEvents } from './core'
 import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef, ResultOf } from './define'
-import { SyncError, SyncRejected, type Doc, type StreamKey, type Transport } from './protocol'
+import { SyncError, SyncRejected, type Doc, type Transport } from './protocol'
 import { Collection, type ReactivityHooks } from './query/collection'
 import type { QueryEngine } from './query/engine'
-import { reconcileQuietly } from './replication/reconcile'
-import { runRound } from './replication/round'
-import { BACKOFF_CAP, createScheduler } from './replication/scheduler'
-import { readStreams, releaseLeases } from './replication/store'
-import { holdLock, withLock } from './lock'
+import { BACKOFF_CAP } from './replication/scheduler'
 import { createStatus, type Status } from './status'
-import { enqueue, hasWrites, rebase, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
-import { claimOrphans, isUnsent, pushQueue, tabLock, type PushResult } from './write/pusher'
+import { localApplier } from './write/applier'
+import { hasWrites, type OnlineOutcome, type OutboxRow, type RejectedRow } from './write/overlay'
+import { portOf } from './worker/port'
+import { remoteCore } from './worker/remote-core'
 
 type Mutations = Record<string, MutationDef<any, any>>
+
+/** A `Worker`, or anything that talks like one. */
+export type WorkerLike = Parameters<typeof portOf>[0]
 
 export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   name: string
@@ -39,7 +40,7 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
    * Default 900_000 (15 minutes).
    */
   scopeLease?: number
-  /** The clock for scope leases. Default `Date.now`. */
+  /** The clock for scope leases. Default `Date.now`. Not with `worker` (`bad_request`): a function cannot cross to it. */
   now?(): number
   /** Default true. */
   autoStart?: boolean
@@ -47,14 +48,15 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
   mutations?: M
   /** Server errors a queued mutation may get before it is rejected as `server_error`. Default 5. */
   pushAttempts?: number
+  /** A worker running `dist/worker.js` (or its URL): the sync runs there. Unset: everything runs in this thread. */
+  worker?: string | WorkerLike
+  /** How long the worker waits for this thread to answer inside a transaction (ms). Default 5000. */
+  applyTimeout?: number
 }
 
 type DocOf<D> = D extends CollectionDef<infer T extends Doc> ? T : never
 /** The arguments of a mutation. */
 export type ArgsOf<D> = D extends MutationDef<infer A, any> ? A : never
-
-/** What an online mutation's caller gets. */
-type Waiter = { resolve(value: { seq: number; result: unknown }): void; reject(error: unknown): void }
 
 export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mutations = {}> {
   collections: { [K in keyof C]: Collection<DocOf<C[K]>> }
@@ -107,24 +109,33 @@ export interface Sync<C extends Record<string, CollectionDef<any>>, M extends Mu
   ready: Promise<void>
 }
 
-const STALE_MESSAGE = 'database schema changed in another tab; reload'
-
-function errorValue(error: unknown): { code: string; message: string } {
-  if (error instanceof SyncError) return { code: error.code, message: error.message }
-  if (error instanceof Error) return { code: 'internal', message: error.message }
-  return { code: 'internal', message: String(error) }
-}
-
 function positive(name: string, value: number | undefined, fallback: number, integer = true): number {
   if (value === undefined) return fallback
   if (value > 0 && (integer ? Number.isInteger(value) : Number.isFinite(value))) return value
   throw new SyncError('bad_request', `${name} must be a positive ${integer ? 'integer' : 'number'}`)
 }
 
-/** `navigator.onLine` where the platform has it; otherwise assume online. */
-function initiallyOnline(): boolean {
-  const online = (globalThis as { navigator?: { onLine?: unknown } }).navigator?.onLine
-  return typeof online === 'boolean' ? online : true
+/** The value an online mutation's caller gets for its outcome, or the error it rejects with. */
+function tell(seq: number, outcome: OnlineOutcome): { seq: number; result: unknown } {
+  if ('ok' in outcome && outcome.tooLarge) {
+    throw new SyncError('result_too_large', `the result of mutation #${seq} was not stored: too large or not encodable; the mutation ran`)
+  }
+  if ('ok' in outcome) return { seq, result: outcome.result }
+  if ('rejected' in outcome) throw new SyncRejected(outcome.rejected)
+  if ('offline' in outcome) throw new SyncError('offline', `mutation #${seq} was not sent: the network went away`)
+  throw new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown; it is being cancelled`)
+}
+
+/** The worker has no document: this thread tells it when the tab comes back to the screen. Returns the unsubscriber. */
+function forwardVisible(core: Core): () => void {
+  type Doc = { visibilityState?: string; addEventListener(t: string, cb: () => void): void; removeEventListener(t: string, cb: () => void): void }
+  const doc = (globalThis as { document?: Doc }).document
+  if (!doc) return () => {}
+  const visible = () => {
+    if (doc.visibilityState === 'visible') core.kick(true)
+  }
+  doc.addEventListener('visibilitychange', visible)
+  return () => doc.removeEventListener('visibilitychange', visible)
 }
 
 /** Ties the local database, the collections and the transport together. Returns synchronously. */
@@ -158,101 +169,69 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     )
   }
   const now = options.now ?? Date.now
-  const tabId = randomId()
-  // Held for this instance's lifetime: while it is held, the outcomes of its online rows are kept for it.
-  const releaseTab = writes ? holdLock(tabLock(options.name, tabId)) : () => {}
   const status = createStatus(initiallyOnline())
+  /** This facade's copy of the active scopes, for `scopes().get()`. */
   const activeScopes = new Map<string, string[]>()
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
-  /** Callers of online mutations waiting for their outcome, by `seq`. */
-  const waiters = new Map<number, Waiter>()
 
-  /**
-   * Rejects every waiting online mutation and gives up the tab lock: the rows stay, and the next push
-   * or open (in any tab) cancels or deletes them.
-   */
-  function abandonWaiters(): void {
-    for (const waiter of waiters.values()) waiter.reject(closedError)
-    waiters.clear()
-    releaseTab()
+  const config: CoreConfig = {
+    name: options.name,
+    defs: defsData(defs),
+    writes,
+    pollInterval,
+    pullLimit,
+    maxStreamsPerRequest,
+    reconcileAfter: options.reconcileAfter ?? 86_400_000,
+    requestTimeout,
+    scopeLease,
+    pushAttempts,
+    autoStart: options.autoStart !== false,
   }
-
-  const database: Promise<Dexie> = openDatabase(options.name, defs, {
-    onStale() {
+  const events: CoreEvents = {
+    status: (patch) => status.set(patch),
+    stale() {
       closed = true
       closedError = new SyncError('closed', STALE_MESSAGE)
-      abandonWaiters()
-      stop()
-      unsubscribeSignal?.()
-      unsubscribeAll()
-      status.set({ syncing: false, error: { code: 'closed', message: STALE_MESSAGE } })
+      queries.unsubscribeAll()
     },
-  })
-  // One write instance for every caller: replay warnings are deduplicated per instance.
-  const opened: Promise<WriteDeps> = database.then(async (db) => {
-    const write: WriteDeps = { db, defs, engine: options.engine, mutations: byName, now }
-    // Online mutations of a closed or reloaded instance have nobody waiting: cancel or delete them.
-    if (writes) await claimOrphans(db)
-    // A collection cleared by a version change lost the local effects of the queue: replay them.
-    if (writes && (await db.table('_outbox').count()) > 0) await rebase(write)
-    return write
-  })
-  const ready = opened.then(() => {})
-  ready.catch((error) => status.set({ error: errorValue(error) }))
-  const id = database.then(readClientId)
-  id.catch(() => {})
-
-  const subscriptions = new Set<{ unsubscribe(): void }>()
-
-  function unsubscribeAll(): void {
-    for (const subscription of subscriptions) subscription.unsubscribe()
-    subscriptions.clear()
   }
-
-  /** Runs `run` with the result of `query` now and after every change of the tables it reads. */
-  function live<T>(query: (db: Dexie) => Promise<T>, run: (value: T) => void): () => void {
-    let subscription: { unsubscribe(): void } | undefined
-    let stopped = false
-    opened.then(
-      (write) => {
-        if (stopped || closed) return
-        subscription = liveQuery(() => query(write.db)).subscribe({
-          next: run,
-          error(error: unknown) {
-            if (closed) return
-            const message = error instanceof Error ? error.message : String(error)
-            console.warn(`@apartx/sync: a live query of the queue failed: ${message}`)
-          },
-        })
-        subscriptions.add(subscription)
-      },
-      () => {},
-    )
-    return () => {
-      stopped = true
-      if (!subscription) return
-      subscription.unsubscribe()
-      subscriptions.delete(subscription)
+  let core: Core
+  let database: Promise<Dexie>
+  let ready: Promise<void>
+  /** Worker mode: stops forwarding the tab's return to the screen. */
+  let unlistenVisible = () => {}
+  if (options.worker === undefined) {
+    core = createCore(config, { transport: options.transport, applier: localApplier(byName, defs, options.engine), now }, events)
+    database = coreDatabase(core)!
+    ready = core.ready()
+  } else {
+    if (options.now) throw new SyncError('bad_request', 'now cannot cross to a worker; omit it')
+    const applyTimeout = options.applyTimeout ?? 5000
+    // The rule of httpTransport's timeout: a longer delay makes setTimeout fire at once.
+    if (!Number.isFinite(applyTimeout) || applyTimeout <= 0 || applyTimeout > 2_147_483_647) {
+      throw new SyncError('bad_request', 'applyTimeout must be a positive number of at most 2147483647 ms')
     }
-  }
-
-  if (writes) {
-    // Another tab may send this instance's online rows: their outcomes arrive through the table.
-    live(
-      (db) => db.table('_outbox').filter((row: OutboxRow) => row.tab === tabId && row.outcome !== undefined && !row.settled).toArray(),
-      (rows) => {
-        if (closed || rows.length === 0) return
-        opened.then((write) => settleRows(write.db, rows)).catch(() => {})
-      },
+    const target = typeof options.worker === 'string' ? new Worker(options.worker) : options.worker
+    core = remoteCore(portOf(target), config, { transport: options.transport, mutations: byName, engine: options.engine, applyTimeout }, events)
+    // The worker settled the schema and the collection versions before answering: this connection only reads,
+    // so it opens the database as it is, without the round lock another tab's round may hold.
+    database = core.ready().then(() =>
+      openExisting(options.name, { onStale: () => events.stale() }).catch((error: unknown) => {
+        // As in one thread a database that failed to open leaves the status in error; the worker stops syncing.
+        events.status({ error: errorValue(error) })
+        void core.close()
+        throw error
+      }),
     )
-    live(
-      (db) => db.table('_outbox').filter(isUnsent).count(),
-      (pending) => {
-        if (!closed) status.set({ pending })
-      },
-    )
+    ready = database.then(() => {})
+    ready.catch(() => {})
+    unlistenVisible = forwardVisible(core)
   }
+  /** The database once the core is ready (orphans claimed, the queue rebased). */
+  const opened = ready.then(() => database)
+  opened.catch(() => {})
+  const queries = liveQueries(opened, () => closed)
 
   const collections = {} as Sync<C>['collections']
   for (const name of Object.keys(options.collections) as (keyof C)[]) {
@@ -261,258 +240,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       db: () => database,
       engine: options.engine,
       hooks: options.reactivity,
-      crud: async (op, args) => {
-        let value: unknown
-        await queue(`${String(name)}/${op}`, args, (v) => (value = v))
-        return value
-      },
+      crud: async (op, args) => (await core.mutate(`${String(name)}/${op}`, args)).applied,
     }) as Sync<C>['collections'][typeof name]
-  }
-
-  function activeKeys(): StreamKey[] {
-    return defs.flatMap((def): StreamKey[] => {
-      if (!def.scope) return [{ collection: def.name, scope: null }]
-      return (activeScopes.get(def.name) ?? []).map((scope) => ({ collection: def.name, scope }))
-    })
-  }
-
-  // Scopes dropped from the active list give up this tab's lease under the round lock, before the next round.
-  let releasing: Promise<void> = Promise.resolve()
-
-  function release(collection: string, scopes: string[]): void {
-    const keys = scopes.map((scope) => ({ collection, scope }))
-    releasing = releasing.then(async () => {
-      try {
-        const db = await database
-        await withLock(`apartx-sync:${db.name}:round`, async () => {
-          if (!closed) await releaseLeases(db, tabId, keys)
-        })
-      } catch (error) {
-        if (closed) return
-        const message = error instanceof Error ? error.message : String(error)
-        console.warn(`@apartx/sync: could not release scopes of "${collection}": ${message}`)
-      }
-    })
-  }
-
-  async function round(): Promise<void> {
-    if (closed) return
-    try {
-      const write = await opened
-      const { db } = write
-      const clientId = await id
-      await releasing
-      if (closed) return
-      status.set({ syncing: true })
-      const { errors, reset, more } = await runRound(
-        {
-          db,
-          write: writes ? write : undefined,
-          defs,
-          transport: options.transport,
-          clientId,
-          tabId,
-          scopeLease,
-          now,
-          limit: pullLimit,
-          maxStreamsPerRequest,
-          isClosed: () => closed,
-          reconcileAfter: options.reconcileAfter ?? 86_400_000,
-          requestTimeout,
-        },
-        activeKeys(),
-      )
-      if (closed) return
-      // A stream reset by reconciliation is pulled again at once rather than at the next poll.
-      // So is a backlog too big for one round: the next round continues it.
-      if (reset || more) scheduler.kick()
-      const first = errors[0]
-      if (first) {
-        status.set({ syncing: false, error: { code: first.code, message: first.message } })
-        return
-      }
-      // Not synced yet while a backlog remains: `lastSyncedAt` waits for the round that drains it.
-      status.set(more ? { syncing: false, error: null } : { syncing: false, lastSyncedAt: Date.now(), error: null })
-    } catch (error) {
-      // A round cut short by close() ends quietly; its writes were already stopped.
-      if (closed) return
-      // A mutation of this client runs on the server: the round ends early, without an error, and runs again
-      // once this instance's push settles, or shortly when the push is another instance's.
-      if (error instanceof SyncError && error.code === 'busy') {
-        status.set({ syncing: false })
-        afterBusy()
-        return
-      }
-      status.set({ syncing: false, error: errorValue(error) })
-      throw error
-    }
-  }
-
-  let sending = 0
-  let busyWaiting = false
-  let busyTimer: ReturnType<typeof setTimeout> | undefined
-
-  function afterBusy(): void {
-    busyWaiting = true
-    if (sending > 0 || busyTimer) return
-    busyTimer = setTimeout(() => {
-      busyTimer = undefined
-      retryAfterBusy()
-    }, 1000)
-  }
-
-  function retryAfterBusy(): void {
-    if (!busyWaiting || closed) return
-    busyWaiting = false
-    clearTimeout(busyTimer)
-    busyTimer = undefined
-    scheduler.kick()
-  }
-
-  /** Sends the queue; a stop short of empty comes back as `blocked` with its error. */
-  async function sendQueue(): Promise<PushResult> {
-    if (!writes || closed) return { sent: 0 }
-    const write = await opened
-    const clientId = await id
-    if (closed) return { sent: 0 }
-    sending++
-    try {
-      return await pushQueue({
-        write,
-        transport: options.transport,
-        clientId,
-        requestTimeout,
-        attempts: pushAttempts,
-        isClosed: () => closed,
-      })
-    } finally {
-      // Whichever tab sent them, the outcomes of this instance's online rows are on the rows by now.
-      await settleWaiting(write.db).catch(() => {})
-      sending--
-      if (sending === 0) retryAfterBusy()
-    }
-  }
-
-  /** The error or value an online mutation's caller gets for its outcome. */
-  function tell(waiter: Waiter, seq: number, outcome: OnlineOutcome): void {
-    if ('ok' in outcome && outcome.tooLarge) {
-      return waiter.reject(
-        new SyncError('result_too_large', `the result of mutation #${seq} was not stored: too large or not encodable; the mutation ran`),
-      )
-    }
-    if ('ok' in outcome) return waiter.resolve({ seq, result: outcome.result })
-    if ('rejected' in outcome) return waiter.reject(new SyncRejected(outcome.rejected))
-    if ('offline' in outcome) return waiter.reject(new SyncError('offline', `mutation #${seq} was not sent: the network went away`))
-    waiter.reject(new SyncError('outcome_unknown', `the outcome of mutation #${seq} is unknown; it is being cancelled`))
-  }
-
-  /**
-   * Tells the callers of this instance's online rows that have an outcome, then lets the rows go: deleted,
-   * or marked settled while a cancel is still to be sent (the pusher deletes them once it is answered).
-   */
-  async function settleRows(db: Dexie, rows: OutboxRow[]): Promise<void> {
-    for (const row of rows) {
-      if (row.tab !== tabId || row.outcome === undefined || row.settled) continue
-      const waiter = waiters.get(row.seq)
-      waiters.delete(row.seq)
-      if (waiter) tell(waiter, row.seq, row.outcome)
-      await db
-        .table('_outbox')
-        .where('seq')
-        .equals(row.seq)
-        .modify((r: OutboxRow, ref: { value?: OutboxRow }) => {
-          if (r.cancel) r.settled = true
-          else delete ref.value
-        })
-    }
-  }
-
-  /** Settles the waiting online mutations from their rows; a row that is gone has an unknown outcome. */
-  async function settleWaiting(db: Dexie): Promise<void> {
-    if (waiters.size === 0) return
-    const seqs = [...waiters.keys()]
-    const rows = (await db.table('_outbox').where('seq').anyOf(seqs).toArray()) as OutboxRow[]
-    await settleRows(db, rows)
-    const present = new Set(rows.map((row) => row.seq))
-    for (const seq of seqs) {
-      const waiter = waiters.get(seq)
-      if (!waiter || present.has(seq)) continue
-      waiters.delete(seq)
-      tell(waiter, seq, { unknown: true })
-    }
-  }
-
-  /** The queue first, then the read round, which runs even when the queue is stuck. */
-  async function cycle(): Promise<void> {
-    let stuck: { error: unknown } | undefined
-    try {
-      const result = await sendQueue()
-      if (result.blocked) stuck = { error: result.error }
-    } catch (error) {
-      stuck = { error }
-    }
-    if (closed) return
-    await round()
-    if (closed || !stuck) return
-    status.set({ error: errorValue(stuck.error) })
-    throw stuck.error
-  }
-
-  let current: Promise<void> | null = null
-  let queued: Promise<void> | null = null
-
-  function startRound(): Promise<void> {
-    const run = cycle().finally(() => {
-      if (current === run) current = null
-    })
-    current = run
-    return run
-  }
-
-  function pull(): Promise<void> {
-    if (closed) return Promise.reject(closedError)
-    if (queued) return queued
-    if (!current) return startRound()
-    // One more round after the running one, so key-set changes made meanwhile are not lost.
-    const next = current.catch(() => {}).then(() => {
-      queued = null
-      return startRound()
-    })
-    queued = next
-    return next
-  }
-
-  const scheduler = createScheduler({
-    run: pull,
-    pollInterval,
-    onOnline: (online) => status.set({ online }),
-  })
-
-  // Server signals: several in a row become one round.
-  let signalTimer: ReturnType<typeof setTimeout> | undefined
-  const unsubscribeSignal = options.transport.onSignal?.(() => {
-    if (signalTimer) return
-    signalTimer = setTimeout(() => {
-      signalTimer = undefined
-      scheduler.kick()
-    }, 300)
-  })
-
-  function stop(): void {
-    scheduler.stop()
-    clearTimeout(busyTimer)
-    busyTimer = undefined
-    clearTimeout(signalTimer)
-    signalTimer = undefined
-  }
-
-  if (options.autoStart !== false) {
-    ready.then(
-      () => {
-        if (!closed) scheduler.start()
-      },
-      () => {},
-    )
   }
 
   function defOf(collection: string): CollectionDef {
@@ -521,29 +250,9 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     return def
   }
 
-  /**
-   * Reconciles every active, already pulled stream of `collection` under the round lock, resetting at
-   * once a stream that misses server ids, then runs a round. A failed reconciliation only warns; a
-   * failed round rejects.
-   */
   async function resync(collection: keyof C & string): Promise<void> {
     defOf(collection)
-    if (closed) throw closedError
-    const write = await opened
-    const { db } = write
-    await withLock(`apartx-sync:${db.name}:round`, async () => {
-      const keys = activeKeys().filter((k) => k.collection === collection)
-      for (const state of await readStreams(db, keys)) {
-        if (closed) return
-        if (state.lastPulledAt === null) continue
-        await reconcileQuietly(
-          { db, transport: options.transport, requestTimeout, now, scopeLease, tabId, write: writes ? write : undefined },
-          { collection: state.collection, scope: state.scope },
-          'immediate',
-        )
-      }
-    })
-    await pull()
+    return core.resync(collection)
   }
 
   function scopes(collection: keyof C & string) {
@@ -555,64 +264,31 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       set(list: string[]): void {
         if (!def.scope) throw new SyncError('bad_request', `collection "${collection}" has no scopes`)
         if (list.some((s) => typeof s !== 'string' || s === '')) throw new SyncError('bad_request', 'a scope must be a non-empty string')
-        const previous = activeScopes.get(collection) ?? []
         const next = [...new Set(list)]
         activeScopes.set(collection, next)
-        const removed = previous.filter((s) => !next.includes(s))
-        if (!closed && removed.length > 0) release(collection, removed)
-        if (closed || next.every((s) => previous.includes(s))) return
-        scheduler.kick()
+        core.setScopes(collection, next).catch((error: unknown) => {
+          // In one thread this never fails; a worker's port can.
+          if (closed) return
+          console.warn(`@apartx/sync: could not set the scopes of "${collection}": ${error instanceof Error ? error.message : String(error)}`)
+        })
       },
     }
   }
 
-  /** The open write instance; rejects once closed. */
-  async function writeDeps(): Promise<WriteDeps> {
+  /** The open database; rejects once closed. */
+  async function db(): Promise<Dexie> {
     if (closed) throw closedError
     return opened
   }
 
-  async function queue(name: string, args: unknown, applied?: (value: unknown) => void): Promise<number> {
-    const seq = await enqueue(await writeDeps(), name, args, applied ? { applied } : {})
-    scheduler.kick()
-    return seq
-  }
-
-  /** Queues an online mutation and sends the queue at once; resolves or rejects with its outcome. */
-  async function online(name: string, args: unknown): Promise<{ seq: number; result: unknown }> {
-    if (closed) throw closedError
-    if (!status.current.online) throw new SyncError('offline', `"${name}" needs the network`)
-    const write = await writeDeps()
-    const seq = await enqueue(write, name, args, { online: true, tab: tabId })
-    if (closed) throw closedError
-    // Registered in the same microtask run as the commit: no push can have answered for the row yet.
-    const outcome = new Promise<{ seq: number; result: unknown }>((resolve, reject) => waiters.set(seq, { resolve, reject }))
-    sendQueue().then(
-      () => {
-        if (!waiters.has(seq)) scheduler.kick()
-      },
-      async () => {
-        // The push failed outside a request: the row becomes a cancel and its caller learns nothing more.
-        if (!waiters.has(seq)) return
-        await write.db
-          .table('_outbox')
-          .where('seq')
-          .equals(seq)
-          .modify((row: OutboxRow) => {
-            if (row.sent || row.outcome !== undefined) return
-            row.cancel = true
-            row.outcome = { unknown: true }
-          })
-          .catch(() => {})
-        await settleWaiting(write.db).catch(() => {})
-      },
-    )
-    return outcome
-  }
-
   const known: Record<string, (args: unknown) => Promise<unknown>> = {}
   for (const [key, def] of Object.entries(mutationDefs)) {
-    known[key] = def.online ? (args) => online(def.name, args) : (args) => queue(def.name, args)
+    known[key] = def.online
+      ? async (args) => {
+          const { seq, outcome } = await core.mutateOnline(def.name, args)
+          return tell(seq, outcome)
+        }
+      : async (args) => (await core.mutate(def.name, args)).seq
   }
   // A key that is not a mutation (a JavaScript caller's typo) fails like a bad request, not as "not a function".
   const mutate = new Proxy(known, {
@@ -624,47 +300,21 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     },
   }) as unknown as Sync<C, M>['mutate']
 
-  async function push(): Promise<void> {
-    if (closed) throw closedError
-    try {
-      const result = await sendQueue()
-      if (result.blocked && !closed) throw result.error
-    } catch (error) {
-      if (closed) return
-      throw error
-    }
-  }
-
   const outbox: Sync<C, M>['outbox'] = {
-    list: async () => (await writeDeps()).db.table('_outbox').toArray(),
-    subscribe: (run) => live((db) => db.table('_outbox').toArray(), run),
+    list: async () => (await db()).table('_outbox').toArray(),
+    subscribe: (run) => queries.live((db) => db.table('_outbox').toArray(), run),
   }
 
   const rejected: Sync<C, M>['rejected'] = {
-    list: async () => (await writeDeps()).db.table('_rejected').toArray(),
-    subscribe: (run) => live((db) => db.table('_rejected').toArray(), run),
-    async discard(seq) {
-      await (await writeDeps()).db.table('_rejected').delete(seq)
-    },
-    async retry(seq) {
-      const write = await writeDeps()
-      const { db } = write
-      // One transaction: the row leaves the rejected list only if it is queued again.
-      const next = await db.transaction('rw', db.tables, async () => {
-        const row: RejectedRow | undefined = await db.table('_rejected').get(seq)
-        if (!row) throw new SyncError('bad_request', `No rejected mutation #${seq}`)
-        await db.table('_rejected').delete(seq)
-        return enqueue(write, row.name, row.args, row.online ? { online: true } : {})
-      })
-      scheduler.kick()
-      return next
-    },
+    list: async () => (await db()).table('_rejected').toArray(),
+    subscribe: (run) => queries.live((db) => db.table('_rejected').toArray(), run),
+    discard: (seq) => core.discardRejected(seq),
+    retry: (seq) => core.retryRejected(seq),
   }
 
   async function pending(collection: keyof C & string, id: string): Promise<boolean> {
     defOf(collection)
-    const { db } = await writeDeps()
-    return (await db.table('_base').get([collection, id])) !== undefined
+    return (await (await db()).table('_base').get([collection, id])) !== undefined
   }
 
   return {
@@ -672,31 +322,22 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     scopes,
     id: randomId,
     mutate,
-    push,
+    push: () => core.push(),
     outbox,
     rejected,
     pending,
-    pull,
+    pull: () => core.pull(),
     resync,
     status,
-    start: () => scheduler.start(),
-    stop,
+    start: () => core.start(),
+    stop: () => core.stop(),
     async close() {
-      stop()
-      unsubscribeSignal?.()
-      unsubscribeAll()
+      queries.unsubscribeAll()
       closed = true
-      abandonWaiters()
-      status.set({ syncing: false })
-      let db: Dexie
-      try {
-        db = await database
-      } catch {
-        return // The database never opened; nothing to close.
-      }
-      // Best effort: the scopes of this tab stop pinning docs at once rather than when the leases lapse.
-      await releaseLeases(db, tabId).catch(() => {})
-      db.close()
+      unlistenVisible()
+      await core.close()
+      // Worker mode: this thread's own read connection (in one thread the core closed the shared one).
+      if (options.worker !== undefined) await database.then((db) => db.close(), () => {})
     },
     ready,
   }
