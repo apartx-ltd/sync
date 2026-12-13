@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
-import { MongoServerError, type Collection, type Document, type Filter } from 'mongodb'
+import type { Collection, Document, Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
-import { ACCESS_CHUNK, chunks, compareIds, mergeSorted, missingHint } from './merge'
+import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
 
@@ -619,9 +619,9 @@ const TRANSIENT_CODES = new Set([6, 7, 50, 89, 91, 189, 262, 9001, 10107, 11600,
  * validator) and is rejected for good as `bad_request`, unless it is transient: a retryable or transient
  * transaction label or a code of `TRANSIENT_CODES`. Anything else (network errors) is thrown as is, to retry.
  */
-function rejection(e: unknown): unknown {
-  if (!(e instanceof MongoServerError)) return e
-  if (e.hasErrorLabel('RetryableWriteError') || e.hasErrorLabel('TransientTransactionError')) return e
+export function rejection(e: unknown): unknown {
+  if (!isServerError(e)) return e
+  if (e.hasErrorLabel?.('RetryableWriteError') || e.hasErrorLabel?.('TransientTransactionError')) return e
   if (typeof e.code === 'number' && TRANSIENT_CODES.has(e.code)) return e
   return new SyncRejected({ code: 'bad_request', message: e.message })
 }

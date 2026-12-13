@@ -6,9 +6,17 @@ import { MongoServerError } from 'mongodb'
  */
 export const ACCESS_CHUNK = 100
 
+/**
+ * A MongoDB server error. Matches by name too: under Meteor the driver errors come from Meteor's own copy
+ * of `mongodb`, which is not the copy this library loaded, so `instanceof` alone silently fails.
+ */
+export function isServerError(e: unknown): e is MongoServerError {
+  return e instanceof MongoServerError || (e instanceof Error && e.name === 'MongoServerError')
+}
+
 /** The server refused a hint naming no existing index (BadValue). */
 export function missingHint(e: unknown): boolean {
-  return e instanceof MongoServerError && e.code === 2 && /hint/i.test(e.message)
+  return isServerError(e) && e.code === 2 && /hint/i.test(e.message)
 }
 
 /**

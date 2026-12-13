@@ -470,6 +470,164 @@ reconciliation (`reconcileAfter`, or `sync.resync()`), so keep `ids()` reachable
 A `removals` log keeps events `ttlDays` (default 30); a client whose checkpoint is older than `ttlDays − 1`
 days is reset, so `ttlDays` must be at least 2. An unreadable checkpoint is answered with `reset` too.
 
+## Meteor
+
+`apartx:sync` is a Meteor package (3.x) that puts the server part above on a Meteor app: `Sync.Collection`
+(a `Mongo.Collection` whose writes are tracked), the three transport methods and the signal publication. In
+0.7 it is server-side only: on the client `Sync.Collection` is still a plain `Mongo.Collection` (the client part
+comes in 0.8).
+
+```sh
+meteor add apartx:sync
+npm install @apartx/sync mongodb   # mongodb: the same major as the app's Meteor driver (6.x for Meteor 3.6)
+```
+
+The package imports `@apartx/sync/server` and `@apartx/sync/server-mongo` from the app's `node_modules`. Meteor
+ignores `package.json` `exports`, so the library ships a stub directory per subpath entry (`server-mongo/`,
+`server/`...) that resolves them. The `mongodb` types and errors come from the app's copy, which must be
+the one the library uses (errors are matched by name, so a second copy does not break the checks).
+
+### Declaring and publishing
+
+```ts
+// imports/notes.ts (shared by client and server)
+import { Sync } from 'meteor/apartx:sync'
+export const Notes = new Sync.Collection('notes', { scope: true })
+
+// server/notes.ts
+Notes.publish({
+  access: { field: 'ownerId', values: (ctx) => [ctx.userId] },
+  scope: 'projectId',
+})
+```
+
+`new Sync.Collection(name, { scope, indexes, writes, version, ...options })` takes the options of
+`Mongo.Collection` plus the definition fields of `defineCollection`. `publish(rules)` takes the rules of
+[`mongoSyncServer().publish`](#server) without `collection`, and may be called once per collection. Ids must be
+strings: a collection with `idGeneration: 'MONGO'` is not synchronized. Call `await Sync.ensureIndexes()` on
+startup (the package creates no indexes itself; do it in a migration) and **before the first pull**: the pull
+queries need them.
+
+### What is tracked
+
+After `publish()` these write through the library's tracked writes, so signals fire, the removal log is written
+and `updatedAt` is stamped:
+
+| Call | Notes |
+| --- | --- |
+| `insertAsync` | the `_id` is generated (a Meteor id) when absent |
+| `updateAsync` | modifier or replacement; `multi` for modifiers |
+| `upsertAsync` | a string `_id`, taken from the selector or the document, or generated |
+| `removeAsync` | one doc, or many |
+| `rawCollection()` | the driver collection with tracked writes (see below) |
+
+Writes through these methods run around Meteor's native ones: an update or remove first reads the docs once
+(the tracked fields only), then writes. A write that can move a doc between scopes or access values (a
+replacement, or a modifier touching those fields) is guarded on the tracked fields' before-values and retried
+when the doc changed in between (up to 5 times, then it throws "the doc kept changing"); one that cannot move
+a doc is guarded on `_id` only. A `multi` update that can move docs writes doc by doc, so it costs a round
+trip per doc; `multi` updates that cannot move docs and removals go in batches of 1000. A batch of a `multi`
+update that cannot move docs keeps the caller's selector next to the `_id`s read, so concurrent claims
+(`updateAsync({ processed: false }, { $set: { processed: true }, $inc: ... }, { multi: true })`) stay exact: a doc
+another writer took out of the selector meanwhile is not written again. When the read after a moving write fails
+or finds the doc gone, the move is logged as a removal from the values before the write (safe: a pull drops an id
+still in the caller's scope).
+
+**Upsert.** The insert attempt is pinned to its `_id`. A concurrent doc matching the selector therefore leads to
+a second doc, as with MongoDB's own concurrent upserts. Residual: when the caller supplies the `_id` and the doc
+is created concurrently and then moved by this upsert, that move is not logged (the daily reconciliation
+repairs it).
+
+**`rawCollection()`** is the driver collection with tracked writes (`trackedCollection`); it takes no write fence,
+unlike the native methods. **`untracked()`** is the plain driver collection: its writes are invisible to sync.
+`aggregate` with `$merge` or `$out` is not tracked, and the guard on an unpublished collection does not refuse it
+either. **`hooks`**
+(`Notes.hooks`) are the write rules of the published collection, for an application's own write layer.
+
+Refused with an error: `dropCollectionAsync` (use `untracked().drop()`), an update with `multi` and a replacement
+document, `multi` with `upsert`, and every write (through `rawCollection()` as well) to a collection that is not
+published yet. A write that loses a race against a change of the doc between the read and the write (outside the
+retried moving writes) matches nothing and returns `0`, leaving no trace; an upsert reads again instead and inserts
+when no doc matches any more.
+
+**collection-hooks** (`matb33:collection-hooks`, a weak dependency: used when the app has it). Its hooks run
+outside the tracking and see the caller's call, as with a plain collection. `Notes.direct.*` writes are tracked and
+skip the hooks. A subclass of `Sync.Collection` that overrides a write keeps its override under the hooks and in
+`direct`.
+
+**collection2** (`aldeed:collection2`) is untested with the package: its schema cleaning and validation around the
+tracked writes is not covered.
+
+**Meteor's mutation methods** (allow/deny, `insecure`) write through `_collection`, around the tracked writes, so
+`publish()` refuses a collection that defined them (`defineMutationMethods: false` is the package's default) or
+whose name already has them from another collection. `publish()` also refuses a dotted `access.field`.
+
+**Untracked writers of the same collection.** A plain `new Mongo.Collection(sameName)` in the same process, or
+another service without the package, writes the same MongoDB collection untracked: see
+[Several writers on one database](#several-writers-on-one-database).
+
+### Configuration
+
+```ts
+Sync.configure({
+  context: async (userId) => ({ userId, roles: await rolesOf(userId) }), // default: { userId }; null refuses
+  methods: false,             // no transport methods, no signal documents
+  signal: { publish, subscribe }, // an external bus, default in-process
+  limits, classify, onError, journal, removals, // as in mongoSyncServer
+})
+```
+
+Call it before anything touches `Sync.server` (it throws afterwards). `Sync.server` is the process's
+`mongoSyncServer`, created on first use: `Sync.server.pull / push / digest`, `changed(collection)`, and the rest of
+[its interface](#server). `Sync.methods({ 'notes/create': handler })` registers the mutation handlers pushes run
+(`handler(ctx, args)`), `Sync.ensureIndexes()` creates the indexes of the published collections.
+
+### Transport
+
+Three Meteor methods: `apartx:sync/pull`, `apartx:sync/push` and `apartx:sync/digest`. Each takes the request
+object of the protocol, calls `this.unblock()`, builds the context with `config.context(userId)` and runs the
+server operation; responses hold only EJSON values (dates as `Date`). Errors are `Meteor.Error`s: `unauthorized`
+(no user, or `context` returned null), `not_available` (`methods: false`), `rejected` for a `SyncRejected`
+(`reason` is its message, `details.reason` the full reason), `internal` for an unexpected failure (reported to
+`onError`, details hidden), and otherwise the `SyncError` code (`unknown_collection`...). A pull reports a failure
+of one collection inside the stream (`streams[i].error`), the others still answer; digest throws.
+
+With `methods: false` the three methods answer `not_available` and the signal publication is empty. A custom
+transport calls `Sync.server.pull / push / digest` itself, or serves `Sync.server.handler(options)` over HTTP (see
+`handler(options)` under [Server](#server)). **It must build the context with `Sync.contextFor(userId)`**, the
+builder the methods use (it applies `Sync.configure({ context })` and returns null for no user or a refused one): a
+context built by hand is rejected as unauthorized.
+
+```ts
+Sync.server.handler({ authenticate: async (req) => Sync.contextFor(await userIdFrom(req)) })
+const res = await Sync.server.pull(await Sync.contextFor(userId), req)
+```
+
+### Signal
+
+The publication `apartx:sync/signal` sends one document `{ _id: collection, n }` per published collection into
+the client collection `apartx:sync/signals`. `n` grows when a write may concern the user: the event's keys
+(the access values touched) meet the user's access set, or the collection has none. A user's sets are read once per
+subscription (Meteor reruns the publication when the user changes). The publication subscribes to the bus before
+reading the access sets and replays the events that came in meanwhile, so none is lost. A failing `context` or
+`access` is reported to `onError`, and the publication becomes ready and silent. With several server processes, give
+`Sync.configure({ signal })` a shared bus (Redis pub/sub, NATS...): `publish` gets the events of this process,
+`subscribe(listener)` returns the unsubscribe function and delivers every process's events.
+
+### Several writers on one database
+
+1. **A service asks the server to write** (`/_service`, DDP, REST): the write goes through the server's
+   `Sync.Collection`, so it is tracked and there is nothing to do. This is the recommended way.
+2. **A service writes into a synced collection itself.** It adds the package, declares the same
+   `Sync.Collection` with the same `publish` rules (keep the rules in a server module shared by the services) and
+   turns the transport off with `Sync.configure({ methods: false })`. Its writes stamp `updatedAt` and log
+   removals in the shared removal log (the database is the same). Signals reach clients connected to another
+   service only through a shared bus (`Sync.configure({ signal })`); without one the change arrives at the next
+   poll, correctly.
+3. **Code without the package** (non-Meteor code, a shell, a service not migrated yet): inserts and updates that
+   set a fresh `updatedAt` arrive at the next poll; an update without `updatedAt` never arrives; removals and
+   moves are seen only after the daily reconciliation. The package cannot catch these.
+
 ## Writes
 
 ### The model
@@ -881,6 +1039,13 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.6
+
+Nothing breaks. The core did not change behaviour; the package now also ships the stub directories of the
+subpath entries (`server-mongo/`, `server/`, `engine-mingo/`, `engine-minimongo/`, `tracker/`, `svelte/`) in `files`,
+which Meteor needs, and driver errors in `server-mongo` are recognized by name, so a second copy of `mongodb`
+(a Meteor app's) is accepted. New: the Meteor package, see [Meteor](#meteor).
 
 ## Upgrading from 0.5
 

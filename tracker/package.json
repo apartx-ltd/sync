@@ -1,0 +1,7 @@
+{
+  "name": "@apartx/sync/tracker",
+  "private": true,
+  "type": "module",
+  "main": "../dist/tracker.js",
+  "types": "../dist/tracker.d.ts"
+}

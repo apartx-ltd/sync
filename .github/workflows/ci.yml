@@ -40,4 +40,34 @@ jobs:
           for entry in index engine-mingo engine-minimongo tracker server/index server-mongo/index; do
             node --input-type=module -e "await import('./dist/$entry.js')"
           done
-      - run: npm pack --dry-run
+      # Meteor resolves subpaths through directories, not `exports`: the tarball must carry the stubs.
+      - name: Pack lists the subpath stubs
+        run: |
+          npm pack --dry-run --json > pack.json
+          for entry in server-mongo server engine-mingo engine-minimongo tracker svelte; do
+            grep -q "\"$entry/package.json\"" pack.json || { echo "missing $entry/package.json in the tarball"; exit 1; }
+          done
+
+  # The Meteor package (meteor/) against a real Meteor test app, with the library built from this checkout.
+  meteor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: ~/.meteor
+          key: meteor-3.6.2-${{ runner.os }}
+      - name: Install Meteor
+        run: |
+          if [ ! -x "$HOME/.meteor/meteor" ]; then
+            curl -fsSL "https://install.meteor.com/?release=3.6.2" | sh
+          fi
+          echo "$HOME/.meteor" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: npm run test:meteor

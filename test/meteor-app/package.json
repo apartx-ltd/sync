@@ -1,0 +1,23 @@
+{
+  "name": "meteor-app",
+  "private": true,
+  "scripts": {
+    "test": "sh ../../scripts/meteor-test.sh"
+  },
+  "dependencies": {
+    "@babel/runtime": "^7.23.5",
+    "@swc/helpers": "^0.5.23",
+    "meteor-node-stubs": "^1.2.30",
+    "mongodb": "^6.22.0"
+  },
+  "meteor": {
+    "mainModule": {
+      "client": "client/main.ts",
+      "server": "server/main.ts"
+    },
+    "testModule": {
+      "server": "tests/main.ts"
+    },
+    "modern": true
+  }
+}

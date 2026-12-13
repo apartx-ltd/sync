@@ -1,0 +1,20 @@
+# Meteor packages used by this project, one per line.
+# Check this file (and the other files in this directory) into your repository.
+#
+# 'meteor add' and 'meteor remove' will edit this file for you,
+# but you can also edit it by hand.
+
+meteor@2.3.3                  # Shared foundation for all Meteor packages
+standard-minifier-css@1.10.1   # CSS minifier run for production mode
+standard-minifier-js@3.3.0    # JS minifier run for production mode
+es5-shim@4.8.1                # ECMAScript 5 compatibility for older browsers
+ecmascript@0.19.2              # Enable ECMAScript2015+ syntax in app code
+typescript              # Enable TypeScript syntax in .ts and .tsx modules
+shell-server@0.7.2            # Server-side component of the `meteor shell` command
+webapp@2.4.1                  # Serves a Meteor app over HTTP
+ddp@1.4.3                     # The protocol and client/server libraries that Meteor uses to send data
+hot-module-replacement@0.6.1  # Rebuilds the client if there is a change on the client without restarting the server
+
+meteortesting:mocha
+apartx:sync
+matb33:collection-hooks

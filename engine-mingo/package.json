@@ -1,0 +1,7 @@
+{
+  "name": "@apartx/sync/engine-mingo",
+  "private": true,
+  "type": "module",
+  "main": "../dist/engine-mingo.js",
+  "types": "../dist/engine-mingo.d.ts"
+}
