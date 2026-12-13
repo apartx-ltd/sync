@@ -1,0 +1,7 @@
+{
+  "name": "@apartx/sync/server-mongo",
+  "private": true,
+  "type": "module",
+  "main": "../dist/server-mongo/index.js",
+  "types": "../dist/server-mongo/index.d.ts"
+}

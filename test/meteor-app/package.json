@@ -15,7 +15,9 @@
       "client": "client/main.ts",
       "server": "server/main.ts"
     },
-    "testModule": "tests/main.ts",
+    "testModule": {
+      "server": "tests/main.ts"
+    },
     "modern": true
   }
 }

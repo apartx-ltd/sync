@@ -1,0 +1,7 @@
+{
+  "name": "@apartx/sync/engine-minimongo",
+  "private": true,
+  "type": "module",
+  "main": "../dist/engine-minimongo.js",
+  "types": "../dist/engine-minimongo.d.ts"
+}

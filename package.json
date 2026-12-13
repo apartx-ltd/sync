@@ -8,7 +8,13 @@
     "node": ">=22"
   },
   "files": [
-    "dist"
+    "dist",
+    "server-mongo",
+    "server",
+    "engine-mingo",
+    "engine-minimongo",
+    "tracker",
+    "svelte"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
