@@ -526,7 +526,12 @@ Writes through these methods run around Meteor's native ones: an update or remov
 replacement, or a modifier touching those fields) is guarded on the tracked fields' before-values and retried
 when the doc changed in between (up to 5 times, then it throws "the doc kept changing"); one that cannot move
 a doc is guarded on `_id` only. A `multi` update that can move docs writes doc by doc, so it costs a round
-trip per doc; `multi` updates that cannot move docs and removals go in batches of 1000.
+trip per doc; `multi` updates that cannot move docs and removals go in batches of 1000. A batch of a `multi`
+update that cannot move docs keeps the caller's selector next to the `_id`s read, so concurrent claims
+(`updateAsync({ processed: false }, { $set: { processed: true }, $inc: ... }, { multi: true })`) stay exact: a doc
+another writer took out of the selector meanwhile is not written again. When the read after a moving write fails
+or finds the doc gone, the move is logged as a removal from the values before the write (safe: a pull drops an id
+still in the caller's scope).
 
 **Upsert.** The insert attempt is pinned to its `_id`. A concurrent doc matching the selector therefore leads to
 a second doc, as with MongoDB's own concurrent upserts. Residual: when the caller supplies the `_id` and the doc
@@ -542,11 +547,24 @@ either. **`hooks`**
 Refused with an error: `dropCollectionAsync` (use `untracked().drop()`), an update with `multi` and a replacement
 document, `multi` with `upsert`, and every write (through `rawCollection()` as well) to a collection that is not
 published yet. A write that loses a race against a change of the doc between the read and the write (outside the
-retried moving writes) matches nothing and returns `0`, leaving no trace.
+retried moving writes) matches nothing and returns `0`, leaving no trace; an upsert reads again instead and inserts
+when no doc matches any more.
 
 **collection-hooks** (`matb33:collection-hooks`, a weak dependency: used when the app has it). Its hooks run
 outside the tracking and see the caller's call, as with a plain collection. `Notes.direct.*` writes are tracked and
-skip the hooks. `collection2` is untested.
+skip the hooks. A subclass of `Sync.Collection` that overrides a write keeps its override under the hooks and in
+`direct`.
+
+**collection2** (`aldeed:collection2`) is untested with the package: its schema cleaning and validation around the
+tracked writes is not covered.
+
+**Meteor's mutation methods** (allow/deny, `insecure`) write through `_collection`, around the tracked writes, so
+`publish()` refuses a collection that defined them (`defineMutationMethods: false` is the package's default) or
+whose name already has them from another collection. `publish()` also refuses a dotted `access.field`.
+
+**Untracked writers of the same collection.** A plain `new Mongo.Collection(sameName)` in the same process, or
+another service without the package, writes the same MongoDB collection untracked: see
+[Several writers on one database](#several-writers-on-one-database).
 
 ### Configuration
 
