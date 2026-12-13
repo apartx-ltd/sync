@@ -1,0 +1,30 @@
+import type { CollectionDef, MutationDef } from '../define'
+import { SyncError } from '../protocol'
+import type { QueryEngine } from '../query/engine'
+import { txFrom, type TxOps } from './tx'
+
+/** Runs mutations' `apply` for the write path, which itself holds neither app functions nor the query engine. */
+export interface Applier {
+  /** What the write path needs to know about a mutation; `undefined` for an unknown name. */
+  describe(name: string): { apply: boolean; online: boolean } | undefined
+  /** Runs the mutation's `apply` over `ops`; resolves with what it resolved with. Inside an open rw transaction. */
+  run(name: string, args: unknown, ops: TxOps): Promise<unknown>
+}
+
+/** The applier in the same thread: the mutations by their wire name, `apply` over `txFrom(ops)`. */
+export function localApplier(mutations: Record<string, MutationDef<any>>, defs: CollectionDef[], engine: QueryEngine): Applier {
+  const collections = defs.map((def) => def.name)
+  const find = (name: string) => (Object.hasOwn(mutations, name) ? mutations[name] : undefined)
+  return {
+    describe(name) {
+      const def = find(name)
+      return def && { apply: Boolean(def.apply), online: def.online === true }
+    },
+    async run(name, args, ops) {
+      const def = find(name)
+      if (!def?.apply) throw new SyncError('bad_request', `Mutation "${name}" has no local apply`)
+      // The value `apply` resolves with (CRUD mutations return one).
+      return def.apply(txFrom(ops, collections, engine), args)
+    },
+  }
+}

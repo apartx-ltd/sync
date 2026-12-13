@@ -12,6 +12,7 @@ import { BACKOFF_CAP, createScheduler } from './replication/scheduler'
 import { readStreams, releaseLeases } from './replication/store'
 import { holdLock, withLock } from './lock'
 import { createStatus, type Status } from './status'
+import { localApplier } from './write/applier'
 import { enqueue, hasWrites, rebase, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './write/overlay'
 import { claimOrphans, isUnsent, pushQueue, tabLock, type PushResult } from './write/pusher'
 
@@ -191,7 +192,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
   })
   // One write instance for every caller: replay warnings are deduplicated per instance.
   const opened: Promise<WriteDeps> = database.then(async (db) => {
-    const write: WriteDeps = { db, defs, engine: options.engine, mutations: byName, now }
+    const write: WriteDeps = { db, defs, applier: localApplier(byName, defs, options.engine), now }
     // Online mutations of a closed or reloaded instance have nobody waiting: cancel or delete them.
     if (writes) await claimOrphans(db)
     // A collection cleared by a version change lost the local effects of the queue: replay them.

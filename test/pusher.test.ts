@@ -6,6 +6,7 @@ import { mingoEngine } from '../src/engine-mingo'
 import { SyncError, SyncRejected, type PushRequest, type PushResponse, type Transport } from '../src/protocol'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { memorySource } from '../src/server/memory-source'
+import { localApplier } from '../src/write/applier'
 import { enqueue, type WriteDeps } from '../src/write/overlay'
 import { holdLock } from '../src/lock'
 import { pushQueue, tabLock } from '../src/write/pusher'
@@ -51,7 +52,7 @@ function serverSetup() {
 
 async function setup(name = dbName()): Promise<WriteDeps> {
   const db = await openDatabase(name, defs)
-  return { db, defs, engine: mingoEngine(), mutations, now: () => 1 }
+  return { db, defs, applier: localApplier(mutations, defs, mingoEngine()), now: () => 1 }
 }
 
 const ctxFor = (write: WriteDeps, transport: Transport, extra: { attempts?: number; closed?: () => boolean } = {}) => ({

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { defineCollection, defineMutation, type CollectionDef, type MutationDef } from '../src/define'
 import { openDatabase } from '../src/db'
 import { mingoEngine } from '../src/engine-mingo'
+import { localApplier } from '../src/write/applier'
 import { enqueue, hasWrites, type WriteDeps } from '../src/write/overlay'
 
 let counter = 0
@@ -41,7 +42,7 @@ const mutations: Record<string, MutationDef<any>> = {
 
 async function setup(now = () => 1000): Promise<WriteDeps> {
   const db = await openDatabase(dbName(), defs)
-  return { db, defs, engine: mingoEngine(), mutations, now }
+  return { db, defs, applier: localApplier(mutations, defs, mingoEngine()), now }
 }
 
 describe('enqueue', () => {
