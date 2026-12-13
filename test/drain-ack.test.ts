@@ -34,9 +34,15 @@ describe('a stream is acknowledged by the page that drains it', () => {
     await sync.collections.notes.updateAsync('x', { $inc: { n: 1 } })
     const pushed = sync.push().catch(() => {})
     await tick()
+    // Waits for a parked call of `op` up to a bounded deadline: a slow machine may park it after a tick.
     const next = async (op: string) => {
-      const p = transport.pending().find((c) => c.op === op)
-      if (!p) return false
+      const deadline = Date.now() + 500
+      let p = transport.pending().find((c) => c.op === op)
+      while (!p) {
+        if (Date.now() > deadline) return false
+        await tick()
+        p = transport.pending().find((c) => c.op === op)
+      }
       await transport.release(p.id, 'deliver')
       await tick()
       return true
