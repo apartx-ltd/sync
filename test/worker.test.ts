@@ -485,6 +485,76 @@ describe('worker mode', () => {
     await sync.close()
   })
 
+  it('an error event of the Worker after ready: status.error carries its message, calls reject closed, the worker is terminated', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    await sync.ready
+    const pending = sync.pull()
+    pending.catch(() => {})
+    worker.fail({ message: 'kaboom', filename: 'worker.js', lineno: 7 })
+    await expect(pending).rejects.toMatchObject({ code: 'closed' })
+    expect(sync.status.current.error).toEqual({ code: 'closed', message: 'kaboom (worker.js:7)' })
+    expect(sync.status.current.syncing).toBe(false)
+    expect(terminate).toHaveBeenCalled()
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+    await expect(sync.mutate.inc({ id: 'a' })).rejects.toMatchObject({ code: 'closed' })
+    await sync.close()
+  })
+
+  it('an error event of the Worker before init: ready rejects closed and status.error carries its message', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    worker.fail({ message: 'cannot load worker.js' })
+    await expect(sync.ready).rejects.toMatchObject({ code: 'closed' })
+    expect(sync.status.current.error).toEqual({ code: 'closed', message: 'cannot load worker.js' })
+    await sync.close()
+  })
+
+  it('an uncaught error inside the worker file is logged and prevented: the core keeps running', async () => {
+    const { server, put } = setup()
+    put({ _id: 'a', title: 'A', n: 0 })
+    // A fake worker global: `entry` registers on it the way the shipped file does on `self`.
+    const scope = new EventTarget() as EventTarget & { postMessage(m: unknown): void }
+    const toPage = new Set<(e: { data: unknown }) => void>()
+    scope.postMessage = (m) => {
+      const copy = structuredClone(m)
+      queueMicrotask(() => toPage.forEach((cb) => cb({ data: copy })))
+    }
+    vi.stubGlobal('self', scope)
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      vi.resetModules()
+      await import('../src/worker/entry')
+      const worker = {
+        postMessage: (m: unknown) => {
+          const copy = structuredClone(m)
+          queueMicrotask(() => scope.dispatchEvent(Object.assign(new Event('message'), { data: copy })))
+        },
+        addEventListener: (type: string, cb: (e: { data: unknown }) => void) => void (type === 'message' && toPage.add(cb)),
+        removeEventListener: (type: string, cb: (e: { data: unknown }) => void) => void (type === 'message' && toPage.delete(cb)),
+      }
+      const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker: worker as never })
+      await sync.pull()
+      const error = Object.assign(new Event('error', { cancelable: true }), { message: 'timer blew up', error: new Error('timer blew up') })
+      scope.dispatchEvent(error)
+      expect(error.defaultPrevented).toBe(true)
+      const rejection = Object.assign(new Event('unhandledrejection', { cancelable: true }), { reason: new Error('nope') })
+      scope.dispatchEvent(rejection)
+      expect(rejection.defaultPrevented).toBe(true)
+      expect(logged).toHaveBeenCalledTimes(2)
+      await sync.mutate.inc({ id: 'a' })
+      expect(await view(sync)).toEqual(['a:A:1'])
+      expect(sync.status.current.error).toBeNull()
+      await sync.close()
+    } finally {
+      logged.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('portOf turns the Worker error and messageerror events into onClose', () => {
     const handlers = new Map<string, () => void>()
     const target = {

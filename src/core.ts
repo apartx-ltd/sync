@@ -80,7 +80,7 @@ export function initiallyOnline(): boolean {
   return typeof online === 'boolean' ? online : true
 }
 
-function errorValue(error: unknown): { code: string; message: string } {
+export function errorValue(error: unknown): { code: string; message: string } {
   if (error instanceof SyncError) return { code: error.code, message: error.message }
   if (error instanceof Error) return { code: 'internal', message: error.message }
   return { code: 'internal', message: String(error) }

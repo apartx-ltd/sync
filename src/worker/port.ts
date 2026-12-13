@@ -3,25 +3,43 @@ import { SyncError, SyncRejected, type SyncErrorCode } from '../protocol'
 /**
  * One end of a message channel; a Worker and `self` in a worker both fit after `portOf`.
  * `onClose` is optional: ports that can learn of the other side going away (memoryPorts) implement
- * it so `rpc` rejects pending calls; `portOf` implements it from the Worker's `error` and `messageerror`.
+ * it so `rpc` rejects pending calls; `portOf` implements it from the Worker's `error` and `messageerror`
+ * (the page side only). `cb` gets a human-readable reason when there is one.
  */
 export interface Port {
   post(message: unknown): void
   listen(cb: (message: unknown) => void): () => void
   close(): void
-  onClose?(cb: () => void): () => void
+  onClose?(cb: (reason?: string) => void): () => void
 }
 
-export function portOf(target: {
-  postMessage(m: unknown): void
-  addEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: { data: unknown }) => void): void
-  removeEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: { data: unknown }) => void): void
-  terminate?(): void
-}): Port {
-  return {
+/** What of an `ErrorEvent` / `MessageEvent` the port reads. */
+type PortEvent = { data?: unknown; message?: string; filename?: string; lineno?: number }
+
+/** The reason of an `error` event: its message, with `filename:line` when present. */
+function describe(type: 'error' | 'messageerror', e: PortEvent): string {
+  if (type === 'messageerror') return 'the worker sent a message the page could not read'
+  const where = e.filename ? ` (${e.filename}${e.lineno ? `:${e.lineno}` : ''})` : ''
+  return `${e.message || 'uncaught error in the worker'}${where}`
+}
+
+/**
+ * `watch: false` leaves out `onClose`: in a worker, `error` on `self` is the worker's own uncaught error,
+ * not the page going away.
+ */
+export function portOf(
+  target: {
+    postMessage(m: unknown): void
+    addEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: PortEvent) => void): void
+    removeEventListener(t: 'message' | 'error' | 'messageerror', cb: (e: PortEvent) => void): void
+    terminate?(): void
+  },
+  o: { watch?: boolean } = {},
+): Port {
+  const port: Port = {
     post: (message) => target.postMessage(message),
     listen(cb) {
-      const handler = (e: { data: unknown }) => cb(e.data)
+      const handler = (e: PortEvent) => cb(e.data)
       target.addEventListener('message', handler)
       return () => target.removeEventListener('message', handler)
     },
@@ -29,15 +47,18 @@ export function portOf(target: {
     // A Worker that fails to load or throws fires `error`; one that cannot read a message, `messageerror`.
     // Either way the other side cannot be relied on any more.
     onClose(cb) {
-      const handler = () => cb()
-      target.addEventListener('error', handler)
-      target.addEventListener('messageerror', handler)
+      const onError = (e: PortEvent) => cb(describe('error', e))
+      const onMessageError = (e: PortEvent) => cb(describe('messageerror', e))
+      target.addEventListener('error', onError)
+      target.addEventListener('messageerror', onMessageError)
       return () => {
-        target.removeEventListener('error', handler)
-        target.removeEventListener('messageerror', handler)
+        target.removeEventListener('error', onError)
+        target.removeEventListener('messageerror', onMessageError)
       }
     },
   }
+  if (o.watch === false) delete port.onClose
+  return port
 }
 
 export interface Rpc {

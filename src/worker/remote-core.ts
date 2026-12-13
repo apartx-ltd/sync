@@ -1,4 +1,4 @@
-import type { Core, CoreConfig, CoreEvents } from '../core'
+import { errorValue, type Core, type CoreConfig, type CoreEvents } from '../core'
 import type { MutationDef } from '../define'
 import { HTTP_DESCRIPTOR, type HttpDescriptor } from '../http-transport'
 import { SyncError, type Transport } from '../protocol'
@@ -69,11 +69,20 @@ export function remoteCore(
     applyTimeout,
   }
   const inited = channel.call('init', payload)
+  /** The worker died (its `error` event): the status says why, and nothing talks to it any more. */
+  let died = false
+  // Registered after `rpc`'s own, so the pending calls are already rejected `closed` when this runs.
+  port.onClose?.((reason) => {
+    if (closed || died) return
+    died = true
+    closed = true
+    events.status({ syncing: false, error: { code: 'closed', message: reason ?? 'the worker closed' } })
+    port.close() // terminate the worker
+  })
   // A worker that fails to start (version mismatch, load error) leaves `ready` rejected and the status in error.
   inited.catch((error: unknown) => {
-    if (closed) return
-    const failure = error instanceof SyncError ? { code: error.code, message: error.message } : { code: 'internal', message: error instanceof Error ? error.message : String(error) }
-    events.status({ error: failure })
+    if (closed || died) return
+    events.status({ error: errorValue(error) })
   })
 
   /** Calls `method` once the worker is initialised. */
