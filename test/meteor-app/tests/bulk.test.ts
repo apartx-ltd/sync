@@ -120,6 +120,40 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     for (const id of ['d0', 'd1', 'd2']) assert.equal((await raw(id))!.n, 1, id)
   })
 
+  it('a moving multi update with $inc applies it once per doc across 1001 docs', async function () {
+    this.timeout(60000)
+    await seed(1001)
+    assert.equal(await Notes.updateAsync({}, { $inc: { n: 1 }, $set: { projectId: 'p2' } }, { multi: true }), 1001)
+    assert.equal(await Notes.untracked().countDocuments({ n: 1, projectId: 'p2' }), 1001)
+    assert.equal((await removals()).length, 1001)
+  })
+
+  it('a doc moved by a tracked writer during a moving multi update still gets the update once', async () => {
+    await seed(2)
+    raceAfterFirstRead(() => Notes.updateAsync('d1', { $set: { projectId: 'p3' } }))
+    assert.equal(await Notes.updateAsync({}, { $inc: { n: 1 }, $set: { projectId: 'p2' } }, { multi: true }), 2)
+    for (const id of ['d0', 'd1']) {
+      const doc = await raw(id)
+      assert.equal(doc!.n, 1, id)
+      assert.equal(doc!.projectId, 'p2', id)
+    }
+    // The racer logs d1 leaving p1; this update logs it leaving p3, the scope it really left.
+    const d1 = (await removals()).filter((e) => e.id === 'd1').map((e) => e.fields.projectId).sort()
+    assert.deepEqual(d1, ['p1', 'p3'])
+  })
+
+  it('removeAsync goes on when a whole batch left the selector through an untracked field', async () => {
+    await seed(2)
+    raceAfterFirstRead(async () => {
+      await Notes.untracked().updateMany({}, { $set: { title: 'x' } })
+      await Notes.untracked().insertOne({ _id: 'late', ownerId: 'u1', projectId: 'p1' } as any)
+    })
+    assert.equal(await Notes.removeAsync({ title: { $exists: false } }), 1)
+    assert.equal(await raw('late'), null)
+    assert.equal(await Notes.untracked().countDocuments({}), 2)
+    assert.deepEqual((await removals()).map((e) => e.id), ['late'])
+  })
+
   it('a doc that leaves the selector before the retry is dropped', async () => {
     await seed(2)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3', ownerId: 'u2' } }))

@@ -50,10 +50,52 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     assert.ok(events.length > 0)
   })
 
+  it('a before.update hook that moves the doc on an otherwise non-moving update gets the move logged', async () => {
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    Notes.before.update((_userId: string, _doc: any, _fields: string[], modifier: any) => {
+      modifier.$set.projectId = 'p2'
+    })
+    assert.equal(await Notes.updateAsync('a', { $set: { title: 't' } }), 1)
+    const doc = await Notes.untracked().findOne({ _id: 'a' })
+    assert.equal(doc.projectId, 'p2')
+    assert.equal(doc.title, 't')
+    const logged = await removals()
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].fields.projectId, 'p1')
+  })
+
+  it('a before.insert hook that changes the access field signals the new value', async () => {
+    Notes.before.insert((_userId: string, doc: any) => {
+      doc.ownerId = 'u2'
+    })
+    const id = await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.equal((await Notes.untracked().findOne({ _id: id })).ownerId, 'u2')
+    assert.deepEqual(events, [{ collection: n, keys: ['u2'] }])
+  })
+
+  it('a before.update hook that vetoes a single update returns 0 and runs once', async () => {
+    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    let calls = 0
+    Notes.before.update(() => {
+      calls++
+      return false
+    })
+    assert.equal(await Notes.updateAsync('a', { $set: { projectId: 'p2' } }), 0)
+    assert.equal(calls, 1)
+    assert.equal((await Notes.untracked().findOne({ _id: 'a' })).projectId, 'p1')
+    assert.deepEqual(await removals(), [])
+    assert.deepEqual(events, [])
+  })
+
   it('a before.update hook that vetoes a moving multi update leaves the docs and does not throw', async () => {
     await Notes.untracked().insertMany([{ _id: 'a', ownerId: 'u1', projectId: 'p1' }, { _id: 'b', ownerId: 'u1', projectId: 'p1' }])
-    Notes.before.update(() => false)
+    let calls = 0
+    Notes.before.update(() => {
+      calls++
+      return false
+    })
     assert.equal(await Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), 0)
+    assert.equal(calls, 2)
     assert.equal(await Notes.untracked().countDocuments({ projectId: 'p1' }), 2)
     assert.deepEqual(await removals(), [])
   })
