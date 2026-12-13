@@ -138,9 +138,10 @@ async function settle(): Promise<void> {
 class Violation extends Error {}
 
 /**
- * Worker mode: how long a worker waits for its page inside a transaction (ms). The one real timer of the
- * simulator: only `stepUnresponsive` (which awaits it) and a close with a parked call (which outlasts nothing
- * the steps check) ever reach it.
+ * Worker mode: how long a worker waits for its page inside a transaction while `stepUnresponsive` drops
+ * messages (ms); otherwise it waits the default 5000 ms, which no GC pause reaches. The one real timer the
+ * steps await: `stepUnresponsive` waits for it (a close with a parked call also meets the default one, which
+ * outlasts nothing the steps check).
  */
 const APPLY_TIMEOUT = 100
 
@@ -211,6 +212,8 @@ type Client = {
   candidates: Map<number, string> | null
   /** Docs `stepResync` deleted from local storage: I3m skips them. */
   lost: Set<string>
+  /** O1: the queue row each mutation of a step got (by seq), until it leaves the queue for good. */
+  queued: Map<number, { name: string; args: string; online: boolean }>
 }
 
 /** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
@@ -959,19 +962,14 @@ class Simulation {
     tab.instance++
     tab.transport = this.makeTransport(client, tab)
     // Worker mode: the tab's clock drives the worker's core (a page's `now` cannot cross to a worker).
-    tab.worker = this.workerMode ? inProcessWorker({ now: () => tab.clock.t }) : null
-    if (tab.worker) {
-      const worker = tab.worker
-      let readyCall: number | undefined
-      worker.faults.page = (m) => {
-        if (isCall(m, 'ready')) readyCall = m.id
-        return tab.worker === worker && tab.drop?.(m, 'page') ? 'drop' : 'deliver'
-      }
-      worker.faults.worker = (m) => {
-        // The worker's core is ready, its opening rebase done; the page's own open may still wait for the round lock.
-        if (m?.t === 'ok' && m.id === readyCall) this.rebaseKinds.add(`${client.name}|meta`)
-        return tab.worker === worker && tab.drop?.(m, 'worker') ? 'drop' : 'deliver'
-      }
+    // Only while it drops messages does the worker wait for its page the short `APPLY_TIMEOUT`.
+    let worker: ReturnType<typeof inProcessWorker> | null = null
+    const dropping = () => tab.worker === worker && tab.drop !== null
+    worker = this.workerMode ? inProcessWorker({ now: () => tab.clock.t, applyTimeout: (page) => (dropping() ? APPLY_TIMEOUT : page) }) : null
+    tab.worker = worker
+    if (worker) {
+      worker.faults.page = (m) => (dropping() && tab.drop!(m, 'page') ? 'drop' : 'deliver')
+      worker.faults.worker = (m) => (dropping() && tab.drop!(m, 'worker') ? 'drop' : 'deliver')
     }
     const sync = createSync({
       name: client.name,
@@ -980,7 +978,7 @@ class Simulation {
       transport: tab.transport,
       engine,
       autoStart: false,
-      ...(tab.worker ? { worker: tab.worker, applyTimeout: APPLY_TIMEOUT } : { now: () => tab.clock.t }),
+      ...(worker ? { worker } : { now: () => tab.clock.t }),
       scopeLease: LEASE,
       requestTimeout: 2_000_000_000,
       reconcileAfter: 1e15,
@@ -1025,6 +1023,7 @@ class Simulation {
         last: null,
         candidates: null,
         lost: new Set(),
+        queued: new Map(),
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -1150,9 +1149,7 @@ class Simulation {
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
-      // O1: one row per seq in the queue.
-      const seqs = s.outbox.map((row) => row.seq)
-      if (new Set(seqs).size !== seqs.length) throw new Violation(`O1 ${client.name}: two _outbox rows share a seq: ${canon(seqs)}`)
+      this.checkO1(client, s)
       await this.checkView(client, s)
     }
     await this.checkG1()
@@ -1204,6 +1201,35 @@ class Simulation {
       `  meta acked: ${String(s.meta.get('acked'))}`,
       `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
     ].join('\n')
+  }
+
+  /**
+   * O1: a seq names one mutation for good. `_outbox` is keyed by seq, so a seq handed out twice (two workers of
+   * one client) shows as a row whose name or arguments changed, or a row gone without its outcome. While queued,
+   * every recorded row keeps its name and arguments; a queued (not online) row leaves only when the server
+   * finished it or it moved to `_rejected`.
+   */
+  checkO1(client: Client, s: Snapshot): void {
+    for (const [seq, was] of client.queued) {
+      const row = s.outbox.find((r) => r.seq === seq)
+      if (row) {
+        const now = { name: row.name, args: canon(row.args) }
+        if (now.name !== was.name || now.args !== was.args) {
+          throw new Violation(`O1 ${client.name}: queued #${seq} was ${was.name} ${was.args}, the queue now holds ${now.name} ${now.args} under it`)
+        }
+        continue
+      }
+      client.queued.delete(seq)
+      if (was.online) continue // an online row may also be dropped unsent (offline)
+      const rejected = s.rejected.find((r) => r.seq === seq)
+      if (rejected) {
+        if (rejected.name !== was.name) throw new Violation(`O1 ${client.name}: queued #${seq} was ${was.name}, rejected as ${rejected.name}`)
+        continue
+      }
+      if (!this.outcomeOf.has(`${client.clientId}:${seq}`)) {
+        throw new Violation(`O1 ${client.name}: queued #${seq} ${was.name} left the queue without a server outcome or a rejection`)
+      }
+    }
   }
 
   checkI2(client: Client, s: Snapshot): void {
@@ -1396,14 +1422,16 @@ class Simulation {
       }
     }
     try {
-      await this.mutateOn(client, tab, unresponsive)
+      await this.mutateOn(client, tab, unresponsive ? () => dropped : null)
     } finally {
       tab.drop = null
       if (dropped > 0) this.count('pageUnresponsive')
     }
   }
 
-  async mutateOn(client: Client, tab: Tab, unresponsive: boolean): Promise<void> {
+  /** `dropped`: on an unresponsive page, how many messages of the exchange were lost so far. */
+  async mutateOn(client: Client, tab: Tab, dropped: (() => number) | null): Promise<void> {
+    const unresponsive = dropped !== null
     const sync = tab.sync!
     const r = this.rand()
     let name: string
@@ -1478,10 +1506,17 @@ class Simulation {
       if (outcome === 'pending') throw new Violation(`mutate ${name} on an unresponsive page did not settle within ${50 * APPLY_TIMEOUT} ms`)
       await settle()
     }
-    const after = (await this.snapshot(client)).meta.get('lastSeq') as number | undefined
+    const snap = await this.snapshot(client)
+    const after = snap.meta.get('lastSeq') as number | undefined
     const seq = after !== undefined && after !== before ? after : undefined
     if (seq !== undefined && seq <= client.maxSeq) throw new Violation(`I2 ${client.name}: new seq ${seq} is not above ${client.maxSeq}`)
     const online = ONLINE.has(name)
+    // The page dropped part of the `apply` exchange: the transaction must have rolled back.
+    if (dropped && dropped() > 0 && !online && seq !== undefined) {
+      throw new Violation(`mutate ${name} queued #${seq} though the page dropped ${dropped()} messages of its apply`)
+    }
+    const row = seq === undefined ? undefined : snap.outbox.find((r) => r.seq === seq)
+    if (row) client.queued.set(seq!, { name: row.name, args: canon(row.args), online })
     if (online) {
       if (seq === undefined) {
         this.note(`${tab.label} mutate ${name} ${canon(args)} → not queued (${outcome} ${errText(value)})`)
@@ -1509,6 +1544,10 @@ class Simulation {
     if (outcome === 'pending') throw new Violation(`mutate ${name} did not resolve with its seq while the network is held`)
     if (seq === undefined) {
       if (outcome === 'ok') throw new Violation(`mutate ${name} resolved but nothing was queued`)
+      // `_outbox` rows are added, never put: a seq handed out twice fails the add instead of overwriting.
+      if (/ConstraintError|Key already exists|constraint was not satisfied/.test(`${(value as Error)?.name} ${errText(value)}`)) {
+        throw new Violation(`O1 ${client.name}: mutate ${name} was refused because its seq is taken: ${errText(value)}`)
+      }
       // Which side's timer fired first decides the message of an unanswered apply: not part of the step text.
       const timedOut = unresponsive && value instanceof SyncError && value.code === 'internal'
       this.note(`${tab.label} mutate ${name} ${canon(args)} → refused locally (${timedOut ? 'the page did not answer' : errText(value)})`)

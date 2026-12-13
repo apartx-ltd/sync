@@ -5,6 +5,7 @@ import { defineCollection, defineMutation } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
 import { httpTransport } from '../src/http-transport'
 import { SyncError, SyncRejected, type Transport } from '../src/protocol'
+import { withLock } from '../src/lock'
 import { VERSION } from '../src/version'
 import { portOf } from '../src/worker/port'
 import { createSyncServer, memoryJournal } from '../src/server/index'
@@ -462,18 +463,51 @@ describe('worker mode', () => {
     const worker = inProcessWorker()
     const terminate = vi.spyOn(worker, 'terminate')
     worker.faults.page = (m) => (isCall(m, 'pull') ? 'drop' : 'deliver')
-    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 200 })
+    // Wide margins for a loaded runner: close() must not wait out applyTimeout; the pull must wait it, and not much more.
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 1000 })
     await sync.ready
     const pulling = sync.pull()
     const started = Date.now()
     await sync.close()
-    expect(Date.now() - started).toBeLessThan(200)
+    expect(Date.now() - started).toBeLessThan(800)
     expect(terminate).not.toHaveBeenCalled() // the channel waits for the pull's answer
     await expect(pulling).resolves.toBeUndefined()
-    expect(Date.now() - started).toBeGreaterThanOrEqual(190)
-    expect(Date.now() - started).toBeLessThan(1000)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(990)
+    expect(Date.now() - started).toBeLessThan(4000)
     expect(terminate).toHaveBeenCalled()
     await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+  })
+
+  it('ready resolves while another tab holds the round lock: the page opens the database without it', async () => {
+    const { server } = setup()
+    const name = uniqueName()
+    const first = makeSync(inProcessTransport(server, { user: 'u1' }), { name })
+    await first.ready
+    // Another tab's round takes the lock right after the worker answered `ready`, before the page opens its connection.
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let readyCall: number | undefined
+    let locked: Promise<void> | undefined
+    const worker = inProcessWorker()
+    worker.faults.page = (m) => {
+      if (isCall(m, 'ready')) readyCall = m.id
+      return 'deliver'
+    }
+    worker.faults.worker = (m) => {
+      if (m?.t === 'ok' && m.id === readyCall) locked ??= withLock(`apartx-sync:${name}:round`, () => held)
+      return 'deliver'
+    }
+    const second = makeSync(inProcessTransport(server, { user: 'u1' }), { name, worker })
+    try {
+      expect(await until(async () => (await Promise.race([second.ready.then(() => true), sleep(0).then(() => false)])), 2000)).toBe(true)
+      expect(locked).toBeDefined()
+      expect(await second.collections.notes.find({}).fetchAsync()).toEqual([])
+    } finally {
+      release()
+      await locked
+      await second.close()
+      await first.close()
+    }
   })
 
   it('close() while the worker never answers a mutate: the mutate rejects closed after applyTimeout', async () => {

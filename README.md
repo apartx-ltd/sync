@@ -243,7 +243,7 @@ died) is final for this instance: `status.error` is `closed` with the event's me
 `closed` and the worker is terminated; create a new `createSync` to recover. `sync.close()` asks the worker
 to close; calls already in flight get the worker's answer (a round or a push cut short by the close ends
 quietly, as in one thread), and after `applyTimeout` a call still unanswered settles as one thread would
-(`pull`, `push`, `resync` resolve; the others reject `closed`).
+(`pull`, `push`, `resync` and a scope change from `scopes().set` end quietly; the others reject `closed`).
 
 ## Server
 

@@ -1,5 +1,5 @@
 import type { WorkerLike } from '../../src/create-sync'
-import { hostCore } from '../../src/worker/host'
+import { hostCore, type HostOptions } from '../../src/worker/host'
 import { memoryPorts, type Port } from '../../src/worker/port'
 
 /** What happens to one message: delivered, dropped, or delivered after `delay` ms. */
@@ -34,12 +34,12 @@ function faulty(port: Port, fault: () => ((message: unknown) => Fault) | undefin
  * A "worker" in this process: a `memoryPorts` pair with `hostCore` on the far side. Messages are
  * cloned and delivered asynchronously; `faults` drops or delays them; `kill()` ends both sides.
  */
-export function inProcessWorker(o: { version?: string; now?: () => number } = {}): WorkerLike & { kill(): void; fail(e: { message?: string; filename?: string; lineno?: number }): void; faults: Faults } {
+export function inProcessWorker(o: HostOptions = {}): WorkerLike & { kill(): void; fail(e: { message?: string; filename?: string; lineno?: number }): void; faults: Faults } {
   const faults: Faults = {}
   const { a, b, kill } = memoryPorts()
   const page = faulty(a, () => faults.page)
-  // `now`: the worker core's lease clock (a page's `now` cannot cross to a real worker).
-  hostCore(faulty(b, () => faults.worker), o.version, o.now)
+  // `o`: hostCore's test seams (version, the lease clock, the worker's wait for the page).
+  hostCore(faulty(b, () => faults.worker), o)
   const post = (message: unknown) => page.post(message)
   // One entry per (type, callback): `error` and `messageerror` fire when the worker dies, like a real Worker.
   const listeners = new Map<string, () => void>()

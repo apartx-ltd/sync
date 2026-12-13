@@ -25,7 +25,7 @@ function cloneable(value: unknown): unknown {
 /** Calls that a close cuts short end quietly in one thread (a round or push stops without an error). */
 const QUIET = new Set(['pull', 'push', 'resync', 'setScopes'])
 
-const isFailed =(answer: unknown): answer is Failed => typeof answer === 'object' && answer !== null && 'failed' in answer
+const isFailed = (answer: unknown): answer is Failed => typeof answer === 'object' && answer !== null && 'failed' in answer
 
 /**
  * The page side of a core in a worker: the same `Core`, every call a message. The page runs `apply` when

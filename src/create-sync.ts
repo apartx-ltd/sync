@@ -1,5 +1,5 @@
 import type Dexie from 'dexie'
-import { openDatabase, randomId } from './db'
+import { openExisting, randomId } from './db'
 import { coreDatabase, createCore, defsData, initiallyOnline, liveQueries, STALE_MESSAGE, type Core, type CoreConfig, type CoreEvents } from './core'
 import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef, ResultOf } from './define'
@@ -210,8 +210,9 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     const applyTimeout = positive('applyTimeout', options.applyTimeout, 5000, false)
     const target = typeof options.worker === 'string' ? new Worker(options.worker) : options.worker
     core = remoteCore(portOf(target), config, { transport: options.transport, mutations: byName, engine: options.engine, applyTimeout }, events)
-    // The worker settled the schema by now: this connection only reads.
-    database = core.ready().then(() => openDatabase(options.name, config.defs, { onStale: () => events.stale() }))
+    // The worker settled the schema and the collection versions before answering: this connection only reads,
+    // so it opens the database as it is, without the round lock another tab's round may hold.
+    database = core.ready().then(() => openExisting(options.name, { onStale: () => events.stale() }))
     ready = database.then(() => {})
     ready.catch(() => {})
     unlistenVisible = forwardVisible(core)
@@ -324,9 +325,8 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
       closed = true
       unlistenVisible()
       await core.close()
-      // Worker mode: this thread's own read connection (in one thread the core closed the shared one). Not
-      // awaited: its open waits for the round lock, which a round the close cut short may still hold.
-      if (options.worker !== undefined) void database.then((db) => db.close(), () => {})
+      // Worker mode: this thread's own read connection (in one thread the core closed the shared one).
+      if (options.worker !== undefined) await database.then((db) => db.close(), () => {})
     },
     ready,
   }

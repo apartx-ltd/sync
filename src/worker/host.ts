@@ -69,7 +69,7 @@ function perform(ops: TxOps, op: ApplyOp): Promise<unknown> {
  * The applier of the worker: `run` asks the page to run `apply` and executes its reads and writes inside
  * the open transaction, kept alive by `Dexie.waitFor` while the page thinks.
  */
-function remoteApplier(channel: Rpc, mutations: MutationSpec[], applyTimeout: number): Applier & { receive: Record<string, (args: any) => unknown> } {
+function remoteApplier(channel: Rpc, mutations: MutationSpec[], wait: () => number): Applier & { receive: Record<string, (args: any) => unknown> } {
   const byName = new Map(mutations.map((m) => [m.name, m]))
   const runs = new Map<number, ReturnType<typeof runQueue>>()
   let nextRun = 1
@@ -89,6 +89,7 @@ function remoteApplier(channel: Rpc, mutations: MutationSpec[], applyTimeout: nu
         channel.emit('apply', { run: id, name, args })
         for (;;) {
           // The safety margin keeps Dexie's own timeout from firing before the queue's.
+          const applyTimeout = wait()
           const entry = await Dexie.waitFor(queue.next(applyTimeout), applyTimeout + 1000)
           if (entry.t === 'done') return entry.value
           if (entry.t === 'fail') {
@@ -153,12 +154,20 @@ function workerTransport(channel: Rpc, spec: TransportSpec, requestTimeout: numb
   return transport
 }
 
-/**
- * Serves one core over `port`: created by the `init` call, closed with the port. `version` is the library
- * version of this worker file (tests pass another to play an outdated copy); `now`, the clock of scope
- * leases (the simulator passes its simulated one: a page's `now` cannot cross to a real worker).
- */
-export function hostCore(port: Port, version: string = VERSION, now: () => number = Date.now): void {
+/** Test seams of `hostCore`; the worker file passes none. */
+export type HostOptions = {
+  /** The library version of this worker file (tests pass another to play an outdated copy). Default `VERSION`. */
+  version?: string
+  /** The clock of scope leases (the simulator passes its simulated one: a page's `now` cannot cross). Default `Date.now`. */
+  now?: () => number
+  /** How long this side waits for the page inside a transaction, given the page's `applyTimeout`. Default: that value. */
+  applyTimeout?: (page: number) => number
+}
+
+/** Serves one core over `port`: created by the `init` call, closed with the port. */
+export function hostCore(port: Port, o: HostOptions = {}): void {
+  const version = o.version ?? VERSION
+  const now = o.now ?? Date.now
   const channel = rpc(port)
   let core: Core | undefined
   let applier: ReturnType<typeof remoteApplier> | undefined
@@ -187,7 +196,7 @@ export function hostCore(port: Port, version: string = VERSION, now: () => numbe
       if (pageVersion !== version) {
         throw new SyncError('bad_request', `worker file version ${version} does not match the library version ${pageVersion}: update the copied worker file`)
       }
-      applier = remoteApplier(channel, mutations, applyTimeout)
+      applier = remoteApplier(channel, mutations, () => o.applyTimeout?.(applyTimeout) ?? applyTimeout)
       core = createCore(
         config,
         { transport: workerTransport(channel, transport, config.requestTimeout), applier, now },

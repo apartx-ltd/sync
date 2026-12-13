@@ -71,13 +71,20 @@ describe('sync simulator', () => {
 
   /** Stats summed over the faulty seeds, for the coverage floors. */
   const totals: Record<string, number> = {}
+  /** The same, over the faulty seeds that ran in worker mode only. */
+  const workerTotals: Record<string, number> = {}
   let faultyRuns = 0
+  let workerRuns = 0
 
   for (let seed = 1; seed <= faultySeeds; seed++) {
     it(`faults, seed ${seed}`, async () => {
-      const { stats } = await runSim({ ...base, seed, steps: 300, faults: faulty })
+      // As the simulator picks its mode: every seed with SYNC_WORKER=1, otherwise the even ones.
+      const worker = process.env.SYNC_WORKER === '1' || seed % 2 === 0
+      const { stats } = await runSim({ ...base, seed, steps: 300, faults: faulty, worker })
       for (const [k, v] of Object.entries(stats)) totals[k] = (totals[k] ?? 0) + v
+      if (worker) for (const [k, v] of Object.entries(stats)) workerTotals[k] = (workerTotals[k] ?? 0) + v
       faultyRuns++
+      if (worker) workerRuns++
     }, timeout)
   }
 
@@ -91,8 +98,11 @@ describe('sync simulator', () => {
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
     const floors = ['repeatAfterLostResponse', 'online:ok', 'online:closed', 'handlerCrashes', 'scopeChangeWithSentRow', 'streamReset', 'finishGated', 'busyPull', 'tabCrash', 'guestPull']
-    // Worker mode runs on even seeds (every seed with SYNC_WORKER=1).
-    if (process.env.SYNC_WORKER === '1' || faultySeeds >= 2) floors.push('pageUnresponsive', 'refusedUnresponsive', 'workerRestart')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+    // The worker steps, counted on the worker seeds alone.
+    if (workerRuns === 0) return
+    for (const key of ['pageUnresponsive', 'refusedUnresponsive', 'workerRestart']) {
+      expect(workerTotals[key] ?? 0, `coverage of ${key} on worker seeds`).toBeGreaterThan(0)
+    }
   })
 })
