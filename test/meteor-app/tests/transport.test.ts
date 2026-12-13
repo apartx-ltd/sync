@@ -59,6 +59,17 @@ describe('Meteor methods transport', () => {
     }
   })
 
+  it('Sync.contextFor builds the ctx a custom transport passes to Sync.server', async () => {
+    await Notes.insertAsync({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    const res = await Sync.server.pull((await Sync.contextFor('u1'))!, pullOf(n, 'p1') as any)
+    assert.deepEqual(ids(res), ['a'])
+    await assert.rejects(
+      () => Sync.server.pull({ userId: 'u1' }, pullOf(n, 'p1') as any),
+      (e: any) => e.code === 'unauthorized' || e.error === 'unauthorized',
+    )
+    assert.equal(await Sync.contextFor(null), null)
+  })
+
   it('pull without a user is unauthorized', async () => {
     await assert.rejects(() => call(null, 'pull', pullOf(n, 'p1')), (e: any) => e.error === 'unauthorized')
   })

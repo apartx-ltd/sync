@@ -575,8 +575,15 @@ server operation; responses hold only EJSON values (dates as `Date`). Errors are
 of one collection inside the stream (`streams[i].error`), the others still answer; digest throws.
 
 With `methods: false` the three methods answer `not_available` and the signal publication is empty. A custom
-transport then calls `Sync.server.pull(ctx, req)`, `push` and `digest` from a route of its own, or serves
-`Sync.server` over HTTP as in [Over HTTP](#over-http).
+transport calls `Sync.server.pull / push / digest` itself, or serves `Sync.server.handler(options)` over HTTP (see
+`handler(options)` under [Server](#server)). **It must build the context with `Sync.contextFor(userId)`**, the
+builder the methods use (it applies `Sync.configure({ context })` and returns null for no user or a refused one): a
+context built by hand is rejected as unauthorized.
+
+```ts
+Sync.server.handler({ authenticate: async (req) => Sync.contextFor(await userIdFrom(req)) })
+const res = await Sync.server.pull(await Sync.contextFor(userId), req)
+```
 
 ### Signal
 
@@ -591,12 +598,17 @@ reading the access sets and replays the events that came in meanwhile, so none i
 
 ### Several writers on one database
 
-1. **Writes through `Sync.Collection` (or `rawCollection()`) of any service on the library**: tracked. Every
-   service must publish the collection with the same rules.
-2. **Services that write through `mongoSyncServer`/`tracked` directly** (not Meteor): tracked the same way; share the
-   removal log collection and `journal` setup.
-3. **Anything else** (`untracked()`, a raw driver, another language, a shell): not tracked; the change reaches
-   clients only through reconciliation (`reconcileAfter`, `sync.resync()`), and a deletion needs `ids()`.
+1. **A service asks the server to write** (`/_service`, DDP, REST): the write goes through the server's
+   `Sync.Collection`, so it is tracked and there is nothing to do. This is the recommended way.
+2. **A service writes into a synced collection itself.** It adds the package, declares the same
+   `Sync.Collection` with the same `publish` rules (keep the rules in a server module shared by the services) and
+   turns the transport off with `Sync.configure({ methods: false })`. Its writes stamp `updatedAt` and log
+   removals in the shared removal log (the database is the same). Signals reach clients connected to another
+   service only through a shared bus (`Sync.configure({ signal })`); without one the change arrives at the next
+   poll, correctly.
+3. **Code without the package** (non-Meteor code, a shell, a service not migrated yet): inserts and updates that
+   set a fresh `updatedAt` arrive at the next poll; an update without `updatedAt` never arrives; removals and
+   moves are seen only after the daily reconciliation. The package cannot catch these.
 
 ## Writes
 
