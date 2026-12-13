@@ -21,20 +21,29 @@ export class ApplierGone extends SyncError {
   }
 }
 
+/** The mutation registered under the wire name `name` (own keys only), or `undefined`. */
+export function mutationOf(mutations: Record<string, MutationDef<any>>, name: string): MutationDef<any> | undefined {
+  return Object.hasOwn(mutations, name) ? mutations[name] : undefined
+}
+
+/** Mutation `name`, which has an `apply`; `bad_request` when it is unknown or has none. */
+export function applicable(mutations: Record<string, MutationDef<any>>, name: string): MutationDef<any> & Required<Pick<MutationDef<any>, 'apply'>> {
+  const def = mutationOf(mutations, name)
+  if (!def?.apply) throw new SyncError('bad_request', `Mutation "${name}" has no local apply`)
+  return def as MutationDef<any> & Required<Pick<MutationDef<any>, 'apply'>>
+}
+
 /** The applier in the same thread: the mutations by their wire name, `apply` over `txFrom(ops)`. */
 export function localApplier(mutations: Record<string, MutationDef<any>>, defs: CollectionDef[], engine: QueryEngine): Applier {
   const collections = defs.map((def) => def.name)
-  const find = (name: string) => (Object.hasOwn(mutations, name) ? mutations[name] : undefined)
   return {
     describe(name) {
-      const def = find(name)
+      const def = mutationOf(mutations, name)
       return def && { apply: Boolean(def.apply), online: def.online === true }
     },
     async run(name, args, ops) {
-      const def = find(name)
-      if (!def?.apply) throw new SyncError('bad_request', `Mutation "${name}" has no local apply`)
       // The value `apply` resolves with (CRUD mutations return one).
-      return def.apply(txFrom(ops, collections, engine), args)
+      return applicable(mutations, name).apply(txFrom(ops, collections, engine), args)
     },
   }
 }

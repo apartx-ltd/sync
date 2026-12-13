@@ -196,11 +196,13 @@ The worker file ships built: `node_modules/@apartx/sync/dist/worker.js` (also `@
 (e.g. `cp node_modules/@apartx/sync/dist/worker.js public/apartx-sync-worker.js` in your build) and pass its
 URL. Copy it again on every upgrade: at start the page and the worker compare library versions, and an
 outdated copy makes `sync.ready` reject with `bad_request` naming both versions (`status.error` says the
-same). A URL that does not load rejects `sync.ready` and sets `status.error` too.
+same). A URL that does not load rejects `sync.ready` and sets `status.error` too. A worker that has not
+answered the start within 30 s rejects `sync.ready` with `internal`; in every one of these cases the worker is
+terminated.
 
 You may pass a `Worker` you created instead of a URL. Hand it to `createSync` before awaiting anything: an
 `error` event the worker fired before `createSync` listened (a failed load) is missed, and `ready` then
-waits for an answer that never comes. A URL has no such gap.
+rejects only after those 30 s. A URL has no such gap.
 
 **What runs where.**
 
@@ -217,11 +219,11 @@ after every commit the data is server truth with the unsent mutations replayed, 
 worker; the worker opens the transaction, asks the page to run `apply`, and every read and write of `tx` is
 a message executed inside that transaction. A rebase asks the page the same way for every queued mutation with
 an `apply`. A read by selector (`tx.x.find(selector)`) sends the collection's documents (with the writes so far
-applied) to the page, which matches them with its own engine: the same full pass as in one thread, now
-copied across. Reads by `_id` copy only that document. Arguments and documents must be structured-cloneable
+applied) to the page, which matches them with its own engine: the same full pass as in one thread (which
+keeps only the matching ones), now copied across. Reads by `_id` copy only that document. Arguments and documents must be structured-cloneable
 (they are stored anyway); a function in a document is `bad_request`, as in one thread.
 
-**`applyTimeout`.** The worker waits for the page at most this long (default 5000 ms) for each step of an
+**`applyTimeout`.** The worker waits for the page at most this long (default 5000 ms, at most 2147483647) for each step of an
 `apply`. A page that does not answer in time (frozen, closing, or an `apply` that awaits something slow)
 rolls the transaction back: `mutate` rejects with `internal` and nothing is written; a rebase rolls back the
 whole server page, which is written again by a later round. Keep `apply` fast and local: read and write
@@ -229,6 +231,8 @@ through `tx`, nothing else.
 
 **Transport.** `httpTransport` runs in the worker: its URL and timeout are copied, and before every request
 the worker asks the page for `headers()` (your token stays on the page). Responses are parsed in the worker.
+A relative `url` resolves against the worker script's location, not the page's: pass an absolute path
+(`/sync`) or a full URL.
 Any other transport (a Meteor method, your own object) runs on the page; the worker calls it over the
 channel and gets its answers copied. Writing and reconciliation stay in the worker either way. A transport's
 `onSignal` stays on the page and asks the worker for a round; the page also tells the worker when the tab
@@ -244,6 +248,7 @@ died) is final for this instance: `status.error` is `closed` with the event's me
 to close; calls already in flight get the worker's answer (a round or a push cut short by the close ends
 quietly, as in one thread), and after `applyTimeout` a call still unanswered settles as one thread would
 (`pull`, `push`, `resync` and a scope change from `scopes().set` end quietly; the others reject `closed`).
+The close itself waits for the worker at most `applyTimeout`, then terminates it.
 
 ## Server
 

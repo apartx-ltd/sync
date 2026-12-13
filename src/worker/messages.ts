@@ -10,10 +10,10 @@ import { SyncError, SyncRejected, type Doc, type Reason, type SyncErrorCode } fr
 /** What the worker knows of a mutation: no functions cross. */
 export type MutationSpec = { name: string; apply: boolean; online: boolean }
 
-/** `http`: the worker rebuilds `httpTransport`; `page`: it calls the page's transport. */
+/** `http`: the worker rebuilds `httpTransport`; `page`: it calls the page's transport (whose signal stays on the page). */
 export type TransportSpec =
   | { kind: 'http'; url: string; timeout?: number; headers: boolean }
-  | { kind: 'page'; push: boolean; digest: boolean; signal: boolean }
+  | { kind: 'page'; push: boolean; digest: boolean }
 
 export type InitPayload = { version: string; config: CoreConfig; mutations: MutationSpec[]; transport: TransportSpec; applyTimeout: number }
 

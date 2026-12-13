@@ -8,6 +8,9 @@ import { SyncError, SyncRejected, type Transport } from '../src/protocol'
 import { withLock } from '../src/lock'
 import { VERSION } from '../src/version'
 import { portOf } from '../src/worker/port'
+import { remoteCore } from '../src/worker/remote-core'
+import { defsData, type CoreConfig, type CoreEvents } from '../src/core'
+import type { StatusValue } from '../src/status'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { fetchHandler } from '../src/server/fetch-handler'
 import { memorySource } from '../src/server/memory-source'
@@ -142,6 +145,27 @@ function pushGate(transport: Transport): Transport & { down: { push: boolean } }
     pull: (req) => transport.pull(req),
     push: (req) => (down.push ? Promise.reject(new Error('network')) : transport.push!(req)),
   }
+}
+
+/** A `remoteCore` built directly, for the page's own bounds (`initTimeout` is not a `createSync` option). */
+function bareCore(worker: ReturnType<typeof inProcessWorker>, transport: Transport, o: { applyTimeout: number; initTimeout?: number }) {
+  const patches: Partial<StatusValue>[] = []
+  const events: CoreEvents = { status: (patch) => patches.push(structuredClone(patch)), stale: () => {} }
+  const config: CoreConfig = {
+    name: uniqueName(),
+    defs: defsData([notes]),
+    writes: true,
+    pollInterval: 60_000,
+    pullLimit: 200,
+    maxStreamsPerRequest: 100,
+    reconcileAfter: 86_400_000,
+    requestTimeout: 60_000,
+    scopeLease: 900_000,
+    pushAttempts: 5,
+    autoStart: false,
+  }
+  const core = remoteCore(portOf(worker), config, { transport, mutations: {}, engine: mingoEngine(), ...o }, events)
+  return { core, patches }
 }
 
 afterEach(() => {
@@ -618,6 +642,93 @@ describe('worker mode', () => {
       logged.mockRestore()
       vi.unstubAllGlobals()
     }
+  })
+
+  it('a worker that never answers init: ready rejects within the init bound, status.error is set, calls reject, the worker is terminated', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    worker.faults.page = (m) => (isCall(m, 'init') ? 'drop' : 'deliver')
+    const { core, patches } = bareCore(worker, inProcessTransport(server, { user: 'u1' }), { applyTimeout: 200, initTimeout: 100 })
+    const pulling = core.pull()
+    pulling.catch(() => {})
+    const started = Date.now()
+    const failure = await Promise.race([core.ready().then(() => 'resolved', (e: unknown) => e), sleep(2000).then(() => 'hung')])
+    expect(failure).toBeInstanceOf(SyncError)
+    expect(failure).toMatchObject({ code: 'internal', message: 'the worker did not start within 100 ms' })
+    expect(Date.now() - started).toBeLessThan(1500)
+    expect(patches.some((p) => p.error?.message === 'the worker did not start within 100 ms')).toBe(true)
+    expect(terminate).toHaveBeenCalled()
+    await expect(pulling).rejects.toMatchObject({ code: 'internal' })
+    await core.close()
+  })
+
+  it('close() on a worker that never answers init resolves within about applyTimeout and terminates the worker', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    worker.faults.page = (m) => (isCall(m, 'init') ? 'drop' : 'deliver')
+    const { core } = bareCore(worker, inProcessTransport(server, { user: 'u1' }), { applyTimeout: 200 })
+    core.ready().catch(() => {})
+    const pulling = core.pull()
+    const started = Date.now()
+    await core.close()
+    expect(Date.now() - started).toBeLessThan(1500)
+    expect(await until(() => terminate.mock.calls.length > 0, 1000)).toBe(true)
+    // As in one thread, a pull cut short by close() ends quietly.
+    await expect(pulling).resolves.toBeUndefined()
+  })
+
+  it('the close call is bounded by applyTimeout, not a fixed 5 s', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    worker.faults.page = (m) => (isCall(m, 'close') ? 'drop' : 'deliver')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker, applyTimeout: 200 })
+    await sync.ready
+    const started = Date.now()
+    await sync.close()
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(await until(() => terminate.mock.calls.length > 0, 1000)).toBe(true)
+  })
+
+  it('a worker file of another version is terminated', async () => {
+    const { server } = setup()
+    const worker = inProcessWorker({ version: '0.0.0' })
+    const terminate = vi.spyOn(worker, 'terminate')
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    await expect(sync.ready).rejects.toMatchObject({ code: 'bad_request' })
+    expect(terminate).toHaveBeenCalled()
+    await sync.close()
+  })
+
+  it("the page's own open of the database fails: ready rejects, status.error is set, the worker is closed", async () => {
+    const { server } = setup()
+    const worker = inProcessWorker()
+    const terminate = vi.spyOn(worker, 'terminate')
+    let readyCall: number | undefined
+    worker.faults.page = (m) => {
+      if (isCall(m, 'ready')) readyCall = m.id
+      return 'deliver'
+    }
+    // The worker's own open is done once it answers `ready`; only the page's open fails.
+    worker.faults.worker = (m) => {
+      if (m?.t === 'ok' && m.id === readyCall) vi.spyOn(Dexie.prototype, 'open').mockRejectedValueOnce(new Error('page open failed'))
+      return 'deliver'
+    }
+    const sync = makeSync(inProcessTransport(server, { user: 'u1' }), { worker })
+    await expect(sync.ready).rejects.toThrow('page open failed')
+    expect(sync.status.current.error).toMatchObject({ message: 'page open failed' })
+    expect(await until(() => terminate.mock.calls.length > 0, 2000)).toBe(true)
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'closed' })
+    await sync.close()
+  })
+
+  it('applyTimeout above 2147483647 ms is a bad_request, as the http timeout is', () => {
+    const { server } = setup()
+    expect(() => makeSync(inProcessTransport(server, { user: 'u1' }), { applyTimeout: 2_147_483_648 })).toThrow(
+      new SyncError('bad_request', 'applyTimeout must be a positive number of at most 2147483647 ms'),
+    )
   })
 
   it('portOf turns the Worker error and messageerror events into onClose', () => {

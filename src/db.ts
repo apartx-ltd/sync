@@ -99,6 +99,8 @@ function connection(name: string, options: OpenOptions): Dexie {
 export async function openExisting(name: string, options: OpenOptions = {}): Promise<Dexie> {
   const db = connection(name, options)
   try {
+    // Relies on the worker answering `ready` only after its open committed: Dexie's no-version open of a
+    // database that does not exist yet deletes it again.
     await db.open()
     return db
   } catch (error) {

@@ -2,7 +2,8 @@ import type Dexie from 'dexie'
 import type { CollectionDef } from '../define'
 import { withLock } from '../lock'
 import { SyncError, type StreamKey, type Transport } from '../protocol'
-import { reconcileQuietly, SUSPECT_AGE, timed, type ReconcileResult } from './reconcile'
+import { reconcileQuietly, SUSPECT_AGE, type ReconcileResult } from './reconcile'
+import { timed } from '../timed'
 import { rebase, type OutboxRow, type WriteDeps } from '../write/overlay'
 import {
   ackedLimit,

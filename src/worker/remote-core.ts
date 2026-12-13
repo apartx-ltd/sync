@@ -4,6 +4,8 @@ import { HTTP_DESCRIPTOR, type HttpDescriptor } from '../http-transport'
 import { SyncError, type Transport } from '../protocol'
 import { VERSION } from '../version'
 import type { QueryEngine } from '../query/engine'
+import { timed } from '../timed'
+import { applicable, mutationOf } from '../write/applier'
 import type { OnlineOutcome } from '../write/overlay'
 import { storable, txFrom, type TxOps } from '../write/tx'
 import { errorData, errorFrom, settle, type ApplyFail, type Failed, type InitPayload, type OpRequest, type TransportSpec } from './messages'
@@ -11,6 +13,9 @@ import { rpc, type Port } from './port'
 
 /** How many original errors of failed `apply` runs the page keeps for `mutate` to throw (replays never claim theirs). */
 const FAILURES_KEPT = 100
+
+/** The longest `setTimeout` delay; a larger one fires at once. */
+const MAX_DELAY = 2_147_483_647
 
 /** `value` when it can cross to the worker, otherwise `undefined` (what a user mutation's `apply` returns is not used). */
 function cloneable(value: unknown): unknown {
@@ -35,13 +40,20 @@ const isFailed = (answer: unknown): answer is Failed => typeof answer === 'objec
 export function remoteCore(
   port: Port,
   config: CoreConfig,
-  page: { transport: Transport; mutations: Record<string, MutationDef<any>>; engine: QueryEngine; applyTimeout: number },
+  page: {
+    transport: Transport
+    mutations: Record<string, MutationDef<any>>
+    engine: QueryEngine
+    applyTimeout: number
+    /** How long the worker may take to answer `init` (load, open, version check). Default 30 s; tests shorten it. */
+    initTimeout?: number
+  },
   events: CoreEvents,
 ): Core {
   const { transport, mutations, engine, applyTimeout } = page
+  const initTimeout = page.initTimeout ?? 30_000
   const channel = rpc(port)
   const collections = config.defs.map((def) => def.name)
-  const find = (name: string) => (Object.hasOwn(mutations, name) ? mutations[name] : undefined)
   /** The errors `apply` threw, by run, until `mutate` claims them. */
   const failures = new Map<number, unknown>()
   let closed = false
@@ -50,7 +62,7 @@ export function remoteCore(
   const descriptor = (transport as { [HTTP_DESCRIPTOR]?: HttpDescriptor })[HTTP_DESCRIPTOR]
   const spec: TransportSpec = descriptor
     ? { kind: 'http', url: descriptor.url, timeout: descriptor.timeout, headers: descriptor.headers !== undefined }
-    : { kind: 'page', push: transport.push !== undefined, digest: transport.digest !== undefined, signal: transport.onSignal !== undefined }
+    : { kind: 'page', push: transport.push !== undefined, digest: transport.digest !== undefined }
 
   channel.on('status', (patch) => events.status(patch))
   channel.on('stale', () => events.stale())
@@ -71,8 +83,12 @@ export function remoteCore(
     transport: spec,
     applyTimeout,
   }
-  const inited = channel.call('init', payload)
-  /** The worker died (its `error` event): the status says why, and nothing talks to it any more. */
+  const inited = timed(
+    channel.call('init', payload),
+    initTimeout,
+    () => new SyncError('internal', `the worker did not start within ${initTimeout} ms`),
+  )
+  /** The worker died (its `error` event) or failed to start: the status says why, and nothing talks to it any more. */
   let died = false
   // Registered after `rpc`'s own, so the pending calls are already rejected `closed` when this runs.
   port.onClose?.((reason) => {
@@ -82,10 +98,13 @@ export function remoteCore(
     events.status({ syncing: false, error: { code: 'closed', message: reason ?? 'the worker closed' } })
     port.close() // terminate the worker
   })
-  // A worker that fails to start (version mismatch, load error) leaves `ready` rejected and the status in error.
+  // A worker that fails to start (no answer in time, version mismatch, load error) leaves `ready` rejected and
+  // the status in error, and is terminated: it never syncs.
   inited.catch((error: unknown) => {
     if (closed || died) return
+    died = true
     events.status({ error: errorValue(error) })
+    channel.close()
   })
 
   /** Calls still waiting for the worker; `close()` lets them settle before it shuts the channel. */
@@ -113,9 +132,12 @@ export function remoteCore(
     return result
   }
 
-  /** Waits up to `applyTimeout` for the calls in flight, settles the rest as one thread would, then shuts the channel. */
-  async function drain(): Promise<void> {
-    if (flights.size > 0) {
+  /**
+   * Waits up to `applyTimeout` for the calls in flight (not when the worker never started: no answer can
+   * come), settles the rest as one thread would, then shuts the channel.
+   */
+  async function drain(started: boolean): Promise<void> {
+    if (started && flights.size > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined
       const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, applyTimeout)))
       await Promise.race([Promise.allSettled([...flights].map((f) => f.result)), bound])
@@ -141,24 +163,14 @@ export function remoteCore(
    */
   function remoteOps(run: number, onLost: () => void): TxOps {
     const op = async <T>(args: OpRequest): Promise<T> => {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let timedOut = false
-      const expired = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          timedOut = true
-          reject(new SyncError('internal', 'the worker did not answer inside a transaction'))
-        }, applyTimeout)
-      })
+      const expired = new SyncError('internal', 'the worker did not answer inside a transaction')
       // The call's own timer only clears the pending entry once this side gave up.
-      const reply = channel.call<T>('apply.op', { run, ...args }, { timeout: applyTimeout + 1000 })
-      reply.catch(() => {})
+      const reply = channel.call<T>('apply.op', { run, ...args }, { timeout: Math.min(applyTimeout + 1000, MAX_DELAY) })
       try {
-        return await Promise.race([reply, expired])
+        return await timed(reply, applyTimeout, () => expired)
       } catch (error) {
-        if (timedOut || (error instanceof SyncError && error.code === 'closed')) onLost()
+        if (error === expired || (error instanceof SyncError && error.code === 'closed')) onLost()
         throw error
-      } finally {
-        clearTimeout(timer)
       }
     }
     return {
@@ -173,9 +185,7 @@ export function remoteCore(
   async function runApply({ run, name, args }: { run: number; name: string; args: unknown }): Promise<void> {
     let lost = false
     try {
-      const def = find(name)
-      if (!def?.apply) throw new SyncError('bad_request', `Mutation "${name}" has no local apply`)
-      const value = await def.apply(txFrom(remoteOps(run, () => (lost = true)), collections, engine), args)
+      const value = await applicable(mutations, name).apply(txFrom(remoteOps(run, () => (lost = true)), collections, engine), args)
       // Even an `apply` that caught the failure ran on a broken channel: its result does not count.
       if (lost) throw new SyncError('internal', 'the worker did not answer inside a transaction')
       await channel.call('apply.done', { run, value: cloneable(value) }, { timeout: applyTimeout })
@@ -201,7 +211,7 @@ export function remoteCore(
 
   /** Arguments that cannot be stored fail here as they do in one thread, not as an unsendable message. */
   function checkArgs(name: string, args: unknown): void {
-    if (!find(name)) return
+    if (!mutationOf(mutations, name)) return
     try {
       structuredClone(args)
     } catch (error) {
@@ -241,14 +251,15 @@ export function remoteCore(
       closed = true
       unsubscribeSignal?.()
       closing = (async () => {
-        try {
-          await inited
-          await channel.call('close', undefined, { timeout: 5000 })
-        } catch {
-          // The worker failed to start or is gone: terminating it is all that is left.
-        }
+        // A worker still starting gets `applyTimeout` to finish; one that does not is terminated without a `close`.
+        const started = await timed(inited, applyTimeout).then(
+          () => true,
+          () => false,
+        )
+        // A worker that is gone or does not answer in time is terminated all the same.
+        if (started) await channel.call('close', undefined, { timeout: applyTimeout }).catch(() => {})
         // As in one thread, close() does not wait for a round it cut short; the channel stays up for its answer.
-        void drain()
+        void drain(started)
       })()
       return closing
     },

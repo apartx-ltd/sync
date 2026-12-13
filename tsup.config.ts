@@ -29,13 +29,14 @@ export default defineConfig([
     tsconfig: 'tsconfig.node.json',
     dts: { only: true },
   },
-  // The worker file apps copy as a static asset: one classic-worker script, Dexie inlined, no `import`.
+  // The worker file apps copy as a static asset: one classic-worker script, Dexie inlined, no `import`, minified.
   {
     entry: { worker: 'src/worker/entry.ts' },
     format: 'iife',
     platform: 'browser',
     outExtension: () => ({ js: '.js' }),
     noExternal: [/.*/],
+    minify: true,
     define,
     tsconfig: 'tsconfig.json',
   },

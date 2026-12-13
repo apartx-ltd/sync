@@ -1,6 +1,6 @@
 import type Dexie from 'dexie'
 import { openExisting, randomId } from './db'
-import { coreDatabase, createCore, defsData, initiallyOnline, liveQueries, STALE_MESSAGE, type Core, type CoreConfig, type CoreEvents } from './core'
+import { coreDatabase, createCore, defsData, errorValue, initiallyOnline, liveQueries, STALE_MESSAGE, type Core, type CoreConfig, type CoreEvents } from './core'
 import { crudMutations } from './crud'
 import type { CollectionDef, MutationDef, ResultOf } from './define'
 import { SyncError, SyncRejected, type Doc, type Transport } from './protocol'
@@ -207,12 +207,23 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     ready = core.ready()
   } else {
     if (options.now) throw new SyncError('bad_request', 'now cannot cross to a worker; omit it')
-    const applyTimeout = positive('applyTimeout', options.applyTimeout, 5000, false)
+    const applyTimeout = options.applyTimeout ?? 5000
+    // The rule of httpTransport's timeout: a longer delay makes setTimeout fire at once.
+    if (!Number.isFinite(applyTimeout) || applyTimeout <= 0 || applyTimeout > 2_147_483_647) {
+      throw new SyncError('bad_request', 'applyTimeout must be a positive number of at most 2147483647 ms')
+    }
     const target = typeof options.worker === 'string' ? new Worker(options.worker) : options.worker
     core = remoteCore(portOf(target), config, { transport: options.transport, mutations: byName, engine: options.engine, applyTimeout }, events)
     // The worker settled the schema and the collection versions before answering: this connection only reads,
     // so it opens the database as it is, without the round lock another tab's round may hold.
-    database = core.ready().then(() => openExisting(options.name, { onStale: () => events.stale() }))
+    database = core.ready().then(() =>
+      openExisting(options.name, { onStale: () => events.stale() }).catch((error: unknown) => {
+        // As in one thread a database that failed to open leaves the status in error; the worker stops syncing.
+        events.status({ error: errorValue(error) })
+        void core.close()
+        throw error
+      }),
+    )
     ready = database.then(() => {})
     ready.catch(() => {})
     unlistenVisible = forwardVisible(core)
