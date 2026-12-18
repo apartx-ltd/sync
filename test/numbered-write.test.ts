@@ -471,6 +471,27 @@ describe('writes of many documents', () => {
     expect((await record())!.pending).toEqual([])
   })
 
+  it('a pause mid-pass past the reap limit starts no further doc write of the batch', async () => {
+    const clock = { mono: 0 }
+    let writes = 0
+    const { t, real, record } = await setup({
+      numbers: (db) => mongoNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
+      collection: (c) =>
+        intercepted(c, {
+          findOneAndUpdate(_, call) {
+            // The process freezes once the first doc write has started.
+            if (++writes === 1) clock.mono += 600
+            return call()
+          },
+        }),
+    })
+    await seed(real, 40)
+    await expect(t.updateMany({}, { $inc: { a: 1 } })).rejects.toMatchObject({ code: 'retry' })
+    expect(writes).toBe(1)
+    expect(await real.countDocuments({ a: 1 })).toBe(1)
+    expect((await record())!.pending).toEqual([])
+  })
+
   it('a failing doc write rejects once every write of the pass has settled', async () => {
     const boom = new Error('write failed')
     let inFlight = 0

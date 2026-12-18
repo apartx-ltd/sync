@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { Meteor } from 'meteor/meteor'
 import { Mongo, MongoInternals } from 'meteor/mongo'
-import { trackedCollection } from '@apartx/sync/server-mongo'
+import { settleAll, trackedCollection } from '@apartx/sync/server-mongo'
 import type { PublishRules, Published, WriteHooks } from '@apartx/sync/server-mongo'
 import { SyncError } from '@apartx/sync/server'
 import type { Collection as DriverCollection } from 'mongodb'
@@ -44,6 +44,9 @@ type Doc = Record<string, any> & { _id: string }
 
 /** Docs per write of `updateAsync` with `multi` and of `removeAsync`. */
 const BATCH = 1000
+
+/** Doc writes of a multi update running side by side, as `tracked().updateMany` runs them. */
+const WIDTH = 16
 
 /** Writes of one doc before giving up with `retry` while other writers keep changing it. */
 const ATTEMPTS = 20
@@ -336,12 +339,17 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         if (moves) await hooks.leaving(docs, ticket)
         ticket.assertAlive()
         const stamped = hooks.update(modifier, ticket)
-        // Every write settles before the number is released, a failed one included.
-        const results = await Promise.allSettled(docs.map((d) => (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, stamped, write)))
-        const written = docs.filter((_, k) => results[k].status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
+        // WIDTH writes side by side; every started write settles before the number is released, a failed one
+        // included. Liveness is checked right before each write, so a pause mid-pass starts no write under a
+        // reaped number.
+        const results = await settleAll(docs, WIDTH, (d) => {
+          ticket.assertAlive()
+          return (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, stamped, write)
+        })
+        const written = docs.filter((_, k) => results[k]?.status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
         total += written.length
         if (written.length > 0) await this.#signalWritten(written, moves)
-        const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+        const failure = results.find((r): r is PromiseRejectedResult => r?.status === 'rejected')
         if (failure) throw failure.reason
         const missed = docs.filter((_, k) => !count((results[k] as PromiseFulfilledResult<unknown>).value))
         if (missed.length === 0) break

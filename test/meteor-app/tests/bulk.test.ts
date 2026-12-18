@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { MongoInternals } from 'meteor/mongo'
 import { Random } from 'meteor/random'
 import { Sync } from 'meteor/apartx:sync'
+import { SyncError } from '@apartx/sync/server'
 
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
 const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
@@ -91,6 +92,31 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.equal(d1.n, 11)
     assert.ok(d1._n > racer, `${d1._n} > ${racer}`)
     for (const id of ['d0', 'd2']) assert.equal((await raw(id))!.n, 1, id)
+  })
+
+  it('a pause mid-pass past the reap limit starts no further doc write of the batch', async () => {
+    await seed(40)
+    // The ticket reports the process reaped from its third liveness check on: the pass check, the first doc's
+    // write, then nothing more.
+    const hooks = Notes.hooks as any
+    const begin = hooks.begin
+    let checks = 0
+    hooks.begin = async (...args: any[]) => {
+      const ticket = await begin.apply(hooks, args)
+      return Object.assign(Object.create(ticket), {
+        assertAlive() {
+          if (++checks >= 3) throw new SyncError('retry', 'reaped')
+          ticket.assertAlive()
+        },
+      })
+    }
+    try {
+      await assert.rejects(() => Notes.updateAsync({}, { $inc: { n: 1 } }, { multi: true }), (e: any) => e.code === 'retry')
+    } finally {
+      hooks.begin = begin
+    }
+    assert.equal(await Notes.untracked().countDocuments({ n: 1 }), 1)
+    assert.deepEqual((await db().collection('sync-numbers').findOne({ _id: n } as any))?.pending, [])
   })
 
   it('a multi update of one batch shares one number', async () => {

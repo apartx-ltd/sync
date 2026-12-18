@@ -219,10 +219,11 @@ const refuseShape = (opts: object | undefined) => {
 
 /**
  * Runs `fn` on every item, at most `width` at a time, and answers once every started call has settled: a
- * write must not land after the number it carries is released. After a failure no further item starts; an item
- * not started has no result (`undefined`).
+ * write must not land after the number it carries is released. After a failure (a throw of `fn` itself included,
+ * such as `ticket.assertAlive()` before the write) no further item starts; an item not started has no result
+ * (`undefined`). For an application's own write layer writing many docs under one ticket.
  */
-async function settleAll<T, R>(items: T[], width: number, fn: (item: T) => Promise<R>): Promise<(PromiseSettledResult<R> | undefined)[]> {
+export async function settleAll<T, R>(items: T[], width: number, fn: (item: T) => Promise<R>): Promise<(PromiseSettledResult<R> | undefined)[]> {
   const out: (PromiseSettledResult<R> | undefined)[] = new Array(items.length).fill(undefined)
   let next = 0
   let failed = false
@@ -611,13 +612,15 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
         await batched(session, before.slice(i, i + size), moves, async (docs, ticket) => {
           const stamped = stamp(u, ticket)
           // One conditional write per doc: its answer says whether this doc was written, so only the missed retry.
-          const results = await settleAll(docs, width, (d) =>
-            collection.findOneAndUpdate(at(filter, d), stamped, {
+          // Liveness is checked right before each write: a pause mid-pass must not start writes under a reaped number.
+          const results = await settleAll(docs, width, (d) => {
+            ticket.assertAlive()
+            return collection.findOneAndUpdate(at(filter, d), stamped, {
               ...docWrite(write, capMs),
               projection: moves ? projection : { _id: 1 },
               returnDocument: 'after',
-            }),
-          )
+            })
+          })
           const written: Document[] = []
           const after: Document[] = []
           const missed: Document[] = []
