@@ -222,6 +222,8 @@ const refuseShape = (opts: object | undefined) => {
  * write must not land after the number it carries is released. After a failure (a throw of `fn` itself included,
  * such as `ticket.assertAlive()` before the write) no further item starts; an item not started has no result
  * (`undefined`). For an application's own write layer writing many docs under one ticket.
+ *
+ * @internal Exported for the package's Meteor layer; may change without notice.
  */
 export async function settleAll<T, R>(items: T[], width: number, fn: (item: T) => Promise<R>): Promise<(PromiseSettledResult<R> | undefined)[]> {
   const out: (PromiseSettledResult<R> | undefined)[] = new Array(items.length).fill(undefined)

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Db, Document } from 'mongodb'
 import { mongoSource } from '../src/server-mongo/mongo-source'
-import { mongoNumbers, type Numbers } from '../src/server-mongo/numbers'
+import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked } from '../src/server-mongo/tracked'
 import { createSyncServer, memoryJournal } from '../src/server/index'
@@ -34,7 +34,7 @@ async function setup(wrap: (real: Numbers, db: Db) => Numbers = (real) => real) 
   const collection = db.collection('notes')
   const removals = mongoRemovals(db, { now: () => START })
   await removals.ensureIndexes()
-  const real = mongoNumbers(db)
+  const real = steppableNumbers(db)
   const source = mongoSource<Ctx, Note>({
     collection,
     accessField: 'owner',
@@ -246,7 +246,7 @@ async function served(name: string) {
   const collection = db.collection('notes')
   const removals = mongoRemovals(db)
   await removals.ensureIndexes()
-  const real = mongoNumbers(db)
+  const real = steppableNumbers(db)
   /** Numbers the next takes answer with: a write that took its number earlier and finishes now. */
   const reuse: number[] = []
   const numbers: Numbers = { ...real, take: async (c, o) => reuse.shift() ?? real.take(c, o) }

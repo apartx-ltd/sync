@@ -1,7 +1,7 @@
 import { Collection } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 import type { Change } from '../src/protocol'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
@@ -21,7 +21,7 @@ function setup() {
       updatedAt: 'updatedAt',
       membershipFields: ['scope'],
       removals,
-      numbers: mongoNumbers(db),
+      numbers: steppableNumbers(db),
       numberField: '_n',
       now: () => 5_000,
     },
@@ -187,7 +187,7 @@ describe('trackedCollection', () => {
       },
     })
     const c = trackedCollection({
-      options: { collection: racing, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: mongoNumbers(db), numberField: '_n', now: () => 5_000 },
+      options: { collection: racing, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: steppableNumbers(db), numberField: '_n', now: () => 5_000 },
     })
     await real.insertMany(['a', 'b', 'c'].map((id) => ({ _id: id as any, owner: 'u1', n: 0 })))
     // b leaves the filter, c is changed but still matches: b is dropped, c written once on a second pass.
@@ -278,7 +278,7 @@ describe('trackedCollection', () => {
       access: (ctx) => [ctx.user],
       membershipFields: [],
       removals,
-      numbers: mongoNumbers(db),
+      numbers: steppableNumbers(db),
       now: () => clock.now,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)

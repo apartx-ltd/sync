@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type RemovalCursor } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongo } from './support/mongo'
@@ -18,7 +18,7 @@ function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 })
       updatedAt: 'updatedAt',
       membershipFields: ['archived'],
       removals,
-      numbers: mongoNumbers(db),
+      numbers: steppableNumbers(db),
       numberField: '_n',
       now: () => t.now,
       ...over,

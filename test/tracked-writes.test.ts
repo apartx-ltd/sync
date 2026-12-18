@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { writeHooks } from '../src/server-mongo/write-hooks'
@@ -10,7 +10,7 @@ const freshDb = useMongoReplSet()
 function setup() {
   const db = freshDb()
   const removals = mongoRemovals(db, { now: () => 1_000 })
-  const numbers = mongoNumbers(db)
+  const numbers = steppableNumbers(db)
   const calls = { find: 0 }
   const real = db.collection('notes')
   const collection = new Proxy(real, {

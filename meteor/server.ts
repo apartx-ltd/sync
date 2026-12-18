@@ -1,6 +1,6 @@
 import type { MutationHandler } from '@apartx/sync/server'
 import { Collection } from './server/collection'
-import { bus, configure, contextFor, reset, server } from './server/state'
+import { bus, configure, contextFor, reset, server, stop } from './server/state'
 import './server/transport'
 import './server/signal'
 import type { Ctx } from './server/state'
@@ -22,6 +22,11 @@ export const Sync = {
   contextFor: (userId: string | null): Promise<Ctx | null> => contextFor(userId),
   methods: (map: Record<string, MutationHandler<Ctx>>): void => server().methods(map),
   ensureIndexes: (): Promise<void> => server().ensureIndexes(),
+  /**
+   * Stops the change numbers' heartbeat; call it on shutdown (Meteor has no hook for that). The heartbeat starts at
+   * server startup, or with the first request or tracked write of a server created later.
+   */
+  stop: (): Promise<void> => stop(),
   /** @internal Tests only: drops the server, the config, the registry and the bus listeners. */
   _reset: reset,
   /** @internal Tests only: the signal bus. */

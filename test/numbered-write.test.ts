@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Collection, Db } from 'mongodb'
-import { mongoNumbers, type Numbers } from '../src/server-mongo/numbers'
+import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
@@ -39,7 +39,7 @@ async function setup(o: { numbers?(db: Db, base: Numbers): Numbers; collection?(
   await db.createCollection('notes')
   const removals = mongoRemovals(db, { now: () => 1_000 })
   await removals.ensureIndexes()
-  const base = mongoNumbers(db)
+  const base = steppableNumbers(db)
   const numbers = o.numbers ? o.numbers(db, base) : base
   const target = (collection: Collection<any> = real, n: Numbers = numbers): TrackedTarget => ({
     options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: n, numberField: '_n', now: () => 5_000 },
@@ -188,7 +188,7 @@ describe('single-document writes take a number', () => {
   it('a reaped process does not complete its write', async () => {
     const clock = { mono: 0 }
     const { t, doc, real } = await setup({
-      numbers: (db) => mongoNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
+      numbers: (db) => steppableNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
       collection: (c) =>
         intercepted(c, {
           async findOne(_, call) {
@@ -475,7 +475,7 @@ describe('writes of many documents', () => {
     const clock = { mono: 0 }
     let writes = 0
     const { t, real, record } = await setup({
-      numbers: (db) => mongoNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
+      numbers: (db) => steppableNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
       collection: (c) =>
         intercepted(c, {
           findOneAndUpdate(_, call) {

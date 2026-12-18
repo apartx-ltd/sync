@@ -54,6 +54,37 @@ const ATTEMPTS = 20
 /** A stamp for checking a doc or modifier before taking a change number; the result is discarded. */
 const PROBE = { n: 0 }
 
+const DUPLICATE_KEY = 11000
+
+/** An upsert's insert found a doc of the selector that appeared since the read: write it as an update. */
+const AGAIN = Symbol('again')
+
+// The driver writes Meteor's write methods call, by the position of their options argument; each gets the time
+// bound of the change numbers.
+const DRIVER_WRITES: Record<string, number> = { insertOne: 1, deleteMany: 1, updateOne: 2, updateMany: 2, replaceOne: 2 }
+
+// Meteor's driver-level writes of a collection (`Mongo.Collection#_collection`).
+const METEOR_WRITES = ['insertAsync', 'updateAsync', 'removeAsync'] as const
+
+/**
+ * The driver collection with `maxTimeMS: capMs` in the options of each write of DRIVER_WRITES. Meteor passes no
+ * time limit of its own (it drops the caller's), so the bound is the cap itself.
+ */
+function timed<C extends object>(collection: C, capMs: number): C {
+  return new Proxy(collection, {
+    get(target, key) {
+      const value = Reflect.get(target, key)
+      if (typeof value !== 'function') return value
+      const at = typeof key === 'string' && Object.hasOwn(DRIVER_WRITES, key) ? DRIVER_WRITES[key] : undefined
+      if (at === undefined) return value.bind(target)
+      return (...args: unknown[]) => {
+        args[at] = { ...(args[at] as object | undefined), maxTimeMS: capMs }
+        return value.apply(target, args)
+      }
+    },
+  })
+}
+
 // The writes `collection.direct` of matb33:collection-hooks offers.
 const DIRECT_WRITES = ['insertAsync', 'updateAsync', 'removeAsync', 'upsertAsync']
 
@@ -134,8 +165,26 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     }
     const published = server().publish({ name, scope: this.def.scope }, rules)
     this.#published = published
+    this.#boundWrites(published.source.options.numbers.writeTimeoutMs)
     register(name, published, rules.access?.values)
     return this
+  }
+
+  /**
+   * Rebinds Meteor's driver-level writes of this collection (`_collection`) to a view of the connection whose
+   * driver writes carry `maxTimeMS: capMs`: a doc write must end before its change number can be reaped, and
+   * Meteor drops a caller's time limit. Everything else of the write (session, write fence, refresh) runs as
+   * Meteor runs it. collection-hooks' wrappers of these methods go with them; the tracked writes bypass those in
+   * direct mode anyway and run the hooks around themselves (see `withCollectionHooks`).
+   */
+  #boundWrites(capMs: number): void {
+    const mongo = MongoInternals.defaultRemoteCollectionDriver().mongo as unknown as Record<string, any>
+    const connection = Object.create(mongo, {
+      rawCollection: { value: (collectionName: string) => timed(mongo.rawCollection(collectionName), capMs) },
+    })
+    const driver = (this as unknown as { _collection: Record<string, unknown> })._collection
+    const name = this.#name()
+    for (const method of METEOR_WRITES) driver[method] = mongo[method].bind(connection, name)
   }
 
   get published(): Published<Ctx, any> | undefined {
@@ -213,7 +262,10 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         if (!before) {
           if (!opts.upsert) return opts._returnObject ? { numberAffected: 0 } : 0
           ticket.assertAlive()
-          return await this.#upsertInsert(sel, stamp(ticket), replacement, opts)
+          const inserted = await this.#upsertInsert(sel, stamp(ticket), replacement, opts)
+          // A doc of the selector appeared since the read: it is written as an update, from a read of it.
+          if (inserted === AGAIN) continue
+          return inserted
         }
         await ticket.ahead([before])
         if (moves) await hooks.leaving([before], ticket)
@@ -403,7 +455,12 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     return guard
   }
 
-  // No doc matched the read before the write: insert under a string `_id`, then signal what the write did.
+  /**
+   * No doc matched the read before the write: inserts under a string `_id` and signals the inserted doc. The write
+   * only inserts (its filter also asks for a negative change number, which no doc carries), so it never updates a
+   * doc it did not read. A duplicate key on a doc the selector now matches answers AGAIN, and the caller writes that
+   * doc as an update (`ahead`, its departure logged); any other duplicate key is the caller's error.
+   */
   async #upsertInsert(sel: Record<string, any>, stamped: Record<string, any>, replacement: boolean, options: any): Promise<any> {
     const hooks = this.hooks
     const doc = { ...stamped }
@@ -426,15 +483,17 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         else delete doc.$setOnInsert
       }
     }
-    const result = await (super.updateAsync as any)(filter, doc, { ...options, _returnObject: true })
-    if (result.insertedId !== undefined) {
-      const [inserted] = await this.#project({ _id: result.insertedId })
-      if (inserted) hooks.inserted(inserted)
-    } else if (result.numberAffected) {
-      // Only when the caller gave the `_id` and a doc with it appeared between the read and the write: the write
-      // updated it. A move this write made to that doc is not logged (it is signalled from after the write).
-      hooks.touched(await this.#project({ _id: id }))
+    const absent = { [this.#published!.source.options.numberField]: { $lt: 0 } }
+    let result: any
+    try {
+      result = await (super.updateAsync as any)({ $and: [filter, absent] }, doc, { ...options, _returnObject: true })
+    } catch (e) {
+      if ((e as { code?: unknown }).code !== DUPLICATE_KEY) throw e
+      if ((await this.#read(sel, { _id: 1 }, 1)).length === 0) throw e
+      return AGAIN
     }
+    const [inserted] = await this.#project({ _id: result.insertedId ?? id })
+    if (inserted) hooks.inserted(inserted)
     return options._returnObject ? result : result.numberAffected
   }
 

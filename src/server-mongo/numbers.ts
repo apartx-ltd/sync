@@ -8,7 +8,8 @@ import { SyncError } from '../protocol'
 export interface Numbers {
   /**
    * A new number for `collection`, listed as in flight. Never inside the caller's session. With `above`, the number is also greater than `above`: `seq` becomes `max(seq, above) + 1` in the same atomic
-   * operation (for a writer whose doc already carries a number at or past `seq`).
+   * operation (for a writer whose doc already carries a number at or past `seq`). Throws unless `start()` was
+   * called and `stop()` was not since: without the heartbeat every write would fail `assertAlive` soon after.
    */
   take(collection: string, o?: { above?: number }): Promise<number>
   /** Drops `n` from the in-flight list. Idempotent. */
@@ -20,8 +21,9 @@ export interface Numbers {
   safe(collection: string, o?: { session?: ClientSession }): Promise<number>
   /** Throws SyncError('retry') when this process may already have been declared dead. */
   assertAlive(): void
-  /** Starts the heartbeat and the reaper; idempotent. */
+  /** Starts the heartbeat and the reaper; idempotent. `take` throws until it is called. */
   start(): void
+  /** Stops the heartbeat and the reaper and makes a last attempt at the releases that failed; `take` throws after it. */
   stop(): Promise<void>
   ensureIndexes(): Promise<void>
   /**
@@ -67,12 +69,35 @@ export interface SteppableNumbers extends Numbers {
   tick(): Promise<void>
 }
 
+const NOT_STARTED = '@apartx/sync: change numbers are not started — call start() (mongoSyncServer starts them on the first request)'
+
+/**
+ * The change numbers of the collections of `db`. Call `start()` before the first write (`take` throws until then)
+ * and `stop()` on shutdown; `mongoSyncServer` does both for its own instance.
+ */
 export function mongoNumbers(db: Db, o: MongoNumbersOptions = {}): Numbers {
-  return steppableNumbers(db, o)
+  const numbers = numbersOf(db, o)
+  const { tick: _, ...rest } = numbers
+  return {
+    ...rest,
+    take(collection, t) {
+      if (!numbers.running()) return Promise.reject(new Error(NOT_STARTED))
+      return numbers.take(collection, t)
+    },
+  }
 }
 
-/** The same as `mongoNumbers`, exposing `tick()` so a test can step the heartbeat and the reaper itself. */
+/**
+ * The same as `mongoNumbers`, exposing `tick()` so a test can step the heartbeat and the reaper itself. Its `take`
+ * works without `start()`: a test that never starts it keeps `assertAlive` passing by calling `tick()` (or by a
+ * `monotonic` clock that does not move), and calls `start()` / `stop()` only to test the timers.
+ */
 export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): SteppableNumbers {
+  const { running: _, ...numbers } = numbersOf(db, o)
+  return numbers
+}
+
+function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running(): boolean } {
   const heartbeatMs = o.heartbeatMs ?? 5000
   const deadAfterMs = o.deadAfterMs ?? 30000
   const now = o.now ?? Date.now
@@ -250,5 +275,6 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
       await records.createIndex({ 'pending.by': 1 })
     },
     tick,
+    running: () => started,
   }
 }

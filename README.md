@@ -298,7 +298,7 @@ sync.methods({
   },
 })
 
-await sync.ensureIndexes() // the source's indexes, the removal log's and the journal's
+await sync.ensureIndexes() // the source's indexes, the removal log's, the journal's and the change numbers'
 
 // A Fetch API handler: POST { op: 'pull' | 'digest' | 'push', req } -> JSON.
 export const handle = sync.handler({
@@ -313,12 +313,16 @@ export const handle = sync.handler({
   Rules: `access: { field, values }` (becomes the source's `accessField` + `access`), `scope`, `allow` (turns on the
   built-in CRUD mutations `<name>/insert|update|remove`; see "CRUD on the server"), `collection` (the MongoDB
   collection, default the name) and the other `mongoSource` options as they are: `fields`, `filter`,
-  `accessVersion`, `snapshotIndex`, `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `lagMs`, `enrich`.
+  `accessVersion`, `snapshotIndex`, `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `enrich`.
   A repeated name throws.
 - **`methods(map)`** registers mutation handlers (`(ctx, args, info) => result`, see "Server side"); a repeated
   name throws. A method named like a built-in CRUD mutation of a published collection (`<name>/insert`,
   `<name>/update`, `<name>/remove`) overrides it. The journal exists whether or not there are mutations.
-- **`ensureIndexes()`** creates the indexes of every published source, of the removal log and of the journal.
+- **`start()` / `stop()`**: one set of change numbers (`options.numbers`, see `mongoNumbers`) serves every
+  published collection. Its heartbeat starts with the first request or tracked write, or with `start()`
+  (idempotent); call `stop()` on shutdown. After `stop()` tracked writes throw until `start()`.
+- **`ensureIndexes()`** creates the indexes of every published source, of the removal log, of the journal and of
+  the change numbers.
   Run it before serving: the queries are hinted, so a missing index fails the pull.
 - **`handler(options)`** is `fetchHandler` over this server; `pull`, `push`, `digest` and `changed` are the
   server's own calls, for a transport of your own. `changed(collection, keys?)` signals; it works before the
@@ -658,7 +662,9 @@ Sync.configure({
 Call it before anything touches `Sync.server` (it throws afterwards). `Sync.server` is the process's
 `mongoSyncServer`, created on first use: `Sync.server.pull / push / digest`, `changed(collection)`, and the rest of
 [its interface](#server). `Sync.methods({ 'notes/create': handler })` registers the mutation handlers pushes run
-(`handler(ctx, args)`), `Sync.ensureIndexes()` creates the indexes of the published collections.
+(`handler(ctx, args)`), `Sync.ensureIndexes()` creates the indexes of the published collections. The change
+numbers' heartbeat starts at server startup (`Sync.configure({ numbers })` tunes it); Meteor has no shutdown hook,
+so call `await Sync.stop()` from your own (a process that does not is reaped once declared dead).
 
 ### Transport
 

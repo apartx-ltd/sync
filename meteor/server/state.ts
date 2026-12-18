@@ -1,3 +1,4 @@
+import { Meteor } from 'meteor/meteor'
 import { MongoInternals } from 'meteor/mongo'
 import type { Db } from 'mongodb'
 import { mongoSyncServer } from '@apartx/sync/server-mongo'
@@ -22,6 +23,8 @@ export interface SyncConfig {
   onError?: MongoSyncServerOptions<Ctx>['onError']
   journal?: MongoSyncServerOptions<Ctx>['journal']
   removals?: MongoSyncServerOptions<Ctx>['removals']
+  /** The change numbers (heartbeat, death timeout, collection names); see `mongoNumbers`. */
+  numbers?: MongoSyncServerOptions<Ctx>['numbers']
 }
 
 let config: SyncConfig = {}
@@ -74,6 +77,7 @@ export function server(): MongoSyncServer<Ctx> {
     onError: config.onError,
     journal: config.journal,
     removals: config.removals,
+    numbers: config.numbers,
   })
   return instance
 }
@@ -89,8 +93,22 @@ export const register = (name: string, p: Published<Ctx, any>, access?: (ctx: Ct
   if (access) accessValues.set(name, access)
 }
 
-/** @internal Tests only: drops the server, the config, the registry and the bus listeners. */
+/**
+ * Stops the change numbers' heartbeat of this process's sync server, if one was created, and makes a last attempt
+ * at its failed releases; tracked writes throw after it. Meteor has no shutdown hook, so the app calls it from its
+ * own (e.g. a SIGTERM handler); without it the numbers this process holds are reaped once it is declared dead.
+ */
+export async function stop(): Promise<void> {
+  await instance?.stop()
+}
+
+// The heartbeat starts with the server process. A server created after startup starts it at its first request or
+// tracked write.
+Meteor.startup(() => instance?.start())
+
+/** @internal Tests only: stops and drops the server, drops the config, the registry and the bus listeners. */
 export function reset(): void {
+  void instance?.stop()
   config = {}
   instance = undefined
   registry.clear()

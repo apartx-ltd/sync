@@ -282,7 +282,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
   })
 
-  it('an upsert under a caller _id whose doc appeared concurrently updates it and signals it as touched', async () => {
+  it('an upsert under a caller _id whose doc appeared concurrently updates it through the tracked path', async () => {
     raceAfterFirstRead(() => Notes.untracked().insertOne({ _id: 'c', ownerId: 'u1', slug: 's' } as any))
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't' }, $setOnInsert: { _id: 'c', ownerId: 'u1' } })
     assert.equal(res.numberAffected, 1)
@@ -290,6 +290,72 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.equal(await Notes.untracked().countDocuments({}), 1)
     assert.equal((await raw('c'))!.title, 't')
     assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+  })
+
+  it('an upsert whose doc appeared concurrently never lowers its number and logs the move it makes', async () => {
+    raceAfterFirstRead(() => Notes.untracked().insertOne({ _id: 'c', ownerId: 'u1', projectId: 'p1', slug: 's', _n: 1000 } as any))
+    const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { projectId: 'p2' }, $setOnInsert: { _id: 'c', ownerId: 'u1' } })
+    assert.equal(res.numberAffected, 1)
+    assert.equal(res.insertedId, undefined)
+    const doc = await raw('c')
+    assert.equal(doc!.projectId, 'p2')
+    assert.ok(doc!._n > 1000, `${doc!._n} > 1000`)
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['c', 'p1']])
+  })
+
+  it('every tracked write stamps a change number, growing with each write', async () => {
+    const id = await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    const n1 = (await raw(id))!._n
+    assert.equal(typeof n1, 'number')
+    await Notes.updateAsync(id, { $set: { title: 't' } })
+    const n2 = (await raw(id))!._n
+    await Notes.updateAsync(id, { ownerId: 'u1', projectId: 'p2' })
+    const n3 = (await raw(id))!._n
+    const up: any = await Notes.upsertAsync({ slug: 'u' }, { $set: { ownerId: 'u1' } })
+    const n4 = (await raw(up.insertedId))!._n
+    const rep: any = await Notes.upsertAsync({ slug: 'r' }, { slug: 'r', ownerId: 'u1' })
+    const n5 = (await raw(rep.insertedId))!._n
+    await Notes.updateAsync({ ownerId: 'u1' }, { $set: { done: true } }, { multi: true })
+    const all = await Notes.untracked().find({}).toArray()
+    assert.ok(n1 < n2 && n2 < n3 && n3 < n4 && n4 < n5, [n1, n2, n3, n4, n5].join(' < '))
+    assert.equal(all.length, 3)
+    for (const d of all) assert.ok(typeof d._n === 'number' && d._n > n5, `${d._id}: ${d._n}`)
+  })
+
+  it('every doc write carries maxTimeMS of the numbers write timeout', async () => {
+    const cap = Notes.published!.source.options.numbers.writeTimeoutMs
+    const seen: [string, unknown][] = []
+    const d = db()
+    const collection = d.collection
+    ;(d as any).collection = function (this: unknown, name: string, ...rest: unknown[]) {
+      const c = (collection as any).call(d, name, ...rest)
+      if (name !== n) return c
+      return new Proxy(c, {
+        get(t, k) {
+          const f = Reflect.get(t, k)
+          if (typeof f !== 'function') return f
+          if (!['insertOne', 'updateOne', 'updateMany', 'replaceOne', 'deleteMany'].includes(k as string)) return f.bind(t)
+          return (...args: any[]) => {
+            seen.push([k as string, args[args.length - 1]?.maxTimeMS])
+            return f.apply(t, args)
+          }
+        },
+      })
+    }
+    try {
+      const id = await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+      await Notes.updateAsync(id, { $set: { title: 't' } })
+      await Notes.updateAsync(id, { ownerId: 'u1', projectId: 'p2' })
+      await Notes.upsertAsync({ slug: 'u' }, { $set: { ownerId: 'u1' } })
+      await Notes.updateAsync({ ownerId: 'u1' }, { $set: { done: true } }, { multi: true })
+      await Notes.removeAsync({ ownerId: 'u1' })
+    } finally {
+      delete (d as any).collection
+    }
+    assert.equal(d.collection, collection)
+    assert.ok(seen.length >= 7, String(seen.length))
+    assert.ok(typeof cap === 'number' && cap > 0)
+    for (const [op, max] of seen) assert.equal(max, cap, op)
   })
 
   it('upsert takes _id from { _id: { $eq } }', async () => {
@@ -328,6 +394,15 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.equal(doc!.ownerId, 'u1')
     assert.ok(doc!.updatedAt instanceof Date)
     assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+  })
+
+  it('Sync.stop() stops the change numbers: a tracked write throws until the server is started again', async () => {
+    await Notes.insertAsync({ _id: 'a', ownerId: 'u1' })
+    await Sync.stop()
+    await assert.rejects(() => Notes.insertAsync({ _id: 'b', ownerId: 'u1' }), /change numbers are not started/)
+    Sync.server.start()
+    await Notes.insertAsync({ _id: 'b', ownerId: 'u1' })
+    assert.equal(typeof (await raw('b'))!._n, 'number')
   })
 
   it('writes to an unpublished collection throw with its name', async () => {

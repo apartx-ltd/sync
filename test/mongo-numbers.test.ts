@@ -8,7 +8,7 @@ const db = useMongo()
 describe('mongoNumbers', () => {
   it('take gives distinct increasing numbers under 50 concurrent calls', async () => {
     const d = db()
-    const numbers = mongoNumbers(d)
+    const numbers = steppableNumbers(d)
     const got = await Promise.all(Array.from({ length: 50 }, () => numbers.take('c')))
     expect([...got].sort((a, b) => a - b)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1))
     const rec = await d.collection<{ _id: string; seq: number; pending: { n: number; by: string }[] }>('sync-numbers').findOne({ _id: 'c' })
@@ -17,7 +17,7 @@ describe('mongoNumbers', () => {
   })
 
   it('safe is seq with nothing in flight, min(pending) - 1 otherwise', async () => {
-    const numbers = mongoNumbers(db())
+    const numbers = steppableNumbers(db())
     expect(await numbers.safe('c')).toBe(0)
     const [a, b, c] = [await numbers.take('c'), await numbers.take('c'), await numbers.take('c')]
     expect([a, b, c]).toEqual([1, 2, 3])
@@ -32,7 +32,7 @@ describe('mongoNumbers', () => {
 
   it('take with above jumps seq past the floor in one step', async () => {
     const d = db()
-    const numbers = mongoNumbers(d)
+    const numbers = steppableNumbers(d)
     expect(await numbers.take('c')).toBe(1)
     expect(await numbers.take('c', { above: 1_000 })).toBe(1_001)
     // a floor below seq changes nothing
@@ -49,7 +49,7 @@ describe('mongoNumbers', () => {
   })
 
   it('release is idempotent', async () => {
-    const numbers = mongoNumbers(db())
+    const numbers = steppableNumbers(db())
     const n = await numbers.take('c')
     await numbers.release('c', n)
     await numbers.release('c', n)
@@ -61,7 +61,7 @@ describe('mongoNumbers', () => {
     const d = db()
     const deadAfterMs = 1000
     const clock = { mono: 0, wall: 1_000_000 }
-    const first = mongoNumbers(d, { deadAfterMs, monotonic: () => 0, now: () => 1_000_000 })
+    const first = steppableNumbers(d, { deadAfterMs, monotonic: () => 0, now: () => 1_000_000 })
     const second = steppableNumbers(d, { deadAfterMs, monotonic: () => clock.mono, now: () => clock.wall })
     const n = await first.take('c')
     expect(await second.safe('c')).toBe(n - 1)
@@ -156,7 +156,7 @@ describe('mongoNumbers', () => {
   it("take is not part of the caller's transaction", async () => {
     const d = db()
     await d.createCollection('docs')
-    const numbers = mongoNumbers(d)
+    const numbers = steppableNumbers(d)
     const client = d.client
     const session = client.startSession()
     try {
@@ -211,5 +211,24 @@ describe('mongoNumbers', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+
+  it('take on an instance that was never started throws; after start() it gives numbers', async () => {
+    const numbers = mongoNumbers(db())
+    await expect(numbers.take('c')).rejects.toThrowError(
+      '@apartx/sync: change numbers are not started — call start() (mongoSyncServer starts them on the first request)',
+    )
+    numbers.start()
+    try {
+      expect(await numbers.take('c')).toBe(1)
+    } finally {
+      await numbers.stop()
+    }
+    await expect(numbers.take('c')).rejects.toThrowError('change numbers are not started')
+  })
+
+  it('steppableNumbers takes without start(): a test steps it with tick()', async () => {
+    const numbers = steppableNumbers(db())
+    expect(await numbers.take('c')).toBe(1)
   })
 })

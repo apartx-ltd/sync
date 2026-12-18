@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { Timestamp, type ClientSession, type Collection, type Document, type Filter } from 'mongodb'
+import { Timestamp, type ClientSession, type Collection, type Db, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
@@ -138,6 +138,9 @@ const REMOVALS_PER_PULL = 1000
 
 /** Largest time value a Date can hold. */
 const MAX_TIME = 8.64e15
+
+/** The collection's database: the public `collection.db` of driver 7, the internal `s.db` driver 6 keeps it in. */
+const dbOf = (collection: Collection<any>): Db => collection.db ?? (collection as unknown as { s: { db: Db } }).s.db
 
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_TIME
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -533,7 +536,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     },
 
     async ensureIndexes() {
-      const admin = collection.db.admin()
+      const admin = dbOf(collection).admin()
       const hello = await admin.command({ hello: 1 }).catch(() => admin.command({ isMaster: 1 }))
       if (!hello.setName) throw new Error('mongoSource needs a replica set (majority reads and writes)')
       for (const key of source.requiredIndexes()) await collection.createIndex(key)
@@ -558,7 +561,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       // Every read of the pull goes through one causally consistent session, by majority, started from the
       // checkpoint's token: no read is older than what the stream already read, even from a new primary whose
       // majority snapshot is behind for a moment. The new token is the session's operation time after the reads.
-      const session = collection.db.client.startSession({ causalConsistency: true })
+      const session = dbOf(collection).client.startSession({ causalConsistency: true })
       try {
         if (parsed?.c) session.advanceOperationTime(new Timestamp(parsed.c))
         const reads: Reads = { session, readConcern: { level: 'majority' } }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ObjectId, type Collection } from 'mongodb'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
-import { mongoNumbers, type Numbers } from '../src/server-mongo/numbers'
+import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
 import { writeHooks, type WriteHooks, type WriteTicket } from '../src/server-mongo/write-hooks'
 import type { Doc } from '../src/protocol'
 import { useMongoReplSet } from './support/mongo'
@@ -73,7 +73,7 @@ async function setup() {
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
     removals,
-    numbers: mongoNumbers(db),
+    numbers: steppableNumbers(db),
     now: () => clock.now,
   })
   for (const key of source.requiredIndexes()) await raw.createIndex(key)

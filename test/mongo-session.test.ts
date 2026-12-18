@@ -1,6 +1,6 @@
 import type { ClientSession, Collection, Document } from 'mongodb'
 import { describe, expect, it, vi } from 'vitest'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type Removals } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
@@ -50,7 +50,7 @@ async function setup() {
       return base.record(name, entries, o)
     },
   }
-  const numbers = mongoNumbers(db)
+  const numbers = steppableNumbers(db)
   const target: TrackedTarget = {
     options: {
       collection,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mongoSource } from '../src/server-mongo/mongo-source'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked } from '../src/server-mongo/tracked'
 import { SyncError, type Change } from '../src/protocol'
@@ -18,7 +18,7 @@ async function setup() {
   const collection = db.collection('notes')
   const removals = mongoRemovals(db)
   await removals.ensureIndexes()
-  const numbers = mongoNumbers(db)
+  const numbers = steppableNumbers(db)
   const source = mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: (c) => [c.user], removals, numbers })
   await source.ensureIndexes()
   const w = tracked(source)

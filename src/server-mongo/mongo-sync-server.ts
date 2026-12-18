@@ -11,7 +11,7 @@ import {
 } from '../server/index'
 import { mongoJournal, type MongoJournalOptions } from './mongo-journal'
 import { mongoSource, type MongoSource, type MongoSourceOptions } from './mongo-source'
-import { mongoNumbers } from './numbers'
+import { mongoNumbers, type MongoNumbersOptions, type Numbers } from './numbers'
 import { mongoRemovals } from './removals'
 import { tracked, type Tracked } from './tracked'
 import { writeHooks, type WriteHooks } from './write-hooks'
@@ -27,7 +27,12 @@ export interface MongoSyncServerOptions<Ctx> {
   journal?: MongoJournalOptions & { collectionName?: string }
   /** The removal log; its collection defaults to `'sync-removals'`, `ttlDays` to 30. */
   removals?: { ttlDays?: number; collectionName?: string }
-  /** The clock of the journal, the removal log and every source. Default `Date.now`. */
+  /**
+   * The change numbers shared by every published collection (see `mongoNumbers`); their `now` defaults to the
+   * server's.
+   */
+  numbers?: MongoNumbersOptions
+  /** The clock of the journal, the removal log, the numbers' stored dates and every source. Default `Date.now`. */
   now?(): number
 }
 
@@ -77,10 +82,22 @@ export interface MongoSyncServer<Ctx extends object> {
    */
   methods(map: Record<string, MutationHandler<Ctx>>): void
   /**
-   * Creates the indexes of every published source, of the removal log and of the journal; throws when the
-   * server is not a replica set (see `MongoSource.ensureIndexes`).
+   * Creates the indexes of every published source, of the removal log, of the journal and of the change numbers;
+   * throws when the server is not a replica set (see `MongoSource.ensureIndexes`).
    */
   ensureIndexes(): Promise<void>
+  /**
+   * Starts the heartbeat of the change numbers and the reaper of dead processes' numbers; idempotent. Not
+   * needed before use: the first request (`pull`, `push`, `digest`, a `handler` call) or tracked write starts
+   * them. After `stop()` only this starts them again.
+   */
+  start(): void
+  /**
+   * Stops the heartbeat and the reaper and makes a last attempt at this process's failed releases; numbers of
+   * other processes are left to their owners and the reaper. Writes after it throw until `start()`. Call it on
+   * shutdown; a process that never calls it has its numbers reaped once it is declared dead.
+   */
+  stop(): Promise<void>
   handler(options: FetchHandlerOptions<Ctx>): (request: Request) => Promise<Response>
   pull: SyncServer<Ctx>['pull']
   push: SyncServer<Ctx>['push']
@@ -91,13 +108,28 @@ export interface MongoSyncServer<Ctx extends object> {
 /**
  * A sync server over one MongoDB database: sources, tracked writes, the removal log and the journal wired
  * together. Collections and methods are registered first; the server is built at the first `pull`, `push` or
- * `digest`, after which `publish` and `methods` throw.
+ * `digest`, after which `publish` and `methods` throw. One set of change numbers serves every collection; its
+ * heartbeat starts with the first request or tracked write (or `start()`), and `stop()` ends it on shutdown.
  */
 export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOptions<Ctx>): MongoSyncServer<Ctx> {
   const { db, now } = options
   const removals = mongoRemovals(db, { ...options.removals, now })
-  // One set of change numbers for every published collection.
-  const numbers = mongoNumbers(db)
+  // One set of change numbers for every published collection, started by the first request or write unless
+  // `start()` or `stop()` came first.
+  const own = mongoNumbers(db, { ...(now ? { now } : {}), ...options.numbers })
+  let lifecycle: 'new' | 'started' | 'stopped' = 'new'
+  const startFirst = () => {
+    if (lifecycle !== 'new') return
+    lifecycle = 'started'
+    own.start()
+  }
+  const numbers: Numbers = {
+    ...own,
+    take(collection, o) {
+      startFirst()
+      return own.take(collection, o)
+    },
+  }
   const { collectionName: journalName, ...journalOptions } = options.journal ?? {}
   const journalCollection = db.collection(journalName ?? 'sync-journal')
   const journal = mongoJournal(journalCollection, { now, ...journalOptions })
@@ -168,15 +200,26 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
       for (const source of Object.values(sources)) await source.ensureIndexes()
       await removals.ensureIndexes()
       await journalCollection.createIndexes(journal.requiredIndexes())
+      await own.ensureIndexes()
+    },
+
+    start() {
+      lifecycle = 'started'
+      own.start()
+    },
+
+    async stop() {
+      lifecycle = 'stopped'
+      await own.stop()
     },
 
     handler(handlerOptions) {
       return fetchHandler(server, handlerOptions)
     },
 
-    pull: (ctx, req) => built().pull(ctx, req),
-    push: (ctx, req) => built().push(ctx, req),
-    digest: (ctx, req) => built().digest(ctx, req),
+    pull: (ctx, req) => (startFirst(), built().pull(ctx, req)),
+    push: (ctx, req) => (startFirst(), built().push(ctx, req)),
+    digest: (ctx, req) => (startFirst(), built().digest(ctx, req)),
     changed: (collection, keys) => (core ? core.changed(collection, keys) : signal(collection, keys)),
   }
   return server

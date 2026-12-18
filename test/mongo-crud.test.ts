@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MongoServerError } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { createSync } from './support/create-sync'
@@ -37,7 +37,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     scope: (s) => (s === 's1' || s === 's2' ? { scope: s } : throwInvalidScope()),
     membershipFields: ['scope'],
     removals,
-    numbers: mongoNumbers(db),
+    numbers: steppableNumbers(db),
     now: () => clock.now,
     writes: { allow },
     ...over,

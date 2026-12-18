@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest'
 import { MongoClient, Timestamp, type CommandStartedEvent, type Db, type Document } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
-import { mongoNumbers } from '../src/server-mongo/numbers'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked } from '../src/server-mongo/tracked'
 import { SyncError } from '../src/protocol'
@@ -31,7 +31,7 @@ async function monitored(db: Db) {
 async function setup(db: Db, over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const collection = db.collection('notes')
   const removals = mongoRemovals(db)
-  const numbers = mongoNumbers(db)
+  const numbers = steppableNumbers(db)
   await removals.ensureIndexes()
   await numbers.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
@@ -185,7 +185,7 @@ describe('mongoSource on a standalone server', () => {
       collection: db.collection('notes'),
       accessField: 'owner',
       access: (ctx) => [ctx.user],
-      numbers: mongoNumbers(db),
+      numbers: steppableNumbers(db),
     })
     await expect(source.ensureIndexes()).rejects.toThrow('mongoSource needs a replica set (majority reads and writes)')
     expect(await db.collection('notes').indexes().catch(() => [])).toEqual([])

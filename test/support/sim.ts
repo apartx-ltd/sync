@@ -19,7 +19,7 @@ import { createSyncServer, memoryJournal, type Journal, type MutationHandler, ty
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
-import { mongoNumbers } from '../../src/server-mongo/numbers'
+import { steppableNumbers } from '../../src/server-mongo/numbers'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
@@ -383,7 +383,7 @@ function mongoBackend(
   const raw = db.collection<StoredNote>('notes')
   const log = mongoRemovals(db, { now: () => clock.t })
   // A run lasts longer than the numbers' liveness window: its heartbeat must run.
-  const numbers = mongoNumbers(db)
+  const numbers = steppableNumbers(db)
   const removals: Removals = {
     ttlDays: log.ttlDays,
     record: (collection, entries, o) => log.record(collection, entries, o),
