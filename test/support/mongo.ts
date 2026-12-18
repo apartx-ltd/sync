@@ -15,10 +15,11 @@ export function useMongo(): () => Db {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
     client = await MongoClient.connect(replSet.getUri())
   }, 120_000)
+  // Stopping a replica set under a loaded full run can take longer than the default hook timeout.
   afterAll(async () => {
     await client?.close()
     await replSet?.stop()
-  })
+  }, 60_000)
   return () => client.db(`t${++n}`)
 }
 

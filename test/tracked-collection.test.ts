@@ -31,7 +31,7 @@ function setup() {
   const t = tracked(target, { signal })
   const c = trackedCollection(target, { signal })
   const events = () => db.collection('sync-removals').find({}).toArray()
-  return { t, c, real, signals, events }
+  return { db, t, c, real, signals, events }
 }
 
 const zero = { insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 }
@@ -162,6 +162,42 @@ describe('trackedCollection', () => {
       upsertedIds: {},
     })
     expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000), _n: expect.any(Number) })
+  })
+
+  it('updateMany and deleteMany count the docs they wrote when another writer got to some first', async () => {
+    const { db, real } = setup()
+    let between: (() => Promise<unknown>) | undefined
+    // Runs `between` once, after the next read of the filter and before the writes.
+    const racing = new Proxy(real, {
+      get(col, key) {
+        if (key !== 'find') return Reflect.get(col, key)
+        return (...args: any[]) => {
+          const cursor = (col.find as any)(...args)
+          const run = between
+          between = undefined
+          if (!run) return cursor
+          const toArray = cursor.toArray.bind(cursor)
+          cursor.toArray = async () => {
+            const docs = await toArray()
+            await run()
+            return docs
+          }
+          return cursor
+        }
+      },
+    })
+    const c = trackedCollection({
+      options: { collection: racing, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: mongoNumbers(db), numberField: '_n', now: () => 5_000 },
+    })
+    await real.insertMany(['a', 'b', 'c'].map((id) => ({ _id: id as any, owner: 'u1', n: 0 })))
+    // b leaves the filter, c is changed but still matches: b is dropped, c written once on a second pass.
+    between = async () => {
+      await real.updateOne({ _id: 'b' as any }, { $set: { owner: 'u2' } })
+      await real.updateOne({ _id: 'c' as any }, { $set: { _n: 99, n: 10 } })
+    }
+    expect(await c.updateMany({ owner: 'u1' }, { $inc: { n: 1 } })).toMatchObject({ matchedCount: 2, modifiedCount: 2 })
+    expect((await real.find().sort({ _id: 1 }).toArray()).map((d) => d.n)).toEqual([1, 0, 11])
+    expect(await c.deleteMany({ owner: { $in: ['u1', 'u2'] } })).toEqual({ acknowledged: true, deletedCount: 3 })
   })
 
   it('an upserting updateOne reports upsertedId and upsertedCount', async () => {

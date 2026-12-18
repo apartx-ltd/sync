@@ -42,8 +42,6 @@ interface MeteorCollectionStatics {
 
 type Doc = Record<string, any> & { _id: string }
 
-type WriteTicket = Awaited<ReturnType<WriteHooks['begin']>>
-
 /** Docs per write of `updateAsync` with `multi` and of `removeAsync`. */
 const BATCH = 1000
 
@@ -301,9 +299,9 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
   }
 
   /**
-   * `multi`: reads the projections of all matching docs once. When the modifier cannot move docs, writes them in
-   * batches of BATCH by `_id` and signals from the projections; when it can, writes each doc on its own, guarded
-   * as a single moving write is.
+   * `multi`: reads the projections of all matching docs once (a doc still matching after its write must not come
+   * round again), then updates them in batches of BATCH, each under one change number (see #updateBatch). Docs that
+   * start matching meanwhile are not chased.
    */
   async #updateMulti(sel: Record<string, any>, modifier: any, replacement: boolean, opts: any): Promise<any> {
     if (opts.upsert) throw new Error('updateAsync: multi with upsert is not supported')
@@ -311,74 +309,66 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     if (replacement) throw new Error('updateAsync: multi with a replacement document is not supported')
     const hooks = this.hooks
     hooks.update(modifier, PROBE)
-    const { _returnObject, ...write } = opts
-    // One change number for the whole call.
+    const moves = hooks.moves(modifier)
+    const { _returnObject, multi: _, ...one } = opts
+    const before = await this.#read(sel, hooks.projection)
+    let total = 0
+    for (let i = 0; i < before.length; i += BATCH) total += await this.#updateBatch(sel, before.slice(i, i + BATCH), modifier, moves, one)
+    return _returnObject ? { numberAffected: total } : total
+  }
+
+  /**
+   * One batch of a multi update under one change number. Each pass: `ahead` over the docs, the departure of every
+   * doc logged when the modifier can move them, then every doc written on its own guard (the number and tracked
+   * fields read), side by side. The docs whose guard missed are read again under the selector and written in
+   * another pass, so a non-idempotent modifier applies once per doc; a doc that left the selector is dropped.
+   * ATTEMPTS passes, then `retry`. Signals each pass's docs; returns the count written.
+   */
+  async #updateBatch(sel: Record<string, any>, read: Doc[], modifier: any, moves: boolean, write: any): Promise<number> {
+    const hooks = this.hooks
     const ticket = await hooks.begin()
+    let total = 0
     try {
-      const before = await this.#read(sel, hooks.projection)
-      await ticket.ahead(before)
-      let total = 0
-      if (hooks.moves(modifier)) {
-        const { multi: _, ...one } = write
-        for (let i = 0; i < before.length; i += BATCH) {
-          const batch = before.slice(i, i + BATCH)
-          // Logged before the batch is written; signalled once per batch, and before a throw leaves it.
-          await hooks.leaving(batch, ticket)
-          const befores: Doc[] = []
-          const afters: Doc[] = []
-          try {
-            for (const doc of batch) {
-              const done = await this.#updateGuarded(sel, doc, modifier, ticket, one)
-              if (!done) continue
-              befores.push(done.before)
-              afters.push(...done.after)
-            }
-          } finally {
-            if (befores.length > 0) hooks.updated(befores, afters)
-          }
-          total += befores.length
-        }
-        return _returnObject ? { numberAffected: total } : total
-      }
-      const stamped = hooks.update(modifier, ticket)
-      for (let i = 0; i < before.length; i += BATCH) {
-        const batch = before.slice(i, i + BATCH)
+      let docs = read
+      for (let pass = 0; docs.length > 0; pass++) {
+        if (pass === ATTEMPTS) throw new SyncError('retry', `Sync.Collection(${this.#name()}): the doc kept changing during the write`)
+        await ticket.ahead(docs)
+        if (moves) await hooks.leaving(docs, ticket)
         ticket.assertAlive()
-        // The selector stays in the filter: a doc another writer took out of it meanwhile (a concurrent claim) is
-        // not written twice.
-        total += count(await (super.updateAsync as any)({ $and: [sel, { _id: { $in: batch.map((d) => d._id) } }] }, stamped, write))
-        hooks.touched(batch)
+        const stamped = hooks.update(modifier, ticket)
+        // Every write settles before the number is released, a failed one included.
+        const results = await Promise.allSettled(docs.map((d) => (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, stamped, write)))
+        const written = docs.filter((_, k) => results[k].status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
+        total += written.length
+        if (written.length > 0) await this.#signalWritten(written, moves)
+        const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+        if (failure) throw failure.reason
+        const missed = docs.filter((_, k) => !count((results[k] as PromiseFulfilledResult<unknown>).value))
+        if (missed.length === 0) break
+        docs = await this.#read({ $and: [sel, { _id: { $in: missed.map((d) => d._id) } }] }, hooks.projection)
       }
-      return _returnObject ? { numberAffected: total } : total
+      return total
     } finally {
       await ticket.release()
     }
   }
 
   /**
-   * Writes one doc of a moving multi update while its number and tracked fields hold the values read (its
-   * departure already logged by the caller). When another writer changed it first, re-reads the doc under the
-   * selector, logs its departure again and retries (ATTEMPTS in all); a doc that left the selector is skipped
-   * (null). Returns the projections before and after the write, for the caller to signal.
+   * Signals the docs a multi update wrote: from the projections before when it cannot move them, else from those
+   * before and after (read by `_id`). When that read fails, the docs are signalled from before and the error
+   * rethrown; a doc gone meanwhile is signalled from before (its departure is in the log already).
    */
-  async #updateGuarded(sel: Record<string, any>, read: Doc, modifier: any, ticket: WriteTicket, write: any): Promise<{ before: Doc; after: Doc[] } | null> {
+  async #signalWritten(before: Doc[], moves: boolean): Promise<void> {
     const hooks = this.hooks
-    let before: Doc | undefined = read
-    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      if (attempt > 0) {
-        ;[before] = await this.#project({ $and: [sel, { _id: read._id }] })
-        if (!before) return null
-        await ticket.ahead([before])
-        await hooks.leaving([before], ticket)
-      }
-      if (!before) return null
-      ticket.assertAlive()
-      const written = count(await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, hooks.update(modifier, ticket), write))
-      if (!written) continue
-      const after = await this.#after(before)
-      return { before, after: after ? [after] : [] }
+    if (!moves) return hooks.touched(before)
+    let after: Doc[]
+    try {
+      after = await this.#read({ _id: { $in: before.map((d) => d._id) } }, hooks.projection)
+    } catch (e) {
+      hooks.removed(before)
+      throw e
     }
-    throw new SyncError('retry', `Sync.Collection(${this.#name()}): the doc kept changing during the write`)
+    hooks.updated(before, after)
   }
 
   /**

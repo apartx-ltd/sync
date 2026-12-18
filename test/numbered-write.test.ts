@@ -299,3 +299,200 @@ describe('single-document writes take a number', () => {
     expect(d!._n).toBeUndefined()
   })
 })
+
+describe('writes of many documents', () => {
+  const seed = (real: Collection<any>, count: number, extra: Record<string, unknown> = {}) =>
+    real.insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${String(i).padStart(4, '0')}`, owner: 'u1', scope: 's1', a: 0, b: 0, _n: 0, ...extra })))
+
+  /** Calls `between` once, after the first `find(...).toArray()` resolves and before its result is handed back. */
+  const afterFirstRead = (between: () => Promise<unknown>) => {
+    let first = true
+    return (c: Collection<any>) =>
+      intercepted(c, {
+        find(args, call) {
+          const cursor = (call as unknown as () => any)()
+          if (!first) return cursor
+          first = false
+          const toArray = cursor.toArray.bind(cursor)
+          cursor.toArray = async () => {
+            const docs = await toArray()
+            await between()
+            return docs
+          }
+          return cursor
+        },
+      })
+  }
+
+  it('updateMany applies a non-idempotent modifier exactly once per doc under a concurrent writer', async () => {
+    const singles: Promise<unknown>[] = []
+    const seen = new Map<string, number>()
+    let single!: ReturnType<typeof tracked>
+    let real!: Collection<any>
+    const pick = () => `d${String(Math.floor(Math.random() * 1000)).padStart(4, '0')}`
+    const write = async (id: string) => {
+      await single.updateOne({ _id: id as any }, { $inc: { b: 1 } })
+      const d = await real.findOne({ _id: id as any })
+      seen.set(id, Math.max(seen.get(id) ?? 0, d!._n))
+    }
+    const s = await setup({
+      collection: afterFirstRead(async () => {
+        // Half land between the batch read and its write, half run alongside the write.
+        await Promise.all(Array.from({ length: 25 }, () => write(pick())))
+        for (let i = 0; i < 25; i++) singles.push(write(pick()))
+      }),
+    })
+    real = s.real
+    single = tracked(s.target())
+    await seed(real, 1000)
+    expect(await s.t.updateMany({}, { $inc: { a: 1 } })).toBe(1000)
+    await Promise.all(singles)
+    const docs = await real.find().toArray()
+    expect(docs.filter((d) => d.a !== 1)).toEqual([])
+    expect(docs.reduce((sum, d) => sum + d.b, 0)).toBe(50)
+    // No doc carries a number lower than one a single writer gave it.
+    for (const d of docs) if (seen.has(d._id)) expect(d._n, d._id).toBeGreaterThanOrEqual(seen.get(d._id)!)
+    expect((await s.record())!.pending).toEqual([])
+  }, 60_000)
+
+  it('a batch shares one number', async () => {
+    const { t, real } = await setup()
+    await seed(real, 5)
+    expect(await t.updateMany({}, { $inc: { a: 1 } }, { batch: 2 })).toBe(5)
+    const numbers = (await real.find().sort({ _id: 1 }).toArray()).map((d) => d._n)
+    expect(numbers[0]).toBe(numbers[1])
+    expect(numbers[2]).toBe(numbers[3])
+    expect(new Set(numbers).size).toBe(3)
+    expect(numbers[2]).toBeGreaterThan(numbers[0])
+    expect(numbers[4]).toBeGreaterThan(numbers[2])
+  })
+
+  it('deleteMany logs every trace before any doc of the batch is deleted', async () => {
+    const snapshots: { events: string[]; docs: string[] }[] = []
+    let s!: Awaited<ReturnType<typeof setup>>
+    let mover!: ReturnType<typeof tracked>
+    const look = async () => {
+      snapshots.push({
+        events: (await s.events()).map((e) => `${e.id}:${e.fields.scope}`),
+        docs: (await s.real.find().sort({ _id: 1 }).toArray()).map((d) => String(d._id)),
+      })
+    }
+    const deletes = async (_: unknown[], call: () => Promise<unknown>) => {
+      await look()
+      if (snapshots.length === 1) await mover.updateOne({ _id: 'd0001' as any }, { $set: { scope: 's2' } })
+      return call()
+    }
+    s = await setup({
+      collection: (c) => intercepted(c, { deleteMany: deletes, deleteOne: deletes, bulkWrite: deletes, findOneAndDelete: deletes }),
+    })
+    mover = tracked(s.target())
+    await seed(s.real, 5)
+    expect(await s.t.deleteMany({ owner: 'u1' }, { batch: 3 })).toBe(5)
+    expect(await s.real.countDocuments()).toBe(0)
+    // Before the first batch is written: its three traces, all five docs still there.
+    expect(snapshots[0].events.slice(0, 3).sort()).toEqual(['d0000:s1', 'd0001:s1', 'd0002:s1'])
+    expect(snapshots[0].docs).toHaveLength(5)
+    // d0001 moved to s2 by a later writer before the batch was written: deleted only after its s2 trace.
+    const d1 = (await s.events()).filter((e) => e.id === 'd0001').map((e) => e.fields.scope)
+    expect(d1).toEqual(['s1', 's1', 's2'])
+    const traceS2 = (await s.events()).find((e) => e.id === 'd0001' && e.fields.scope === 's2')!
+    const moved = (await s.events()).filter((e) => e.id === 'd0001' && e.fields.scope === 's1').map((e) => e.n)
+    expect(traceS2.n).toBeGreaterThan(Math.max(...moved))
+    for (const snap of snapshots) {
+      for (const id of ['d0003', 'd0004']) if (!snap.docs.includes(id)) expect(snap.events.some((e) => e.startsWith(id))).toBe(true)
+    }
+    expect((await s.record())!.pending).toEqual([])
+  })
+
+  it('insertMany stamps one number on the batch', async () => {
+    const { t, real, record } = await setup()
+    await t.insertMany([1, 2, 3].map((i) => ({ _id: `i${i}`, owner: 'u1' })))
+    const numbers = (await real.find().toArray()).map((d) => d._n)
+    expect(new Set(numbers).size).toBe(1)
+    expect(numbers[0]).toBeGreaterThan(0)
+    expect((await record())!.seq).toBe(numbers[0])
+  })
+
+  it('bulkWrite: mixed ops, each doc ends with a number not lower than before', async () => {
+    const { t, real } = await setup()
+    await seed(real, 6)
+    // A doc carrying a number far past the numbers record.
+    await real.updateOne({ _id: 'd0002' as any }, { $set: { _n: 1_000_000 } })
+    const before = new Map((await real.find().toArray()).map((d) => [d._id, d._n]))
+    const res = await t.bulkWrite([
+      { insertOne: { document: { _id: 'new', owner: 'u1' } } },
+      { updateOne: { filter: { _id: 'd0000' }, update: { $inc: { a: 1 } } } },
+      { updateMany: { filter: { _id: { $in: ['d0001', 'd0002'] } }, update: { $inc: { a: 1 } } } },
+      { replaceOne: { filter: { _id: 'd0003' }, replacement: { owner: 'u1', a: 7 } } },
+      { deleteOne: { filter: { _id: 'd0004' } } },
+      { deleteMany: { filter: { _id: 'd0005' } } },
+    ])
+    expect(res).toEqual({ insertedCount: 1, matchedCount: 4, modifiedCount: 4, deletedCount: 2, upsertedCount: 0 })
+    const after = await real.find().toArray()
+    expect(after.map((d) => d._id).sort()).toEqual(['d0000', 'd0001', 'd0002', 'd0003', 'new'])
+    for (const d of after) {
+      const id = String(d._id)
+      expect(Number.isInteger(d._n), id).toBe(true)
+      if (before.has(d._id)) expect(d._n, id).toBeGreaterThan(before.get(d._id)!)
+    }
+    expect((await real.findOne({ _id: 'd0002' as any }))!._n).toBeGreaterThan(1_000_000)
+  })
+
+  it('updateMany drops a doc that no longer matches when read again', async () => {
+    let s!: Awaited<ReturnType<typeof setup>>
+    s = await setup({
+      collection: afterFirstRead(() => tracked(s.target()).updateOne({ _id: 'd0001' as any }, { $set: { owner: 'u2' } })),
+    })
+    await seed(s.real, 3)
+    expect(await s.t.updateMany({ owner: 'u1' }, { $inc: { a: 1 } })).toBe(2)
+    expect((await s.doc('d0001'))!.a).toBe(0)
+    expect((await s.doc('d0000'))!.a).toBe(1)
+  })
+
+  it('updateMany gives up with retry after 20 passes; the docs written stay, the number is released', async () => {
+    let passes = 0
+    const { t, real, record } = await setup({
+      collection: (c) =>
+        intercepted(c, {
+          async findOneAndUpdate(args, call) {
+            // d0001 never matches: another writer always got there first.
+            if (JSON.stringify(args[0]).includes('d0001')) {
+              passes++
+              return null
+            }
+            return call()
+          },
+        }),
+    })
+    await seed(real, 3)
+    await expect(t.updateMany({}, { $inc: { a: 1 } })).rejects.toMatchObject({ code: 'retry' })
+    expect(passes).toBe(20)
+    expect((await real.find().sort({ _id: 1 }).toArray()).map((d) => d.a)).toEqual([1, 0, 1])
+    expect((await record())!.pending).toEqual([])
+  })
+
+  it('a failing doc write rejects once every write of the pass has settled', async () => {
+    const boom = new Error('write failed')
+    let inFlight = 0
+    const { t, real, record } = await setup({
+      collection: (c) =>
+        intercepted(c, {
+          async findOneAndUpdate(args, call) {
+            if (JSON.stringify(args[0]).includes('d0000')) throw boom
+            inFlight++
+            try {
+              await new Promise((r) => setTimeout(r, 20))
+              return await call()
+            } finally {
+              inFlight--
+            }
+          },
+        }),
+    })
+    await seed(real, 5)
+    await expect(t.updateMany({}, { $inc: { a: 1 } })).rejects.toBe(boom)
+    expect(inFlight).toBe(0)
+    expect((await record())!.pending).toEqual([])
+    expect((await real.findOne({ _id: 'd0000' as any }))!.a).toBe(0)
+  })
+})

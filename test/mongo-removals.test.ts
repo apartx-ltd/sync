@@ -366,10 +366,10 @@ describe('tracked', () => {
     // A concurrent writer changes b between tracked's read and its delete, so b no longer matches.
     const racing = new Proxy(collection, {
       get(c, key) {
-        if (key !== 'deleteMany') return Reflect.get(c, key)
-        return async (filter: object) => {
+        if (key !== 'bulkWrite') return Reflect.get(c, key)
+        return async (ops: any[], opts: any) => {
           await c.updateOne({ _id: 'b' as any }, { $set: { kind: 'other' } })
-          return c.deleteMany(filter)
+          return c.bulkWrite(ops, opts)
         }
       },
     })
@@ -384,12 +384,12 @@ describe('tracked', () => {
     const seed = (n: number, extra: Record<string, unknown> = { scope: 'p1' }) =>
       Array.from({ length: n }, (_, i) => ({ _id: `d${i}` as any, kind: 'k', ...extra }))
 
-    /** Counts driver calls and records their selectors and result sizes. */
+    /** Counts driver calls and records their first arguments (filter or bulk ops) and result sizes. */
     function counting(collection: any, hook?: (method: string) => Promise<void>) {
-      const calls = { deleteMany: [] as any[], updateMany: [] as any[], find: 0, findSizes: [] as number[], batchSizes: [] as number[] }
+      const calls = { bulkWrite: [] as any[], findOneAndUpdate: [] as any[], find: 0, findSizes: [] as number[], batchSizes: [] as number[] }
       const proxy = new Proxy(collection, {
         get(c, key) {
-          if (key === 'deleteMany' || key === 'updateMany') {
+          if (key === 'bulkWrite' || key === 'findOneAndUpdate') {
             return async (...args: any[]) => {
               await hook?.(key)
               calls[key].push(args[0])
@@ -419,7 +419,8 @@ describe('tracked', () => {
       })
       return { proxy, calls }
     }
-    const idsOf = (selector: any): unknown[] => selector.$and[0]._id.$in
+    /** The `_id`s a bulk of conditional deletes names. */
+    const idsOf = (ops: any[]): unknown[] => ops.map((op) => op.deleteOne.filter.$and[1]._id)
 
     it('deleteMany deletes in batches and logs every doc', async () => {
       const { db, collection, target } = setup()
@@ -429,8 +430,8 @@ describe('tracked', () => {
       expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
       expect(await collection.countDocuments()).toBe(0)
       expect(await log(db)).toHaveLength(5)
-      expect(calls.deleteMany).toHaveLength(3)
-      for (const s of calls.deleteMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      expect(calls.bulkWrite).toHaveLength(3)
+      for (const s of calls.bulkWrite) expect(idsOf(s).length).toBeLessThanOrEqual(2)
       // the cursor fetches one batch at a time; the final check reads at most one batch
       expect(calls.batchSizes).toEqual([2])
       expect(Math.max(...calls.findSizes)).toBeLessThanOrEqual(2)
@@ -477,7 +478,7 @@ describe('tracked', () => {
       await collection.insertMany(seed(4))
       let inserted = false
       const { proxy } = counting(collection, async (method) => {
-        if (method !== 'deleteMany' || inserted) return
+        if (method !== 'bulkWrite' || inserted) return
         inserted = true
         await collection.insertOne({ _id: 'late' as any, kind: 'k', scope: 'p1' })
       })
@@ -494,7 +495,7 @@ describe('tracked', () => {
       expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
       expect(await collection.countDocuments()).toBe(0)
       expect(await log(db)).toHaveLength(0)
-      expect(calls.deleteMany).toHaveLength(2)
+      expect(calls.bulkWrite).toHaveLength(2)
     })
 
     it('deleteMany without removals or without an access field still deletes in batches', async () => {
@@ -505,7 +506,7 @@ describe('tracked', () => {
         expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
         expect(await collection.countDocuments()).toBe(0)
         expect(await db.collection('sync-removals').countDocuments()).toBe(0)
-        expect(calls.deleteMany).toHaveLength(3)
+        expect(calls.bulkWrite).toHaveLength(3)
       }
     })
 
@@ -541,7 +542,9 @@ describe('tracked', () => {
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k].sort()) })
       expect(await w.updateMany({}, { $set: { kind: 'z' } }, { batch: 2 })).toBe(3)
       expect(calls.find).toBe(1)
-      expect(calls.updateMany).toHaveLength(2)
+      // One conditional write per doc, under one number per batch.
+      expect(calls.findOneAndUpdate).toHaveLength(3)
+      expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(2)
       expect(new Set(signals.flat())).toEqual(new Set(['p1', 'p2']))
       expect(await log(db)).toHaveLength(0)
     })
@@ -553,8 +556,8 @@ describe('tracked', () => {
       const signals: string[][] = []
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
       expect(await w.updateMany({}, { $set: { scope: 'p2' } }, { batch: 2 })).toBe(5)
-      expect(calls.updateMany).toHaveLength(3)
-      for (const s of calls.updateMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      expect(calls.findOneAndUpdate).toHaveLength(5)
+      expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(3)
       const entries = await log(db)
       expect(entries).toHaveLength(5)
       expect(entries.every((d) => d.access === 'p1')).toBe(true)

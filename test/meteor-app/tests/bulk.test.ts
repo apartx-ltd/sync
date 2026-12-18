@@ -79,6 +79,27 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     for (const id of ['d0', 'd1', 'd2']) assert.equal((await raw(id))!.n, 1, id)
   })
 
+  it('a non-moving multi update never lowers the number a tracked writer gave a doc meanwhile', async () => {
+    await seed(3)
+    let racer = 0
+    raceAfterFirstRead(async () => {
+      await Notes.updateAsync('d1', { $inc: { n: 10 } })
+      racer = (await raw('d1'))!._n
+    })
+    assert.equal(await Notes.updateAsync({}, { $inc: { n: 1 } }, { multi: true }), 3)
+    const d1 = (await raw('d1'))!
+    assert.equal(d1.n, 11)
+    assert.ok(d1._n > racer, `${d1._n} > ${racer}`)
+    for (const id of ['d0', 'd2']) assert.equal((await raw(id))!.n, 1, id)
+  })
+
+  it('a multi update of one batch shares one number', async () => {
+    await seed(3)
+    assert.equal(await Notes.updateAsync({}, { $set: { title: 't' } }, { multi: true }), 3)
+    const numbers = new Set(await Promise.all(['d0', 'd1', 'd2'].map(async (id) => (await raw(id))!._n)))
+    assert.equal(numbers.size, 1)
+  })
+
   it('a moving multi update logs the batch before writing it; an after-read that fails rethrows', async () => {
     await seed(2)
     beforeRead((k) => {

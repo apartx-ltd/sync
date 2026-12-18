@@ -89,7 +89,11 @@ export interface Tracked {
    * replaced or inserted, else 0. With `upsert`, the `_id` must be a string from the filter's `_id` or the doc's `_id`.
    */
   replaceOne(filter: Filter<Document>, doc: Document, opts?: TrackedReplaceOptions): Promise<number>
-  /** `upsert` is not supported. `collation`, `let` and `hint` apply to the read that selects the docs. */
+  /**
+   * Updates the docs matching the filter when it is read, each once: a doc changed by another writer before its
+   * write is read again and updated if it still matches, else left out. Returns the count updated. `upsert` is not
+   * supported. `collation`, `let` and `hint` apply to the read that selects the docs.
+   */
   updateMany(filter: Filter<Document>, update: UpdateFilter<Document>, opts?: TrackedUpdateManyOptions): Promise<number>
   /**
    * Returns what the driver would return for the same `returnDocument`, `projection`, `sort`, `upsert`. The
@@ -213,6 +217,30 @@ const refuseShape = (opts: object | undefined) => {
   if (o.explain !== undefined && o.explain !== null) throw new Error('explain is not supported: tracking reads what the driver returns')
 }
 
+/**
+ * Runs `fn` on every item, at most `width` at a time, and answers once every started call has settled: a
+ * write must not land after the number it carries is released. After a failure no further item starts; an item
+ * not started has no result (`undefined`).
+ */
+async function settleAll<T, R>(items: T[], width: number, fn: (item: T) => Promise<R>): Promise<(PromiseSettledResult<R> | undefined)[]> {
+  const out: (PromiseSettledResult<R> | undefined)[] = new Array(items.length).fill(undefined)
+  let next = 0
+  let failed = false
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++
+      try {
+        out[i] = { status: 'fulfilled', value: await fn(items[i]) }
+      } catch (reason) {
+        failed = true
+        out[i] = { status: 'rejected', reason }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, worker))
+  return out
+}
+
 /** The `_id`s a failed bulk insert did insert, keyed by the index of the doc; `undefined` when the error says nothing. */
 const insertedBefore = (e: unknown): Record<number, unknown> | undefined => {
   const ids = e !== null && typeof e === 'object' ? (e as { insertedIds?: unknown }).insertedIds : undefined
@@ -286,10 +314,15 @@ const stripPaths = (doc: Document | null, paths: string[]) => {
  *   released whatever happens; a departure logged for a write that then failed is harmless.
  * - An upsert that finds no doc inserts only (it never updates a doc it did not read); a duplicate key from a
  *   doc inserted meanwhile that the filter matches makes it an update.
- * - `deleteMany` works in batches (`batch`, default 1000): it reads the filter through one cursor, holds one
- *   batch in memory, then repeats the read until it is empty to catch docs that started matching meanwhile.
- *   `updateMany` holds the projections of all matching docs, then writes them in chunks of `batch`. A failure
- *   midway leaves the batches already done done; a re-run of `deleteMany` finishes the rest.
+ * - `updateMany` and `deleteMany` work in batches (`batch`, default 1000), one number per batch. A batch's
+ *   departures are all logged before any doc of it is written; then every doc is written on its own condition
+ *   (the number it was read with). The docs whose condition missed are read again and written in another pass,
+ *   so a non-idempotent modifier (`$inc`) applies once per doc; a doc that no longer matches the filter when read
+ *   again is dropped. After 20 passes the call fails with `SyncError('retry')`.
+ * - `deleteMany` reads the filter through one cursor, holds one batch in memory, then repeats the read until it is
+ *   empty to catch docs that started matching meanwhile. `updateMany` holds the projections of all matching docs,
+ *   then writes them batch by batch; docs that start matching meanwhile are not chased. A failure midway leaves the
+ *   batches already done done; a re-run of `deleteMany` finishes the rest.
  * - A batch's ids go in one `$in`: keep `batch` in the thousands; hundreds of thousands hit the 16 MB BSON
  *   document limit.
  */
@@ -363,6 +396,36 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     }
   }
 
+  /**
+   * One batch of a write of many docs under one number. Each pass: `ahead` over the docs, their departures logged
+   * when `leave`, `assertAlive`, then `pass` writes every doc conditionally and answers the docs to write again,
+   * already read again (those whose condition missed and that still match). Up to 20 passes, then
+   * `SyncError('retry')`; the number is released whatever happens.
+   */
+  const batched = async (
+    session: ClientSession | undefined,
+    docs: Document[],
+    leave: boolean,
+    pass: (docs: Document[], ticket: WriteTicket) => Promise<Document[]>,
+  ) => {
+    const ticket = await hooks.begin(session ? { session } : {})
+    try {
+      for (let i = 0; docs.length > 0; i++) {
+        if (i === ATTEMPTS) throw new SyncError('retry', `${collection.collectionName}: the docs changed under ${ATTEMPTS} attempts to write them`)
+        await ticket.ahead(docs as Doc[])
+        if (leave) await hooks.leaving(docs as Doc[], ticket, { session })
+        ticket.assertAlive()
+        docs = await pass(docs, ticket)
+      }
+    } finally {
+      await ticket.release()
+    }
+  }
+
+  /** The docs of `docs` that still match the filter, read again by `_id` (the caller's hint is for the filter alone). */
+  const reread = (filter: Filter<Document>, opts: ReadInput, docs: Document[]) =>
+    collection.find({ $and: [filter, { _id: { $in: docs.map((d) => d._id) } }] }, { ...filterRead({ ...opts, hint: undefined }), projection }).toArray()
+
   const batchSize = (batch = 1000) => {
     if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
     return batch
@@ -373,18 +436,6 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     u !== null && typeof u === 'object' && !Array.isArray(u) && Object.keys(u).length > 0 && Object.keys(u).every((k) => !k.startsWith('$'))
 
   const stamp = (update: UpdateFilter<Document>, t: { n: number }) => hooks.update(update as Record<string, unknown>, t) as UpdateFilter<Document>
-
-  // Reads by `_id` after a write take the session only: the caller's collation or hint is for their filter.
-  const afterWrite = async (before: Document[], matched: number, moves: boolean, session: ClientSession | undefined) => {
-    if (!accessField) return matched
-    if (!moves) {
-      hooks.touched(before as Doc[])
-      return matched
-    }
-    const after = await collection.find({ _id: { $in: before.map((d) => d._id) } }, { projection, session }).toArray()
-    hooks.updated(before as Doc[], after as Doc[])
-    return matched
-  }
 
   const requireUpsertId = (filter: Filter<Document>, id: unknown) => {
     if (typeof (filter as Document)._id !== 'string' && typeof id !== 'string') throw new SyncError('bad_request', UPSERT_ID)
@@ -548,30 +599,44 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       if (opts.upsert) throw new Error('updateMany: upsert is not supported')
       const { batch, upsert: _, hint: __, ...write } = opts
       const size = batchSize(batch)
+      const { session } = opts
       stamp(u, probe)
       const moves = hooks.moves(u as Record<string, unknown>)
-      // One number for the whole call.
-      const ticket = await hooks.begin(opts.session ? { session: opts.session } : {})
-      try {
-        const before = await collection.find(filter, { ...filterRead(opts), projection }).toArray()
-        await ticket.ahead(before as Doc[])
-        if (moves) await hooks.leaving(before as Doc[], ticket, { session: opts.session })
-        const stamped = stamp(u, ticket)
-        let matched = 0
-        for (let i = 0; i < before.length; i += size) {
-          const chunk = before.slice(i, i + size)
-          ticket.assertAlive()
-          // The caller's hint is for their filter; the chunk is found by `_id`.
-          const res = await collection.updateMany({ $and: [{ _id: { $in: chunk.map((d) => d._id) } }, filter] }, stamped, {
-            ...write,
-            ...capped(write, capMs),
-          })
-          matched += await afterWrite(chunk, res.matchedCount, moves, opts.session)
-        }
-        return matched
-      } finally {
-        await ticket.release()
+      // Read once, whole: a doc still matching after its write must not come round again in a later batch.
+      const before = await collection.find(filter, { ...filterRead(opts), projection }).toArray()
+      // Without a session the writes of a pass run side by side; a session takes one operation at a time.
+      const width = session ? 1 : 16
+      let matched = 0
+      for (let i = 0; i < before.length; i += size) {
+        await batched(session, before.slice(i, i + size), moves, async (docs, ticket) => {
+          const stamped = stamp(u, ticket)
+          // One conditional write per doc: its answer says whether this doc was written, so only the missed retry.
+          const results = await settleAll(docs, width, (d) =>
+            collection.findOneAndUpdate(at(filter, d), stamped, {
+              ...docWrite(write, capMs),
+              projection: moves ? projection : { _id: 1 },
+              returnDocument: 'after',
+            }),
+          )
+          const written: Document[] = []
+          const after: Document[] = []
+          const missed: Document[] = []
+          let failure: PromiseRejectedResult | undefined
+          for (const [k, r] of results.entries()) {
+            if (r?.status === 'rejected') failure ??= r
+            else if (r?.value) {
+              written.push(docs[k])
+              after.push(r.value)
+            } else if (r) missed.push(docs[k])
+          }
+          matched += written.length
+          if (moves) hooks.updated(written as Doc[], after as Doc[])
+          else hooks.touched(written as Doc[])
+          if (failure) throw failure.reason
+          return missed.length === 0 ? [] : reread(filter, opts, missed)
+        })
       }
+      return matched
     },
 
     async deleteOne(filter, opts = {}) {
@@ -585,27 +650,34 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       const { session } = opts
       const size = batchSize(batch)
       const read = filterRead(opts)
+      const { collation, ...rest } = write
+      const bulk = { ...defined({ session, comment: rest.comment, writeConcern: rest.writeConcern, let: rest.let }), ...capped(rest, capMs), ordered: false }
       // Deletes one batch under one number, its departures logged first; signals; returns the deleted count.
-      const removeBatch = async (docs: Document[]) => {
-        const ticket = await hooks.begin(session ? { session } : {})
-        try {
-          await ticket.ahead(docs as Doc[])
-          await hooks.leaving(docs as Doc[], ticket, { session })
-          ticket.assertAlive()
-          // The caller's hint is for their filter; the batch is found by `_id`.
-          const res = await collection.deleteMany({ $and: [{ _id: { $in: docs.map((d) => d._id) } }, filter] }, { ...write, ...capped(write, capMs) })
-          const gone =
-            res.deletedCount === docs.length
-              ? docs
-              : await collection.find({ _id: { $in: docs.map((d) => d._id) } }, { projection: { _id: 1 }, session }).toArray().then((alive) => {
-                  const left = new Set(alive.map((d) => String(d._id)))
-                  return docs.filter((d) => !left.has(String(d._id)))
-                })
-          hooks.removed(gone as Doc[])
-          return res.deletedCount
-        } finally {
-          await ticket.release()
-        }
+      const removeBatch = async (first: Document[]) => {
+        let count = 0
+        await batched(session, first, true, async (docs) => {
+          // One delete per doc, conditional on the number read: deletes are idempotent, so the docs still there
+          // after the bulk are the ones whose condition missed.
+          const ops = docs.map((d) => ({ deleteOne: { filter: at(filter, d), ...(collation ? { collation } : {}) } }))
+          let res
+          try {
+            res = await collection.bulkWrite(ops, bulk)
+          } catch (e) {
+            // Some docs went and which is unknown: signal them all.
+            hooks.removed(docs as Doc[])
+            throw e
+          }
+          count += res.deletedCount
+          if (res.deletedCount === docs.length) {
+            hooks.removed(docs as Doc[])
+            return []
+          }
+          const left = await reread(filter, opts, docs)
+          const kept = new Set(left.map((d) => String(d._id)))
+          hooks.removed(docs.filter((d) => !kept.has(String(d._id))) as Doc[])
+          return left
+        })
+        return count
       }
       let deleted = 0
       // One cursor over the filter: an unindexed filter is scanned once, not once per batch.

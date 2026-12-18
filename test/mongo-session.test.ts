@@ -20,6 +20,7 @@ const OPTIONS_AT: Record<string, number> = {
   updateOne: 2,
   findOneAndUpdate: 2,
   findOneAndReplace: 2,
+  bulkWrite: 1,
 }
 
 async function setup() {
@@ -125,7 +126,8 @@ describe('tracked writes in a session', () => {
     } finally {
       await session.endSession()
     }
-    expect(calls.length).toBeGreaterThan(3)
+    // The cursor, three bulk deletes, the final read.
+    expect(calls.map((c) => c.method)).toEqual(['find', 'bulkWrite', 'bulkWrite', 'bulkWrite', 'find'])
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBe(3)
     for (const r of records) expect(r.session).toBe(session)
@@ -154,7 +156,7 @@ describe('tracked writes in a session', () => {
       await session.endSession()
     }
     expect(new Set(calls.map((c) => c.method))).toEqual(
-      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'updateMany', 'findOneAndDelete']),
+      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete']),
     )
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBeGreaterThan(0)
