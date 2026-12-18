@@ -1,5 +1,6 @@
 import type { ClientSession, Collection, Document } from 'mongodb'
 import { describe, expect, it } from 'vitest'
+import { mongoNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type Removals } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
@@ -49,7 +50,16 @@ async function setup() {
     },
   }
   const target: TrackedTarget = {
-    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, now: () => 5_000 },
+    options: {
+      collection,
+      accessField: 'owner',
+      updatedAt: 'updatedAt',
+      membershipFields: ['scope'],
+      removals,
+      numbers: mongoNumbers(db),
+      numberField: '_n',
+      now: () => 5_000,
+    },
   }
   const signals: string[][] = []
   const t = tracked(target, { signal: (k) => signals.push([...k].sort()) })

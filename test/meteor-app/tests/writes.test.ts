@@ -152,7 +152,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
   })
 
-  it('an update whose doc went away between the read and the write leaves no trace', async () => {
+  it('an update whose doc went away between the read and the write signals nothing; its departure is logged first', async () => {
     await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     const find = Notes.find
     ;(Notes as any).find = (...args: any[]) => {
@@ -166,7 +166,8 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     }
     assert.equal(await Notes.updateAsync('a', { $set: { projectId: 'p2' } }), 0)
     assert.deepEqual(events, [])
-    assert.deepEqual(await removals(), [])
+    // Logged before the write that then found no doc: harmless, a read checks the doc again.
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['a', 'p1']])
   })
 
   // Runs `between` once, after the first read of the write and before the write itself.
@@ -185,14 +186,13 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     }
   }
 
-  it('a move made concurrently between the read and the write is re-read: the log carries the current scope', async () => {
+  it('a move made concurrently between the read and the write is re-read: the log carries the current scope too', async () => {
     await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.updateAsync('a', { $set: { projectId: 'p2' } }), 1)
     assert.equal((await raw('a'))!.projectId, 'p2')
-    const logged = await removals()
-    assert.equal(logged.length, 1)
-    assert.equal(logged[0].fields.projectId, 'p3')
+    // The departure from p1 was logged before the write that did not apply; the one from p3 before the one that did.
+    assert.deepEqual((await removals()).map((e) => e.fields.projectId), ['p1', 'p3'])
   })
 
   // Runs `fn(k)` before the package's k-th read (from 1); a throw fails that read.
@@ -244,11 +244,13 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.updateAsync('a', { ownerId: 'u1', projectId: 'p2' }), 1)
     const logged = await removals()
-    assert.equal(logged.length, 1)
-    assert.equal(logged[0].fields.projectId, 'p3')
+    assert.deepEqual(
+      logged.map((e) => e.fields.projectId),
+      [undefined, 'p3'],
+    )
   })
 
-  it('a doc that keeps moving during the write throws after 5 attempts', async () => {
+  it('a doc that keeps moving during the write throws after 20 attempts', async () => {
     await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p0' } as any)
     const find = Notes.find
     let k = 0
@@ -262,9 +264,11 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
       } }
     }
     await assert.rejects(() => Notes.updateAsync('a', { $set: { projectId: 'p2' } }), new RegExp(`${n}.*kept changing`))
-    assert.equal(k, 5)
+    assert.equal(k, 20)
     assert.deepEqual(events, [])
-    assert.deepEqual(await removals(), [])
+    // Each attempt logged the departure from the scope it read, before its write; none applied.
+    assert.equal((await removals()).length, 20)
+    assert.equal((await raw('a'))!.projectId, 'q20')
   })
 
   it('an upsert that changes the selector field inserts a second doc when one matching it appears concurrently', async () => {

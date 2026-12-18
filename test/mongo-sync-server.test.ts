@@ -204,7 +204,7 @@ describe('mongoSyncServer', () => {
     expect(Notes.source.options.accessField).toBe('projectId')
     // The scope is the access field: tracked as such, not also as a membership field.
     expect(Notes.source.options.membershipFields).toEqual([])
-    expect(Notes.hooks.projection).toEqual({ _id: 1, projectId: 1 })
+    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, projectId: 1 })
     Notes.hooks.inserted({ _id: 'n1', projectId: 'p9' })
     expect(signals).toEqual([{ collection: 'notes', keys: ['p9'] }])
     for (const m of ['insertMany', 'replaceOne', 'findOneAndUpdate', 'findOneAndDelete', 'bulkWrite', 'deleteMany', 'updateMany']) {

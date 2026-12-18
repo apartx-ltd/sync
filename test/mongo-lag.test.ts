@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mongoSource } from '../src/server-mongo/mongo-source'
+import { mongoNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked } from '../src/server-mongo/tracked'
 import { createSyncServer, memoryJournal } from '../src/server/index'
@@ -32,6 +33,7 @@ async function setup(name: string, pullLimit?: number) {
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
     removals,
+    numbers: mongoNumbers(db),
     now,
     writes: { allow: () => true },
   })
@@ -166,6 +168,7 @@ describe('mongoSource lag: the volatile read caps the drain ack', () => {
       scope: (s) => ({ scope: s }),
       membershipFields: ['scope'],
       removals,
+      numbers: mongoNumbers(db),
       now,
       writes: { allow: () => true },
     })

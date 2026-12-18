@@ -4,12 +4,15 @@ import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } f
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
+import type { Numbers } from './numbers'
 import type { Removals } from './removals'
 
 /** Time-based removal position of the 0.8 checkpoint; replaced in task 7 by the change-number cursor. */
 interface TimeCursor {
   at: number
   id: string
+  /** The change number of the event at `id`, so a page of the log follows the one before it. */
+  n?: number
 }
 import { tracked, type TrackedTarget } from './tracked'
 
@@ -53,6 +56,10 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
    */
   membershipFields?: string[]
   removals?: Removals
+  /** The change numbers every tracked write of this collection takes. */
+  numbers: Numbers
+  /** The doc field holding the change number of the doc's last write; default `'_n'`. */
+  numberField?: string
   /**
    * How far behind now the checkpoint stays, to catch writes committed late. Default 10000. Must exceed the
    * largest clock skew between app servers plus the longest delay from stamping to commit; it applies to both
@@ -118,7 +125,11 @@ const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 const isRemovalCursor = (v: unknown): v is TimeCursor =>
-  isObject(v) && isTime(v.at) && typeof v.id === 'string' && /^[0-9a-f]{24}$/.test(v.id)
+  isObject(v) &&
+  isTime(v.at) &&
+  typeof v.id === 'string' &&
+  /^[0-9a-f]{24}$/.test(v.id) &&
+  (v.n === undefined || (Number.isInteger(v.n) && (v.n as number) >= 0))
 
 const kindOf = (v: unknown): 'string' | 'number' | 'Date' | null => {
   if (typeof v === 'string') return 'string'
@@ -244,6 +255,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   const lagMs = o.lagMs ?? 10_000
   const now = o.now ?? Date.now
   const { accessField, removedAt, removals } = o
+  const numberField = o.numberField ?? '_n'
   // accessField leads the index; updatedAt and removedAt change on writes that must not move a doc in a snapshot
   const snapshotFields = byAccess
     ? snapshotFieldsOf(o.snapshotIndex, [accessField!, u, ...(removedAt ? [removedAt] : [])])
@@ -438,6 +450,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       updatedAt: u,
       membershipFields: o.membershipFields ?? [],
       removals,
+      numbers: o.numbers,
+      numberField,
       now,
     },
 
@@ -515,15 +529,16 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       let vr = cp?.vr
       if (!hasMore && removals && accessField) {
         const from = vr ?? r
-        // replaced in task 7: every event carries n 0 for now, so the log is ordered by _id alone, and a
-        // position at the end of time (MAX_ID) reads from the start
+        // replaced in task 7: a position at the end of time (MAX_ID) reads the log from the start; within a round
+        // the pages follow each other by (n, id)
         const ev = await removals.read(collection.collectionName, A, {
-          after: from.id === MAX_ID ? null : { n: 0, id: from.id },
+          after: from.id === MAX_ID ? null : { n: from.n ?? 0, id: from.id },
           limit: REMOVALS_PER_PULL,
           ...(narrow ?? {}),
         })
         hasMore = ev.more
-        const next: TimeCursor = ev.more && ev.next ? { at: from.at, id: ev.next.id } : { at, id: ev.next?.id ?? MAX_ID }
+        const next: TimeCursor =
+          ev.more && ev.next ? { at: from.at, id: ev.next.id, n: ev.next.n } : { at, id: ev.next?.id ?? MAX_ID, ...(ev.next ? { n: ev.next.n } : {}) }
         if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
         vr = next
         const sent = new Set(changes.map((c) => c.id))
@@ -569,7 +584,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
 
     return {
-      protectedFields: [...(accessField ? [accessField] : []), u, ...(removedAt ? [removedAt] : [])],
+      protectedFields: [...(accessField ? [accessField] : []), u, numberField, ...(removedAt ? [removedAt] : [])],
 
       async insert(ctx, doc, w) {
         if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {

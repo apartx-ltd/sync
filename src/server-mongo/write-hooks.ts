@@ -1,35 +1,74 @@
-import { isDeepStrictEqual } from 'node:util'
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { TrackedTarget } from './tracked'
 
-/** The rules of `tracked()` as steps an application's own write layer calls around its driver calls. */
+/**
+ * The change number of one write, taken from the collection's numbers by `WriteHooks.begin`. It stays in flight
+ * (readers do not move past it) until `release`, which must run whatever happens: call it in `finally`.
+ */
+export interface WriteTicket {
+  readonly n: number
+  /**
+   * Takes a fresh number when a doc read for this write already carries this one or a higher one (another
+   * writer overtook this one): a doc's number only grows. Docs without a number count as 0.
+   */
+  ahead(docs: Doc[]): Promise<void>
+  /** Throws SyncError('retry') if this process may have been reaped; call right before the doc write. */
+  assertAlive(): void
+  /** Drops the number from the in-flight list. Idempotent. */
+  release(): Promise<void>
+}
+
+/** What `insert`, `update` and `replace` stamp from a ticket: its number. */
+type Stamp = Pick<WriteTicket, 'n'>
+
+/**
+ * The rules of `tracked()` as steps an application's own write layer calls around its driver calls. A write of
+ * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its access
+ * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive()` → the write
+ * filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers' `writeTimeoutMs` →
+ * nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert goes `begin` →
+ * `insert` → `assertAlive` → the driver insert → `release`.
+ */
 export interface WriteHooks {
-  /** Fields an update or delete must read before writing: `_id`, the access field, the membership fields. */
+  /** Fields a write must read before writing: `_id`, the number field, the access field, the membership fields. */
   readonly projection: Record<string, 1>
-  /** The doc to insert, with `updatedAt` stamped (a caller's value is overwritten). Throws `bad_request` on a non-string `_id`. */
-  insert(doc: Doc): Doc
-  /** The modifier with `updatedAt` added to `$set`. Throws on a replacement or pipeline update. */
-  update(modifier: Record<string, unknown>): Record<string, unknown>
-  /** The replacement doc with `updatedAt` stamped (a caller's value is overwritten). Throws on an operator key or an array. */
-  replace(doc: Record<string, unknown>): Record<string, unknown>
+  /** Takes a change number for one write. Never in `session`: the number is taken and released outside it. */
+  begin(o?: { session?: ClientSession }): Promise<WriteTicket>
+  /**
+   * The doc to insert, with `updatedAt` and the number field stamped (a caller's values are overwritten). Throws
+   * `bad_request` on a non-string `_id`.
+   */
+  insert(doc: Doc, t: Stamp): Doc
+  /**
+   * The modifier with `updatedAt` and the number field added to `$set` (and dropped from `$setOnInsert`, where
+   * they would conflict). Throws on a replacement or pipeline update.
+   */
+  update(modifier: Record<string, unknown>, t: Stamp): Record<string, unknown>
+  /** The replacement doc with `updatedAt` and the number field stamped. Throws on an operator key or an array. */
+  replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
+  /** The filter that makes the write conditional: the doc still carries the number it was read with. */
+  unchanged(before: Doc): Record<string, unknown>
   /**
    * Whether the modifier can change the access field or a membership field, or holds an operator this
    * library does not know. `false` means the matched docs cannot leave their access value or scope, so
-   * the re-read after the write can be skipped. Always `false` without an access field.
+   * no departure needs logging. Always `false` without an access field.
    */
   moves(modifier: Record<string, unknown>): boolean
-  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write); no log. */
+  /**
+   * BEFORE the doc write: logs the departure of `before` (projections read for this write) under the ticket's
+   * number. Pass the write's `session` so the log entry joins its transaction. A departure logged for a doc that
+   * in the end did not leave is harmless: reads check the doc again.
+   */
+  leaving(before: Doc[], t: WriteTicket, o?: { session?: ClientSession }): Promise<void>
+  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write). */
   touched(docs: Doc[]): void
   /** After an insert: signals the doc's access key. */
   inserted(doc: Doc): void
-  /**
-   * After an update: `before` and `after` are the projections of the matched docs; logs moves out of an access
-   * key or a membership, signals every key touched. Pass the write's `session` so the log entry joins its transaction.
-   */
-  updated(before: Doc[], after: Doc[], o?: { session?: ClientSession }): Promise<void>
-  /** After a delete: logs removals (in the write's `session`, when given), signals. */
-  removed(docs: Doc[], o?: { session?: ClientSession }): Promise<void>
+  /** After the write: signals the keys of before and after. Logs nothing. */
+  updated(before: Doc[], after: Doc[]): void
+  /** After a delete: signals the keys of the docs. Logs nothing. */
+  removed(docs: Doc[]): void
 }
 
 const KNOWN_OPERATORS = new Set([
@@ -38,8 +77,9 @@ const KNOWN_OPERATORS = new Set([
 ])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
-  const { collection, accessField, updatedAt, membershipFields, removals, now } = target.options
-  const projection: Record<string, 1> = { _id: 1 }
+  const { collection, accessField, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
+  const name = collection.collectionName
+  const projection: Record<string, 1> = { _id: 1, [numberField]: 1 }
   for (const f of [accessField, ...membershipFields]) if (f) projection[f] = 1
 
   const keyOf = (doc: Record<string, unknown> | null | undefined): string | undefined => {
@@ -53,19 +93,13 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     if (keys.length > 0) o.signal(keys)
   }
 
-  type Entry = { id: string; access: string; fields: Record<string, unknown>; logged: string[] }
-  const log = async (entries: Entry[], opts: { session?: ClientSession } = {}) => {
-    // replaced in tasks 3 and 7: the change number comes from the collection's numbers
-    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries, { ...opts, n: 0 })
-  }
-
   /**
    * The log entry of a doc leaving its access value or scope, from its projection before the write. `logged`
    * names every field kept, absent on the doc or not: a field added to membershipFields later is not in it,
    * so a reader matching on that field does not take its absence from `fields` for a null.
    */
   const logged = accessField ? [accessField, ...membershipFields] : []
-  const entryOf = (doc: Doc, access: string): Entry => {
+  const entryOf = (doc: Doc, access: string) => {
     const fields: Record<string, unknown> = {}
     for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
     return { id: String(doc._id), access, fields, logged }
@@ -74,8 +108,45 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   const watched = new Set(logged)
   const reaches = (path: string) => watched.has(path.split('.', 1)[0])
 
+  const numberOf = (doc: Doc) => {
+    const v = doc[numberField]
+    return typeof v === 'number' ? v : 0
+  }
+
   return {
     projection,
+
+    async begin() {
+      // Never in the caller's session: every transaction of the collection would collide on the numbers record.
+      let n = await numbers.take(name)
+      let released = false
+      return {
+        get n() {
+          return n
+        },
+        async ahead(docs) {
+          const top = docs.reduce((m, d) => Math.max(m, numberOf(d)), 0)
+          while (top >= n) {
+            const old = n
+            n = await numbers.take(name)
+            await numbers.release(name, old)
+          }
+        },
+        assertAlive() {
+          numbers.assertAlive()
+        },
+        async release() {
+          if (released) return
+          released = true
+          await numbers.release(name, n)
+        },
+      }
+    },
+
+    unchanged(before) {
+      const v = before[numberField]
+      return { [numberField]: v === undefined ? null : v }
+    },
 
     moves(modifier) {
       if (!accessField) return false
@@ -94,59 +165,52 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       emit(docs)
     },
 
-    insert(doc) {
+    insert(doc, t) {
       if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
-      return { ...doc, [updatedAt]: new Date(now()) }
+      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
     },
 
-    update(modifier) {
+    update(modifier, t) {
       if (Array.isArray(modifier)) throw new Error('operator update required')
       const keys = Object.keys(modifier)
       if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
       const set = modifier.$set as Record<string, unknown> | undefined
-      return { ...modifier, $set: { ...set, [updatedAt]: new Date(now()) } }
+      const stamped: Record<string, unknown> = { ...modifier, $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n } }
+      // The `$set` stamp wins: the same field in `$setOnInsert` is a conflict for the server.
+      const onInsert = modifier.$setOnInsert
+      if (onInsert !== null && typeof onInsert === 'object' && (updatedAt in onInsert || numberField in onInsert)) {
+        const { [updatedAt]: _, [numberField]: __, ...rest } = onInsert as Record<string, unknown>
+        if (Object.keys(rest).length > 0) stamped.$setOnInsert = rest
+        else delete stamped.$setOnInsert
+      }
+      return stamped
     },
 
-    replace(doc) {
+    replace(doc, t) {
       if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
         throw new Error('replacement document required')
       }
-      return { ...doc, [updatedAt]: new Date(now()) }
+      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+    },
+
+    async leaving(before, t, opts = {}) {
+      if (!accessField || !removals) return
+      const entries = before.flatMap((d) => {
+        const access = keyOf(d)
+        return access === undefined ? [] : [entryOf(d, access)]
+      })
+      if (entries.length > 0) await removals.record(name, entries, { n: t.n, ...(opts.session ? { session: opts.session } : {}) })
     },
 
     inserted(doc) {
       emit([doc])
     },
 
-    async updated(before, after, opts) {
-      if (!accessField) return
-      // Keyed by the string form: an ObjectId `_id` differs by reference between the two reads.
-      const byId = new Map(after.map((d) => [String(d._id), d]))
-      const moved: Entry[] = []
-      const touched: Doc[] = []
-      for (const b of before) {
-        const a = byId.get(String(b._id))
-        touched.push(b)
-        if (a) touched.push(a)
-        const access = keyOf(b)
-        if (access === undefined || !a) continue
-        if ([accessField, ...membershipFields].some((f) => !isDeepStrictEqual(b[f], a[f]))) {
-          moved.push(entryOf(b, access))
-        }
-      }
-      await log(moved, opts)
-      emit(touched)
+    updated(before, after) {
+      emit([...before, ...after])
     },
 
-    async removed(docs, opts) {
-      if (!accessField) return
-      await log(
-        docs.flatMap((d) => {
-          const access = keyOf(d)
-          return access === undefined ? [] : [entryOf(d, access)]
-        }),
-        opts,
-      )
+    removed(docs) {
       emit(docs)
     },
   }

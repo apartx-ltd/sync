@@ -18,6 +18,11 @@ export interface Numbers {
   start(): void
   stop(): Promise<void>
   ensureIndexes(): Promise<void>
+  /**
+   * The longest a doc write under one of these numbers may take (`maxTimeMS`): short of the half of `deadAfterMs`
+   * after which `assertAlive` throws, so a write that started alive ends before its number can be reaped.
+   */
+  readonly writeTimeoutMs: number
 }
 
 export interface MongoNumbersOptions {
@@ -170,6 +175,7 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
   }
 
   return {
+    writeTimeoutMs: Math.max(1, Math.floor(deadAfterMs / 4)),
     take,
     async release(collection, n) {
       await records.updateOne({ _id: collection }, { $pull: { pending: { n } } }, MAJORITY)

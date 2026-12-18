@@ -19,6 +19,7 @@ import { createSyncServer, memoryJournal, type Journal, type MutationHandler, ty
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
+import { mongoNumbers } from '../../src/server-mongo/numbers'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
@@ -370,6 +371,8 @@ function mongoBackend(
 ): MongoBackend {
   const raw = db.collection<StoredNote>('notes')
   const log = mongoRemovals(db, { now: () => clock.t })
+  // A run lasts longer than the numbers' liveness window: its heartbeat must run.
+  const numbers = mongoNumbers(db)
   const removals: Removals = {
     ttlDays: log.ttlDays,
     record: (collection, entries, o) => log.record(collection, entries, o),
@@ -394,9 +397,10 @@ function mongoBackend(
       return { scope: s }
     },
     snapshotIndex: { scope: 1, title: 1 },
-    fields: { updatedAt: 0 },
+    fields: { updatedAt: 0, _n: 0 },
     membershipFields: ['scope'],
     removals,
+    numbers,
     now: () => clock.t,
     writes: { allow: () => true },
   })
@@ -410,11 +414,12 @@ function mongoBackend(
       for (const key of source.requiredIndexes()) await raw.createIndex(key)
       await journalCollection.createIndexes(journal.requiredIndexes())
       await log.ensureIndexes()
+      numbers.start()
     },
     async docs() {
       const docs = new Map<string, Note>()
       for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
-        const { updatedAt: _, ...doc } = d
+        const { updatedAt: _, _n: __, ...doc } = d as StoredNote & { _n?: number }
         docs.set(doc._id, doc as Note)
       }
       return docs
@@ -422,18 +427,35 @@ function mongoBackend(
     async put(doc) {
       const { _id, ...rest } = doc
       if (hooked()) {
-        // An application's own write layer: driver calls on `raw`, with the `tracked()` rules as hooks around them.
+        // An application's own write layer: driver calls on `raw`, with the `tracked()` rules as hooks around them:
+        // a number, the doc read, its departure logged first, the write conditional on the number read.
         const hooks = writeHooks(source)
-        const before = await raw.findOne(byId(_id), { projection: hooks.projection })
-        if (!before) {
-          const stamped = hooks.insert(doc)
-          await raw.insertOne(stamped as StoredNote)
-          hooks.inserted(stamped)
-          return
+        const modifier = { $set: rest }
+        const ticket = await hooks.begin()
+        try {
+          for (;;) {
+            const before = await raw.findOne(byId(_id), { projection: hooks.projection })
+            if (!before) {
+              const stamped = hooks.insert(doc, ticket)
+              ticket.assertAlive()
+              await raw.insertOne(stamped as StoredNote)
+              hooks.inserted(stamped)
+              return
+            }
+            await ticket.ahead([before as Note])
+            if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
+            ticket.assertAlive()
+            const after = await raw.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
+              projection: hooks.projection,
+              returnDocument: 'after',
+            })
+            if (!after) continue
+            hooks.updated([before as Note], [after as Note])
+            return
+          }
+        } finally {
+          await ticket.release()
         }
-        const after = await raw.findOneAndUpdate(byId(_id), hooks.update({ $set: rest }), { projection: hooks.projection, returnDocument: 'after' })
-        await hooks.updated([before as Note], after ? [after as Note] : [])
-        return
       }
       // A quarter the plain update-or-insert, the rest equally replace, upsert, findOneAndUpdate, bulkWrite.
       const kind = Math.floor(o.writeRand() * 16)
@@ -481,9 +503,21 @@ function mongoBackend(
     async remove(id) {
       if (hooked()) {
         const hooks = writeHooks(source)
-        const gone = await raw.findOneAndDelete(byId(id), { projection: hooks.projection })
-        if (gone) await hooks.removed([gone as Note])
-        return
+        const ticket = await hooks.begin()
+        try {
+          for (;;) {
+            const before = await raw.findOne(byId(id), { projection: hooks.projection })
+            if (!before) return
+            await ticket.ahead([before as Note])
+            await hooks.leaving([before as Note], ticket)
+            ticket.assertAlive()
+            if ((await raw.deleteOne({ ...byId(id), ...hooks.unchanged(before as Note) })).deletedCount === 0) continue
+            hooks.removed([before as Note])
+            return
+          }
+        } finally {
+          await ticket.release()
+        }
       }
       await tracked(source).deleteOne(byId(id))
     },
@@ -491,6 +525,7 @@ function mongoBackend(
       return null
     },
     async dispose() {
+      await numbers.stop()
       await db.dropDatabase()
     },
   }

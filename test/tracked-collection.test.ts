@@ -1,6 +1,7 @@
 import { Collection } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 import type { Change } from '../src/protocol'
+import { mongoNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
@@ -14,7 +15,16 @@ function setup() {
   const removals = mongoRemovals(db, { now: () => 1_000 })
   const real = db.collection('notes')
   const target: TrackedTarget = {
-    options: { collection: real, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, now: () => 5_000 },
+    options: {
+      collection: real,
+      accessField: 'owner',
+      updatedAt: 'updatedAt',
+      membershipFields: ['scope'],
+      removals,
+      numbers: mongoNumbers(db),
+      numberField: '_n',
+      now: () => 5_000,
+    },
   }
   const signals: string[][] = []
   const signal = (k: string[]) => signals.push([...k].sort())
@@ -40,8 +50,8 @@ describe('Tracked.bulkWrite', () => {
     ])
     expect(res).toEqual({ ...zero, insertedCount: 1, matchedCount: 1, modifiedCount: 1, deletedCount: 1 })
     expect(await real.find({}, { sort: { _id: 1 } }).toArray()).toEqual([
-      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000) },
-      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000) },
+      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000), _n: expect.any(Number) },
+      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000), _n: expect.any(Number) },
     ])
     const ev = await events()
     expect(ev).toHaveLength(2)
@@ -141,7 +151,7 @@ describe('trackedCollection', () => {
       n: 5,
     })
     expect(await c.findOneAndUpdate({ _id: 'nope' }, { $set: { n: 5 } })).toBeNull()
-    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000) })
+    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000), _n: expect.any(Number) })
     expect(await c.findOneAndDelete({ _id: 'c' })).toBeNull()
     expect(await c.deleteOne({ _id: 'b' })).toEqual({ acknowledged: true, deletedCount: 1 })
     expect(await c.deleteMany({ owner: 'u1' })).toEqual({ acknowledged: true, deletedCount: 1 })
@@ -151,7 +161,7 @@ describe('trackedCollection', () => {
       insertedIds: { 0: 'd' },
       upsertedIds: {},
     })
-    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000) })
+    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000), _n: expect.any(Number) })
   })
 
   it('an upserting updateOne reports upsertedId and upsertedCount', async () => {
@@ -232,6 +242,7 @@ describe('trackedCollection', () => {
       access: (ctx) => [ctx.user],
       membershipFields: [],
       removals,
+      numbers: mongoNumbers(db),
       now: () => clock.now,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)

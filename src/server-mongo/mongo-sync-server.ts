@@ -11,6 +11,7 @@ import {
 } from '../server/index'
 import { mongoJournal, type MongoJournalOptions } from './mongo-journal'
 import { mongoSource, type MongoSource, type MongoSourceOptions } from './mongo-source'
+import { mongoNumbers } from './numbers'
 import { mongoRemovals } from './removals'
 import { tracked, type Tracked } from './tracked'
 import { writeHooks, type WriteHooks } from './write-hooks'
@@ -91,6 +92,8 @@ export interface MongoSyncServer<Ctx extends object> {
 export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOptions<Ctx>): MongoSyncServer<Ctx> {
   const { db, now } = options
   const removals = mongoRemovals(db, { ...options.removals, now })
+  // One set of change numbers for every published collection.
+  const numbers = mongoNumbers(db)
   const { collectionName: journalName, ...journalOptions } = options.journal ?? {}
   const journalCollection = db.collection(journalName ?? 'sync-journal')
   const journal = mongoJournal(journalCollection, { now, ...journalOptions })
@@ -141,6 +144,7 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
         ...(membershipFields || scopeMembers.length > 0 ? { membershipFields: [...new Set([...(membershipFields ?? []), ...scopeMembers])] } : {}),
         ...(allow ? { writes: { allow } } : {}),
         removals,
+        numbers,
         ...(now ? { now } : {}),
       })
       sources[name] = source

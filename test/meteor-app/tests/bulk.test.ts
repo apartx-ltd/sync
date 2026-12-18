@@ -79,14 +79,14 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     for (const id of ['d0', 'd1', 'd2']) assert.equal((await raw(id))!.n, 1, id)
   })
 
-  it('a moving multi update whose after-read fails logs the written doc as removed and rethrows', async () => {
+  it('a moving multi update logs the batch before writing it; an after-read that fails rethrows', async () => {
     await seed(2)
     beforeRead((k) => {
       if (k === 2) throw new Error('after-read failed')
     })
     await assert.rejects(() => Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), /after-read failed/)
     assert.equal((await raw('d0'))!.projectId, 'p2')
-    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['d0', 'p1']])
+    assert.deepEqual((await removals()).map((e) => [e.id, e.fields.projectId]), [['d0', 'p1'], ['d1', 'p1']])
   })
 
   it('a moving multi update whose doc is deleted before the after-read logs it as removed', async () => {
@@ -160,14 +160,14 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.deepEqual(events, [])
   })
 
-  it('a moving multi update retries a doc moved concurrently: the log carries its current scope', async () => {
+  it('a moving multi update retries a doc moved concurrently: the log carries its current scope too', async () => {
     await seed(3)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $set: { projectId: 'p2' } }, { multi: true }), 3)
     assert.equal(await Notes.untracked().countDocuments({ projectId: 'p2' }), 3)
     const logged = await removals()
-    assert.equal(logged.length, 3)
-    assert.equal(logged.find((e) => e.id === 'd1').fields.projectId, 'p3')
+    assert.equal(logged.length, 4)
+    assert.deepEqual(logged.filter((e) => e.id === 'd1').map((e) => e.fields.projectId), ['p1', 'p3'])
   })
 
   it('a moving multi update with $inc never writes a doc twice', async () => {
@@ -196,9 +196,9 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
       assert.equal(doc!.n, 1, id)
       assert.equal(doc!.projectId, 'p2', id)
     }
-    // The racer logs d1 leaving p1; this update logs it leaving p3, the scope it really left.
+    // The racer logs d1 leaving p1; this update logs it leaving p1 for the batch, then p3, the scope it really left.
     const d1 = (await removals()).filter((e) => e.id === 'd1').map((e) => e.fields.projectId).sort()
-    assert.deepEqual(d1, ['p1', 'p3'])
+    assert.deepEqual(d1, ['p1', 'p1', 'p3'])
   })
 
   it('removeAsync goes on when a whole batch left the selector through an untracked field', async () => {
@@ -210,7 +210,8 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.equal(await Notes.removeAsync({ title: { $exists: false } }), 1)
     assert.equal(await raw('late'), null)
     assert.equal(await Notes.untracked().countDocuments({}), 2)
-    assert.deepEqual((await removals()).map((e) => e.id), ['late'])
+    // d0 and d1 were logged before the removal that no longer matched them: harmless.
+    assert.deepEqual((await removals()).map((e) => e.id), ['d0', 'd1', 'late'])
   })
 
   it('a doc that leaves the selector before the retry is dropped', async () => {
@@ -218,10 +219,11 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3', ownerId: 'u2' } }))
     assert.equal(await Notes.updateAsync({ ownerId: 'u1' }, { $set: { projectId: 'p2' } }, { multi: true }), 1)
     assert.equal((await raw('d1'))!.projectId, 'p3')
-    assert.equal((await removals()).length, 1)
+    // The batch was logged before its writes, d1 included.
+    assert.equal((await removals()).length, 2)
   })
 
-  it('a doc that keeps moving during a multi update throws after 5 attempts', async () => {
+  it('a doc that keeps moving during a multi update throws after 20 attempts', async () => {
     await seed(2)
     const find = Notes.find
     let k = 0
@@ -238,7 +240,8 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     }
     await assert.rejects(() => Notes.updateAsync({}, { $set: { projectId: 'p2' } }, { multi: true }), new RegExp(`${n}.*kept changing`))
     assert.equal((await raw('d0'))!.projectId, 'p2')
-    assert.equal((await removals()).length, 1)
+    // The batch (d0, d1), then d1 again before each of its 19 retries.
+    assert.equal((await removals()).length, 21)
   })
 
   it('removeAsync by selector logs every removed doc across batches', async () => {
@@ -264,13 +267,13 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.deepEqual(events, [])
   })
 
-  it('removeAsync of a doc moved concurrently logs its current scope', async () => {
+  it('removeAsync of a doc moved concurrently logs its current scope too', async () => {
     await seed(2)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'd1' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.removeAsync({}), 2)
     const logged = await removals()
-    assert.equal(logged.length, 2)
-    assert.equal(logged.find((e) => e.id === 'd1').fields.projectId, 'p3')
+    assert.equal(logged.length, 3)
+    assert.deepEqual(logged.filter((e) => e.id === 'd1').map((e) => e.fields.projectId), ['p1', 'p3'])
   })
 
   it('removeAsync on an unpublished collection throws', async () => {

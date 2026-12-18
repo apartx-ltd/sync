@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { mongoNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type RemovalCursor } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongo } from './support/mongo'
@@ -17,6 +18,8 @@ function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 })
       updatedAt: 'updatedAt',
       membershipFields: ['archived'],
       removals,
+      numbers: mongoNumbers(db),
+      numberField: '_n',
       now: () => t.now,
       ...over,
     },
@@ -354,7 +357,7 @@ describe('tracked', () => {
     expect(await w.updateOne({ _id: 'nope' as any }, { $set: { title: 'z' } })).toBe(0)
   })
 
-  it('deleteMany logs only the docs actually deleted when one changed concurrently', async () => {
+  it('deleteMany logs the batch before deleting it: a doc changed meanwhile is logged, not deleted', async () => {
     const { db, collection, target } = setup()
     await collection.insertMany([
       { _id: 'a' as any, scope: 'p1', kind: 'k' },
@@ -372,7 +375,8 @@ describe('tracked', () => {
     })
     const w = tracked({ options: { ...target.options, collection: racing } })
     expect(await w.deleteMany({ kind: 'k' })).toBe(1)
-    expect((await log(db)).map((d) => d.id)).toEqual(['a'])
+    // The departure of b is logged although b stayed: harmless, a read checks the doc again.
+    expect((await log(db)).map((d) => d.id)).toEqual(['a', 'b'])
     expect((await collection.find().toArray()).map((d) => d._id)).toEqual(['b'])
   })
 
@@ -452,7 +456,7 @@ describe('tracked', () => {
       expect(calls).toEqual([['p1'], ['p1'], ['p1']])
     })
 
-    it('deleteMany rejects when logging a batch fails; a re-run finishes', async () => {
+    it('deleteMany rejects when logging a batch fails, before deleting it; a re-run finishes', async () => {
       const { db, collection, target, removals } = setup()
       await collection.insertMany(seed(5))
       let n = 0
@@ -462,9 +466,9 @@ describe('tracked', () => {
       } } as typeof removals
       const w = tracked({ options: { ...target.options, removals: failing } })
       await expect(w.deleteMany({ kind: 'k' }, { batch: 2 })).rejects.toThrow('log down')
-      expect(await collection.countDocuments()).toBe(1)
+      expect(await collection.countDocuments()).toBe(3)
       expect(await log(db)).toHaveLength(2)
-      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(1)
+      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
       expect(await collection.countDocuments()).toBe(0)
     })
 
@@ -505,14 +509,14 @@ describe('tracked', () => {
       }
     })
 
-    it('updateOne skips the second read when the modifier cannot move the doc', async () => {
+    it('updateOne reads once and logs nothing when the modifier cannot move the doc', async () => {
       const { db, collection, target } = setup()
       await collection.insertMany(seed(1, { scope: 'u1' }))
       const { proxy, calls } = counting(collection)
       const signals: string[][] = []
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
       expect(await w.updateOne({ _id: 'd0' as any }, { $set: { kind: 'z' } })).toBe(1)
-      expect(calls.find).toBe(0)
+      expect(calls.find).toBe(1)
       expect(signals).toEqual([['u1']])
       expect(await log(db)).toHaveLength(0)
     })
@@ -575,14 +579,22 @@ describe('tracked', () => {
     })
   })
 
-  it('detects a change of a Date-valued membership field, not an equal new Date', async () => {
+  it('a replacement detects a change of a Date-valued membership field, not an equal new Date', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
     await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
     const w = tracked(target)
-    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
+    await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(1_000), title: 'x' })
     expect(await log(db)).toHaveLength(0)
-    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(2_000) } })
+    await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(2_000) })
+    expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+  })
+
+  it('an update naming a membership field logs the departure before the write, changed value or not', async () => {
+    const t = { now: 5_000 }
+    const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    await tracked(target).updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
     expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
   })
 
@@ -596,7 +608,8 @@ describe('tracked', () => {
     const w = tracked(target)
     expect(await w.updateMany({ kind: 'k' }, { $set: { archived: true } })).toBe(2)
     const entries = await log(db)
-    expect(entries.map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+    // Logged before the write for every doc the modifier may move; b, already archived, does not leave: harmless.
+    expect(entries.map((d) => [d.id, d.access])).toEqual([['a', 'p1'], ['b', 'p2']])
     expect((await collection.findOne({ _id: 'c' as any }))?.updatedAt).toBeUndefined()
     expect((await collection.findOne({ _id: 'b' as any }))?.updatedAt).toBeInstanceOf(Date)
   })

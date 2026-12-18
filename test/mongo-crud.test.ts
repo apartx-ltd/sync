@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MongoServerError } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { mongoNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { createSync } from './support/create-sync'
@@ -36,6 +37,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     scope: (s) => (s === 's1' || s === 's2' ? { scope: s } : throwInvalidScope()),
     membershipFields: ['scope'],
     removals,
+    numbers: mongoNumbers(db),
     now: () => clock.now,
     writes: { allow },
     ...over,
@@ -88,7 +90,7 @@ describe('mongoSource CRUD', () => {
     await sync.push()
     expect(await sync.rejected.list()).toEqual([])
     const stored = await collection.find({}).toArray()
-    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now) }])
+    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number) }])
     expect(signals).toContainEqual({ collection: 'notes', keys: ['u1'] })
     settle()
     await sync.pull()
