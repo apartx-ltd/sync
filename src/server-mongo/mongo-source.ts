@@ -817,8 +817,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         if (await collection.findOne({ _id: doc._id } as Query, { projection: { _id: 1 } })) return exists()
         if (accessField && !(await accessOf(ctx)).includes(doc[accessField] as string)) throw forbidden('insert')
         if (!(await allow(ctx, 'insert', doc))) throw forbidden('insert')
+        // The number field is stamped over; a client's `_n` (the wire name) is dropped when it is another field.
+        const { _n: _, ...rest } = doc
         try {
-          await writer(w?.signal).insertOne(doc)
+          await writer(w?.signal).insertOne(numberField === '_n' ? doc : rest)
         } catch (e) {
           // Inserted meanwhile by someone else: answered as if it had been there before.
           if ((e as { code?: unknown }).code === 11000) return exists()

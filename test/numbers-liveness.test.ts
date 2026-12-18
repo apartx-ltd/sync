@@ -270,6 +270,27 @@ describe('writes of many documents', () => {
   })
 })
 
+describe('a custom number field', () => {
+  it("a CRUD write never stores a client's _n", async () => {
+    const db = freshDb()
+    const raw = db.collection('notes')
+    await db.createCollection('notes')
+    const source = mongoSource<{ user: string }, Doc>({
+      collection: raw,
+      accessField: 'owner',
+      access: (c) => [c.user],
+      numbers: steppableNumbers(db),
+      numberField: 'seq',
+      writes: { allow: () => true },
+    })
+    expect(source.write!.protectedFields).toEqual(expect.arrayContaining(['seq', '_n']))
+    await source.write!.insert({ user: 'u1' }, { _id: 'a', owner: 'u1', _n: 999 } as Doc)
+    const stored = (await raw.findOne({ _id: 'a' as any }))!
+    expect(stored._n).toBeUndefined()
+    expect(stored.seq).toBeGreaterThan(0)
+  })
+})
+
 describe('a lost numbers record', () => {
   it('the first number taken is above every number the docs of the collection carry', async () => {
     const db = freshDb()
