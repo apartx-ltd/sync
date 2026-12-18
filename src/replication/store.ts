@@ -1,6 +1,6 @@
 import Dexie from 'dexie'
 import type { CollectionDef } from '../define'
-import type { Doc, StreamKey, StreamResponse } from '../protocol'
+import type { DigestId, Doc, StreamKey, StreamResponse } from '../protocol'
 import { withTruth, type WriteDeps } from '../write/overlay'
 
 export type StreamState = StreamKey & {
@@ -374,6 +374,40 @@ function warnArrayIndexedFields(def: CollectionDef | undefined, doc: Doc): void 
   }
 }
 
+/** A change number: finite, numeric. A doc or row without one applies and is compared as before numbers. */
+const numberOf = (doc: Doc | undefined | null): number | undefined => {
+  const n = doc?._n
+  return typeof n === 'number' && Number.isFinite(n) ? n : undefined
+}
+
+/**
+ * Whether `doc` is an older version than `than` (rules 7 and 14: a row never goes back): both carry a change
+ * number and the doc's is lower. A doc of an equal or higher number, or one side without a number, replaces.
+ */
+function older(doc: Doc, than: Doc): boolean {
+  const n = numberOf(doc)
+  const m = numberOf(than)
+  return n !== undefined && m !== undefined && n < m
+}
+
+/**
+ * The stream's members as reconciliation digests them: each id with the change number of its server version
+ * (the `_base` copy when a queued mutation edited the row, else the row), a plain id when that has none.
+ */
+export async function memberDigestIds(db: Dexie, key: StreamKey): Promise<DigestId[]> {
+  const tables = db.tables.some((t) => t.name === key.collection) ? [key.collection, '_members', '_base'] : ['_members', '_base']
+  return db.transaction('r', tables, async () => {
+    const ids = await memberIds(db, key)
+    if (!tables.includes(key.collection)) return ids
+    const rows = (await db.table(key.collection).bulkGet(ids)) as (Doc | undefined)[]
+    const base = (await db.table('_base').bulkGet(ids.map((id) => [key.collection, id]))) as ({ doc: Doc | null } | undefined)[]
+    return ids.map((id, i) => {
+      const n = numberOf(base[i] ? base[i]!.doc : rows[i])
+      return n === undefined ? id : { id, n }
+    })
+  })
+}
+
 export async function applyResponse(
   db: Dexie,
   entries: { key: StreamKey; response: StreamResponse; gen: number }[],
@@ -415,7 +449,7 @@ export async function applyResponse(
       const seen = upserted.get(row.key) ?? new Set<string>()
       upserted.set(row.key, seen)
       const def = defs.find((d) => d.name === key.collection)
-      const docs: Doc[] = []
+      const docs = new Map<string, Doc>()
       for (const change of response.changes) {
         if (!('doc' in change)) continue
         if (change.id !== change.doc._id) {
@@ -423,13 +457,15 @@ export async function applyResponse(
           continue
         }
         warnArrayIndexedFields(def, change.doc)
-        docs.push(change.doc)
+        const earlier = docs.get(change.doc._id)
+        if (!earlier || !older(change.doc, earlier)) docs.set(change.doc._id, change.doc)
         seen.add(change.doc._id)
       }
-      await db.table(key.collection).bulkPut(docs)
-      // A fresh membership row: an upsert by the stream lifts any doubt on it.
+      const stored = (await db.table(key.collection).bulkGet([...docs.keys()])) as (Doc | undefined)[]
+      await db.table(key.collection).bulkPut([...docs.values()].filter((d, i) => !stored[i] || !older(d, stored[i]!)))
+      // A fresh membership row, whether the row was replaced or not: an upsert by the stream lifts any doubt on it.
       const ack = clock.ackedThrough === undefined ? {} : { ack: clock.ackedThrough }
-      await db.table('_members').bulkPut(docs.map((d) => ({ collection: key.collection, scope: memberScope(key), id: d._id, gen: row.gen, ...ack })))
+      await db.table('_members').bulkPut([...docs.keys()].map((id) => ({ collection: key.collection, scope: memberScope(key), id, gen: row.gen, ...ack })))
     }
 
     for (const { key, response } of active) {

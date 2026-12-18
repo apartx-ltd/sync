@@ -21,11 +21,20 @@ export type StreamResponse = {
 }
 export type PullResponse = { ackedThrough: number; streams: StreamResponse[] }
 export type BucketDigest = { count: number; hash: string }
-export type DigestRequest = Hello & StreamKey & { want: 'total' | 'buckets' | { ids: string[] } }
+/**
+ * One doc in a digest: its id, with the change number of its last write when the source has numbers. The
+ * device lists its own rows the same way, with each row's `_n`.
+ */
+export type DigestId = string | { id: string; n: number }
+/**
+ * `token`: the stream's stored checkpoint, opaque to the client. The source reads its consistency token from it,
+ * so the id list is never older than what the stream already read (an id the device holds is not missing from it).
+ */
+export type DigestRequest = Hello & StreamKey & { want: 'total' | 'buckets' | { ids: string[] }; token?: unknown }
 export type DigestResponse = {
   total: BucketDigest
   buckets?: Record<string, BucketDigest>
-  ids?: Record<string, string[]>
+  ids?: Record<string, DigestId[]>
 }
 export type Signal = { collection?: string }
 

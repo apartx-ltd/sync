@@ -298,12 +298,6 @@ type Backend = {
   dispose(): Promise<void>
 }
 
-/** The memory source stamps `_n`; the model knows nothing of it. */
-function withoutN(doc: Note): Note {
-  const { _n, ...rest } = doc as Note & { _n?: number }
-  return rest as Note
-}
-
 function memoryBackend(clock: { t: number }): Backend {
   const source = memorySource<Ctx, Note>({
     visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
@@ -319,9 +313,7 @@ function memoryBackend(clock: { t: number }): Backend {
     async docs() {
       const r = await source.pull(god, { scope: null, checkpoint: null, limit: 1e9 })
       const docs = new Map<string, Note>()
-      for (const c of r.changes) if ('doc' in c) {
-          docs.set(c.id, withoutN(c.doc as Note))
-        }
+      for (const c of r.changes) if ('doc' in c) docs.set(c.id, c.doc as Note)
       return docs
     },
     async put(doc) {
@@ -408,6 +400,7 @@ function mongoBackend(
       return { scope: s }
     },
     snapshotIndex: { scope: 1, title: 1 },
+    // `_n` left out by `fields` still reaches the clients: rows apply by it.
     fields: { updatedAt: 0, _n: 0 },
     membershipFields: ['scope'],
     removals,
@@ -429,8 +422,9 @@ function mongoBackend(
     },
     async docs() {
       const docs = new Map<string, Note>()
+      // As the clients get them: without `updatedAt` (left out by `fields`), with `_n`.
       for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
-        const { updatedAt: _, _n: __, ...doc } = d as StoredNote & { _n?: number }
+        const { updatedAt: _, ...doc } = d as StoredNote
         docs.set(doc._id, doc as Note)
       }
       return docs
@@ -697,9 +691,10 @@ class Simulation {
   }
 
   /** A server write the clients learn about by pulling. */
+  /** The version recorded is the doc as stored, with the `_n` the write took. */
   async serverPut(doc: Note): Promise<void> {
     await this.backend.put(doc)
-    this.recordVersion(doc._id, doc)
+    this.recordVersion(doc._id, (await this.serverDocs()).get(doc._id) ?? null)
   }
 
   async serverRemove(id: string): Promise<void> {
@@ -1145,12 +1140,12 @@ class Simulation {
     const db = client.inspector!
     return db.transaction('r', db.tables, async () => {
       const table = new Map<string, Note>()
-      for (const d of (await db.table('notes').toArray()) as Note[]) table.set(d._id, withoutN(d))
+      for (const d of (await db.table('notes').toArray()) as Note[]) table.set(d._id, d)
       const meta = new Map<string, unknown>()
       for (const m of await db.table('_meta').toArray()) meta.set(m.key, m.value)
       return {
         table,
-        base: (await db.table('_base').toArray()).map((b) => (b.doc ? { ...b, doc: withoutN(b.doc) } : b)),
+        base: await db.table('_base').toArray(),
         outbox: await db.table('_outbox').toArray(),
         rejected: await db.table('_rejected').toArray(),
         members: await db.table('_members').toArray(),
@@ -1199,6 +1194,7 @@ class Simulation {
    */
   async checkStep(): Promise<void> {
     if (this.pendingViolation) throw this.pendingViolation
+    const server = await this.serverDocs()
     for (const client of this.clients) {
       const before = client.last
       const s = await this.snapshot(client)
@@ -1226,6 +1222,7 @@ class Simulation {
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
+      this.checkN1(client, s, server)
       this.checkO1(client, s)
       await this.checkView(client, s)
     }
@@ -1261,7 +1258,7 @@ class Simulation {
   async checkView(client: Client, s: Snapshot): Promise<void> {
     const table = canon([...s.table.values()].sort((a, b) => (a._id < b._id ? -1 : 1)))
     for (const tab of this.openTabs(client).filter((t) => t.ready)) {
-      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()).map((d) => withoutN(d as Note))
+      const docs = await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()
       if (canon(docs) !== table) throw new Violation(`V1 ${tab.label}: find() shows ${canon(docs)}, the table holds ${table}`)
     }
   }
@@ -1278,6 +1275,24 @@ class Simulation {
       `  meta acked: ${String(s.meta.get('acked'))}`,
       `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
     ].join('\n')
+  }
+
+  /**
+   * N1 (rules 7 and 14): a row never runs ahead of the server. The server version a client holds of a doc (the
+   * `_base` copy, else the row) carries a number no larger than the server doc's now; numbers only grow, so a
+   * larger one would be a version the server never had, or a row that went back and forth. That an up-to-date
+   * row carries exactly the server's `_n` is Q2, which compares whole docs, `_n` included.
+   */
+  checkN1(client: Client, s: Snapshot, server: Map<string, Note>): void {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const numberOf = (d: Note | null | undefined) => (d as { _n?: unknown } | null | undefined)?._n
+    for (const id of new Set([...s.table.keys(), ...baseOf.keys()])) {
+      const held = numberOf(baseOf.has(id) ? baseOf.get(id) : s.table.get(id))
+      const now = numberOf(server.get(id))
+      if (typeof held !== 'number' || typeof now !== 'number') continue
+      this.count('n1Checked')
+      if (held > now) throw new Violation(`N1 ${client.name}: doc ${id} is held at _n ${held}, the server has ${now}\n  server: ${canon(server.get(id))}`)
+    }
   }
 
   /**
@@ -2182,8 +2197,14 @@ class Simulation {
       }
     }
     const ids = new Set([...model.keys(), ...server.keys()])
+    // The log replays effects, not numbers: only the server hands out `_n`, so content is compared without it.
+    const content = (d: Note | undefined) => {
+      if (!d) return null
+      const { _n: _, ...rest } = d as Note & { _n?: number }
+      return rest
+    }
     for (const id of [...ids].sort()) {
-      if (canon(model.get(id) ?? null) !== canon(server.get(id) ?? null)) {
+      if (canon(content(model.get(id))) !== canon(content(server.get(id)))) {
         throw new Violation(`Q5: doc ${id} on the server is ${canon(server.get(id) ?? null)}, the model says ${canon(model.get(id) ?? null)}`)
       }
     }

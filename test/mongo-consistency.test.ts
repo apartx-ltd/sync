@@ -4,7 +4,9 @@ import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { tracked } from '../src/server-mongo/tracked'
-import { SyncError } from '../src/protocol'
+import { PROTOCOL, SyncError } from '../src/protocol'
+import { bucketOf } from '../src/digest'
+import { createSyncServer } from '../src/server/index'
 import { useMongo, useMongoStandalone } from './support/mongo'
 
 type Ctx = { user: string }
@@ -161,6 +163,72 @@ describe('mongoSource reads in a causally consistent majority session', () => {
     const c = tokenOf(r1.checkpoint)
     const ahead = { ...(r1.checkpoint as object), c: { t: c.t + 86400, i: 1 } }
     const e = await source.pull({ user: 'u' }, { scope: null, checkpoint: ahead, limit: 10 }).catch((x: unknown) => x)
+    expect(e).toBeInstanceOf(SyncError)
+    expect((e as SyncError).code).toBe('retry')
+  })
+
+  it('ids() lists id and number, reading in a majority session advanced to the checkpoint token', async () => {
+    const base = freshDb()
+    const { db, commands } = await monitored(base)
+    const { source, w, collection } = await setup(db)
+    await w.insertOne({ _id: 'a', owner: 'u' })
+    await w.insertOne({ _id: 'b', owner: 'u' })
+    const r1 = await source.pull({ user: 'u' }, { scope: null, checkpoint: null, limit: 10 })
+    const mark = new Timestamp(tokenOf(r1.checkpoint))
+
+    commands.length = 0
+    const listed: unknown[] = []
+    for await (const item of source.ids({ user: 'u' }, { scope: null, checkpoint: r1.checkpoint })) listed.push(item)
+    const finds = reads(commands)
+    const stored = await collection.find({}, { projection: { _n: 1 } }).sort({ _id: 1 }).toArray()
+    expect(listed).toEqual(stored.map((d) => ({ id: d._id, n: d._n })))
+    expect(finds.length).toBeGreaterThan(0)
+    for (const cmd of finds) {
+      expect(cmd.lsid).toBeDefined()
+      expect(cmd.readConcern?.level).toBe('majority')
+      // A device keeps a doc it holds: the read is never older than the stream's last pull, even on a new primary.
+      const after = cmd.readConcern?.afterClusterTime as Timestamp
+      expect(after).toBeInstanceOf(Timestamp)
+      expect(after.lessThan(mark)).toBe(false)
+    }
+  })
+
+  it('the server digest hands the request token to ids()', async () => {
+    const base = freshDb()
+    const { db, commands } = await monitored(base)
+    const { source, w } = await setup(db)
+    await w.insertOne({ _id: 'a', owner: 'u' })
+    const r1 = await source.pull({ user: 'u' }, { scope: null, checkpoint: null, limit: 10 })
+    const server = createSyncServer<Ctx>({ identify: (c) => c.user, sources: { notes: source } })
+    commands.length = 0
+    const res = await server.digest({ user: 'u' }, { v: PROTOCOL, collection: 'notes', scope: null, want: { ids: [bucketOf('a')] }, token: r1.checkpoint })
+    expect(res.ids).toEqual({ [bucketOf('a')]: [{ id: 'a', n: expect.any(Number) }] })
+    const mark = new Timestamp(tokenOf(r1.checkpoint))
+    const finds = reads(commands).filter((cmd) => cmd.find === 'notes')
+    expect(finds.length).toBe(1)
+    expect((finds[0].readConcern?.afterClusterTime as Timestamp).lessThan(mark)).toBe(false)
+  })
+
+  it('ids() without a token still reads by majority in a session; a token ahead of the node becomes retry', async () => {
+    const base = freshDb()
+    const { db, commands } = await monitored(base)
+    const { source, w } = await setup(db)
+    await w.insertOne({ _id: 'a', owner: 'u' })
+    const r1 = await source.pull({ user: 'u' }, { scope: null, checkpoint: null, limit: 10 })
+    commands.length = 0
+    const plain: unknown[] = []
+    for await (const item of source.ids({ user: 'u' }, { scope: null, checkpoint: 'not a checkpoint' })) plain.push(item)
+    expect(plain).toEqual([{ id: 'a', n: expect.any(Number) }])
+    for (const cmd of reads(commands)) {
+      expect(cmd.lsid).toBeDefined()
+      expect(cmd.readConcern?.level).toBe('majority')
+    }
+    const c = tokenOf(r1.checkpoint)
+    const ahead = { ...(r1.checkpoint as object), c: { t: c.t + 86400, i: 1 } }
+    const drain = async () => {
+      for await (const _ of source.ids({ user: 'u' }, { scope: null, checkpoint: ahead })) void _
+    }
+    const e = await drain().catch((x: unknown) => x)
     expect(e).toBeInstanceOf(SyncError)
     expect((e as SyncError).code).toBe('retry')
   })

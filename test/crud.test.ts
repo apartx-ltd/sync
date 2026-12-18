@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { defineCollection } from '../src/define'
 import { createSync } from './support/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
-import { SyncRejected, type PushRequest } from '../src/protocol'
+import { SyncRejected, type DigestId, type PushRequest } from '../src/protocol'
 import { memoryJournal } from '../src/server/index'
 import { createSyncServer, type Bare } from './support/server'
 import { memorySource } from '../src/server/memory-source'
@@ -189,9 +189,10 @@ describe('client CRUD', () => {
   })
 })
 
-async function toArray(it: AsyncIterable<string>): Promise<string[]> {
+/** The ids a source lists, without their numbers. */
+async function toArray(it: AsyncIterable<DigestId>): Promise<string[]> {
   const out: string[] = []
-  for await (const x of it) out.push(x)
+  for await (const x of it) out.push(typeof x === 'string' ? x : x.id)
   return out
 }
 

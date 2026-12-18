@@ -162,7 +162,7 @@ describe('mongoSource', () => {
     // the incremental phase starts at the snapshot's t0, after b's last write: b is not re-read
     expect(deleted(next.changes)).toEqual(['a'])
     expect(live(next.changes)).toEqual([])
-    const visible: string[] = []
+    const visible: unknown[] = []
     for await (const id of source.ids(ctx, { scope: 's1' })) visible.push(id)
     expect(visible).toEqual([])
   })
@@ -205,7 +205,8 @@ describe('mongoSource', () => {
     await inclusion.put({ ...note('a', 7), secret: 's' })
     inclusion.settle()
     const res = await pull(inclusion.source, null)
-    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 7 } }])
+    // `_n` reaches the device whatever the projection: rows apply by it and reconciliation compares it.
+    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 7, _n: expect.any(Number) } }])
     expect((await pull(inclusion.source, res.checkpoint)).changes).toEqual([])
 
     const exclusion = await setup({ fields: { secret: 0, updatedAt: 0 } })
@@ -214,6 +215,21 @@ describe('mongoSource', () => {
     const ex = await pull(exclusion.source, null)
     expect(ex.changes).toEqual([{ id: 'a', doc: { _id: 'a', owner: 'u1', scope: 's1', n: 7, _n: expect.any(Number) } }])
     expect((await pull(exclusion.source, ex.checkpoint)).changes).toEqual([])
+  })
+
+  it('a number kept in another field reaches the device as _n, and ids() lists it', async () => {
+    const { source, put, settle, collection } = await setup({ numberField: 'ver', fields: { ver: 0 } })
+    await put(note('a', 1))
+    await put(note('a', 2))
+    settle()
+    const stored = (await collection.findOne({ _id: 'a' as any }))!
+    expect(stored.ver).toBeTypeOf('number')
+    expect(stored._n).toBeUndefined()
+    const res = await pull(source, null)
+    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', owner: 'u1', scope: 's1', n: 2, updatedAt: expect.any(Date), _n: stored.ver } }])
+    const listed: unknown[] = []
+    for await (const item of source.ids({ user: 'u1' }, { scope: 's1' })) listed.push(item)
+    expect(listed).toEqual([{ id: 'a', n: stored.ver }])
   })
 
   it('calls access() once per request across several streams, again on the next request with the same ctx', async () => {
@@ -576,7 +592,7 @@ describe('mongoSource', () => {
     await put(note('a', 3))
     settle()
     const first = await pull(source, null)
-    expect(first.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 3 } }])
+    expect(first.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 3, _n: expect.any(Number) } }])
     await w.updateOne({ _id: 'a' as any }, { $set: { removedAt: new Date() } })
     settle()
     expect((await pull(source, first.checkpoint)).changes).toEqual([{ id: 'a', deleted: true }])

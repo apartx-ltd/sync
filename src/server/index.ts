@@ -1,4 +1,4 @@
-import { bucketOf, digestIds } from '../digest'
+import { bucketOf, digestIds, idOf } from '../digest'
 import { decode, encode } from '../wire'
 import { crudHandlers } from './crud'
 import type { Journal, Outcome } from './journal'
@@ -6,6 +6,7 @@ import {
   PROTOCOL,
   SyncError,
   SyncRejected,
+  type DigestId,
   type DigestRequest,
   type Doc,
   type DigestResponse,
@@ -26,7 +27,7 @@ export type { FetchHandlerOptions } from './fetch-handler'
 // Server entries' declarations refer to Doc; without a public re-export it stays in a private chunk.
 export type { Doc } from '../protocol'
 export { SyncError, SyncRejected } from '../protocol'
-export type { PushRequest, PushResponse, Reason } from '../protocol'
+export type { DigestId, PushRequest, PushResponse, Reason } from '../protocol'
 export type { SyncErrorCode } from '../protocol'
 
 /**
@@ -44,8 +45,14 @@ export interface Source<Ctx> {
     ctx: Ctx,
     req: { scope: string | null; checkpoint: unknown; limit: number; memo?: object; ackedThrough?: number },
   ): Promise<StreamResponse>
-  /** Ids visible to `ctx` in `scope` right now; enables reconciliation via `digest`. */
-  ids?(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
+  /**
+   * Ids visible to `ctx` in `scope` right now; enables reconciliation via `digest`. A source whose docs carry a
+   * change number `_n` lists each id with it (`{ id, n }`, the number the doc is delivered with): the device
+   * hashes its rows with their `_n`, so a plain id against a numbered row reads as a difference every time.
+   * `checkpoint` is the stream's stored checkpoint (absent or anything else when the client has none): a source
+   * whose checkpoint carries a consistency token reads no older than it.
+   */
+  ids?(ctx: Ctx, req: { scope: string | null; memo?: object; checkpoint?: unknown }): AsyncIterable<DigestId>
   /** Enables the built-in CRUD mutations `<collection>/insert|update|remove` for this source. */
   write?: SourceWrite<Ctx>
 }
@@ -276,21 +283,21 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
       validateDigest(req)
       const source = sourceOf(req.collection)
       if (!source.ids) throw new SyncError('not_available', `${req.collection} cannot list ids`)
-      const ids: string[] = []
+      const ids: DigestId[] = []
       try {
-        for await (const id of source.ids(ctx, { scope: req.scope, memo: {} })) ids.push(id)
+        for await (const id of source.ids(ctx, { scope: req.scope, memo: {}, checkpoint: req.token })) ids.push(id)
       } catch (err) {
         throw exposed(err, req.collection)
       }
       const { total, buckets } = digestIds(ids)
       if (req.want === 'total') return { total }
       if (req.want === 'buckets') return { total, buckets }
-      const byBucket: Record<string, string[]> = {}
+      const byBucket: Record<string, DigestId[]> = {}
       for (const key of req.want.ids) {
         if (!/^[0-9a-f]{2}$/.test(key)) throw new SyncError('bad_request', `not a bucket key: ${key}`)
         byBucket[key] = []
       }
-      for (const id of ids) byBucket[bucketOf(id)]?.push(id)
+      for (const id of ids) byBucket[bucketOf(idOf(id))]?.push(id)
       return { total, ids: byBucket }
     },
 

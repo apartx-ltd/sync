@@ -271,7 +271,8 @@ describe('createSyncServer', () => {
       identify,
       sources: { notes: source, bare: { pull: source.pull } },
     })
-    const all = Array.from({ length: 40 }, (_, i) => `n${String(i).padStart(3, '0')}`)
+    // The memory source lists each id with its version, the `_n` a pull delivers: here the i-th put, i + 1.
+    const all = Array.from({ length: 40 }, (_, i) => ({ id: `n${String(i).padStart(3, '0')}`, n: i + 1 }))
     const expected = digestIds(all)
     const key = { collection: 'notes', scope: null }
     expect(await server.digest(u1, { ...key, want: 'total' })).toEqual({ total: expected.total })

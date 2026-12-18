@@ -31,7 +31,7 @@ describe('memorySource', () => {
     source.removeSilently('a')
     const next = await source.pull(ctx, { scope: 's1', checkpoint: first.checkpoint, limit: 10 })
     expect(next).toEqual({ changes: [], checkpoint: first.checkpoint, hasMore: false })
-    const ids: string[] = []
+    const ids: unknown[] = []
     for await (const id of source.ids(ctx, { scope: 's1' })) ids.push(id)
     expect(ids).toEqual([])
   })

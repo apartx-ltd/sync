@@ -74,7 +74,8 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
   TrackedTarget & {
-    ids(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
+    /** Each visible id with its change number, read no older than the token of `checkpoint` (see `Source.ids`). */
+    ids(ctx: Ctx, req: { scope: string | null; memo?: object; checkpoint?: unknown }): AsyncIterable<{ id: string; n: number }>
     /** Indexes the pull query needs on the collection. */
     requiredIndexes(): Document[]
     /**
@@ -400,8 +401,13 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
   const isRemoved = (d: Document) => !!removedAt && d[removedAt] !== null && d[removedAt] !== undefined
 
-  /** Docs as changes: removed ones as deleted, live ones stripped of bookkeeping fields and enriched. */
+  /**
+   * Docs as changes: removed ones as deleted, live ones stripped of bookkeeping fields and enriched. A live doc
+   * goes out with its change number as `_n`, whatever `numberField` and `fields` say: the device applies rows by
+   * it and reconciliation compares it.
+   */
   async function toChanges(page: Document[], ctx: Ctx): Promise<Change[]> {
+    const numberById = new Map(page.map((d) => [String(d._id), numberOf(d)]))
     const live = await enriched(
       page.filter((d) => !isRemoved(d)).map((d) => {
         for (const f of hidden) delete d[f]
@@ -410,9 +416,29 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       ctx,
     )
     const liveById = new Map(live.map((d) => [String(d._id), d]))
-    return page.map((d) =>
-      isRemoved(d) ? { id: String(d._id), deleted: true } : { id: String(d._id), doc: liveById.get(String(d._id))! },
-    )
+    return page.map((d) => {
+      const id = String(d._id)
+      return isRemoved(d) ? { id, deleted: true } : { id, doc: { ...liveById.get(id)!, _n: numberById.get(id)! } }
+    })
+  }
+
+  /**
+   * Runs `fn` with every read in one causally consistent session, by majority, started from the consistency
+   * token `c`: no read is older than what the stream already read, even from a new primary whose majority
+   * snapshot is behind for a moment (majority alone does not ensure that). A token ahead of the node (a lagging
+   * node, or a token of another deployment) fails as `retry`.
+   */
+  async function inSession<R>(c: Token | undefined, fn: (reads: Reads) => Promise<R>): Promise<R> {
+    const session = dbOf(collection).client.startSession({ causalConsistency: true })
+    try {
+      if (c) session.advanceOperationTime(new Timestamp(c))
+      return await fn({ session, readConcern: { level: 'majority' } })
+    } catch (e) {
+      if (aheadOfNode(e)) throw new SyncError('retry', `${name}: the server has not reached the stream's consistency token yet`)
+      throw e
+    } finally {
+      await session.endSession()
+    }
   }
 
   /** A page read through `index`; a missing index fails with a message pointing at `requiredIndexes()`. */
@@ -558,34 +584,34 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       if (snapshot && parsed && 's' in parsed && !A.includes(parsed.s[0] as string)) return reset
       if (!snapshot && parsed && 's' in parsed) return reset
 
-      // Every read of the pull goes through one causally consistent session, by majority, started from the
-      // checkpoint's token: no read is older than what the stream already read, even from a new primary whose
-      // majority snapshot is behind for a moment. The new token is the session's operation time after the reads.
-      const session = dbOf(collection).client.startSession({ causalConsistency: true })
-      try {
-        if (parsed?.c) session.advanceOperationTime(new Timestamp(parsed.c))
-        const reads: Reads = { session, readConcern: { level: 'majority' } }
+      // Every read of the pull goes through one session started from the checkpoint's token. The new token is
+      // the session's operation time after the reads.
+      return inSession(parsed?.c, async (reads) => {
         const res = snapshot
           ? await snapshotPull(ctx, parsed as SnapshotCheckpoint | null, { A, scopeCond, limit, a, at, reads })
           : await incrementalPull(parsed as Checkpoint | null, { ctx, A, scopeCond, narrow, limit, a, at, ackedThrough, reads })
-        const t = session.operationTime
+        const t = reads.session.operationTime
         const c = t ? { t: t.t, i: t.i } : parsed?.c
         return c && res.checkpoint ? { ...res, checkpoint: { ...(res.checkpoint as object), c } } : res
-      } catch (e) {
-        // The token is ahead of the node (a lagging node, or a token of another deployment): later, or elsewhere.
-        if (aheadOfNode(e)) throw new SyncError('retry', `${name}: the server has not reached the stream's consistency token yet`)
-        throw e
-      } finally {
-        await session.endSession()
-      }
+      })
     },
 
-    async *ids(ctx, { scope, memo }) {
+    /**
+     * Read in a session started from the token of `checkpoint` (the stream's, as the client stored it): a doc the
+     * device received is never missing from a read older than its pull. Any checkpoint without a valid token
+     * reads by majority from no token. Listed in one go, once the session's reads are done.
+     */
+    async *ids(ctx, { scope, memo, checkpoint }) {
       const cond = await condition(ctx, scope, await accessOf(ctx, memo))
-      for await (const d of collection.find(and(cond, alive), { projection: { _id: 1, [numberField]: 1 } })) {
-        numberOf(d)
-        yield String(d._id)
-      }
+      const c = isObject(checkpoint) && isToken(checkpoint.c) ? checkpoint.c : undefined
+      const listed = await inSession(c, async (reads) => {
+        const out: { id: string; n: number }[] = []
+        for await (const d of collection.find(and(cond, alive), { ...reads, projection: { _id: 1, [numberField]: 1 } })) {
+          out.push({ id: String(d._id), n: numberOf(d) })
+        }
+        return out
+      })
+      yield* listed
     },
 
     async backfill({ batch = 1000 } = {}) {

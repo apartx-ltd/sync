@@ -30,7 +30,8 @@ export function memorySource<Ctx, T extends Doc>(o: {
   remove(id: string): void
   /** Drops a doc without a version bump or a deleted event (simulates a lost removal). */
   removeSilently(id: string): void
-  ids(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
+  /** Each visible id with its `_n` (the version of its last write), as a pull delivers it. */
+  ids(ctx: Ctx, req: { scope: string | null; memo?: object; checkpoint?: unknown }): AsyncIterable<{ id: string; n: number }>
 } {
   let version = 0
   const history = new Map<string, State<T>[]>()
@@ -83,8 +84,8 @@ export function memorySource<Ctx, T extends Doc>(o: {
 
     async *ids(ctx, { scope }) {
       for (const [id, states] of history) {
-        const now = states.at(-1)!.doc
-        if (now && o.visible(ctx, scope, now)) yield id
+        const last = states.at(-1)!
+        if (last.doc && o.visible(ctx, scope, last.doc)) yield { id, n: last.version }
       }
     },
 
