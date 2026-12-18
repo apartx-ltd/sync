@@ -33,7 +33,13 @@ type Stamp = Pick<WriteTicket, 'n'>
 export interface WriteHooks {
   /** Fields a write must read before writing: `_id`, the number field, the access field, the membership fields. */
   readonly projection: Record<string, 1>
-  /** Takes a change number for one write. Never in `session`: the number is taken and released outside it. */
+  /**
+   * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` runs
+   * while `session` is in a transaction, the number is held until the session emits `'ended'` (one listener per
+   * session releases all its numbers), so readers stay before it until the transaction is over; an aborted
+   * transaction releases the same way. A session that is never ended keeps its numbers in flight until the
+   * reaper removes them after this process dies: ending sessions (`endSession`, `withSession`) is the caller's job.
+   */
   begin(o?: { session?: ClientSession }): Promise<WriteTicket>
   /**
    * The doc to insert, with `updatedAt` and the number field stamped (a caller's values are overwritten). Throws
@@ -113,10 +119,26 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return typeof v === 'number' && Number.isFinite(v) ? v : 0
   }
 
+  // Numbers of finished transactional writes, by the session whose end releases them.
+  const held = new WeakMap<ClientSession, number[]>()
+  const holdUntilEnd = (session: ClientSession, n: number) => {
+    const list = held.get(session)
+    if (list) {
+      list.push(n)
+      return
+    }
+    held.set(session, [n])
+    session.once('ended', () => {
+      const ns = held.get(session) ?? []
+      held.delete(session)
+      for (const m of ns) numbers.release(name, m).catch(() => {})
+    })
+  }
+
   return {
     projection,
 
-    async begin() {
+    async begin(opts = {}) {
       // Never in the caller's session: every transaction of the collection would collide on the numbers record.
       let n = await numbers.take(name)
       let released = false
@@ -138,6 +160,10 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         async release() {
           if (released) return
           released = true
+          if (opts.session?.inTransaction()) {
+            holdUntilEnd(opts.session, n)
+            return
+          }
           await numbers.release(name, n)
         },
       }
