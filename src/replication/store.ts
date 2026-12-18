@@ -147,13 +147,24 @@ async function evict(db: Dexie, rows: StreamRows, collection: string, id: string
  * streams no tab syncs (no live lease): those go along and their streams turn dirty. When a live stream
  * still holds the doc, it stays; each remaining membership is put in doubt, to be checked once its stream
  * is no longer live, except those of streams this tab syncs itself (they receive their own deletions).
+ * The dropped membership's `ack` carries over to the remaining ones: the held version never goes back to a
+ * lower number (rule 7), so it still holds every effect up to that ack. Every path that removes one
+ * membership of a doc that stays (a response's deletion, a reset's sweep, reconcile's ghosts) goes through here.
  */
 async function dropMember(db: Dexie, rows: StreamRows, key: StreamKey, id: string, clock: Clock): Promise<void> {
-  await db.table('_members').delete([key.collection, memberScope(key), id])
-  const others = await membersOf(db, key.collection, id)
+  const pk = [key.collection, memberScope(key), id]
+  const dropped = (await db.table('_members').get(pk)) as MemberRow | undefined
+  await db.table('_members').delete(pk)
+  let others = await membersOf(db, key.collection, id)
   if (others.length === 0) {
     await db.table(key.collection).delete(id)
     return
+  }
+  const ack = dropped?.ack ?? 0
+  const lifted = others.filter((m) => (m.ack ?? 0) < ack).map((m) => ({ ...m, ack }))
+  if (lifted.length > 0) {
+    await db.table('_members').bulkPut(lifted)
+    others = others.map((m) => lifted.find((l) => l.scope === m.scope) ?? m)
   }
   await rows.load(others.map(memberKey))
   const owners = others.map((m) => rows.row(memberKey(m)))

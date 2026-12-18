@@ -364,6 +364,20 @@ describe('rebase in a round', () => {
     deps.db.close()
   })
 
+  it("a doc leaving the stream that delivered it keeps that delivery's ack: a sent bump is not replayed again", async () => {
+    const deps = await setup()
+    await sharedDoc(deps)
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('a', { n: 2 })])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 2 }])
+    // a leaves s1; s2 (live, not drained) still holds the version s1 delivered
+    await round(deps, [{ ackedThrough: 1, streams: [resp([gone('a')])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 2 }])
+    expect(await queued(deps.db)).toEqual([1])
+    deps.db.close()
+  })
+
   it('an unsent bump after a confirmed one is replayed once: n + 1 over the server, never n + 2', async () => {
     const deps = await setup()
     await sharedDoc(deps)
