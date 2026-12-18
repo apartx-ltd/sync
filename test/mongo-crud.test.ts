@@ -190,7 +190,7 @@ describe('mongoSource CRUD', () => {
 
     await writer.collections.notes.removeAsync('a')
     await writer.push()
-    const logged = await removals.read('notes', ['u1'], { after: null, untilMs: clock.now, limit: 10 })
+    const logged = await removals.read('notes', ['u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual(['a'])
     settle()
     await reader.pull()

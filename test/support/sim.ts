@@ -372,7 +372,7 @@ function mongoBackend(
   const log = mongoRemovals(db, { now: () => clock.t })
   const removals: Removals = {
     ttlDays: log.ttlDays,
-    record: (collection, entries) => log.record(collection, entries),
+    record: (collection, entries, o) => log.record(collection, entries, o),
     ensureIndexes: () => log.ensureIndexes(),
     async read(collection, access, r) {
       const { match, roots: _roots, ...unmatched } = r

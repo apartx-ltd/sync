@@ -55,7 +55,8 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
   type Entry = { id: string; access: string; fields: Record<string, unknown>; logged: string[] }
   const log = async (entries: Entry[], opts: { session?: ClientSession } = {}) => {
-    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries, opts)
+    // replaced in tasks 3 and 7: the change number comes from the collection's numbers
+    if (removals && entries.length > 0) await removals.record(collection.collectionName, entries, { ...opts, n: 0 })
   }
 
   /**

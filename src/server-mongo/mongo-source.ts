@@ -4,7 +4,13 @@ import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } f
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
-import type { RemovalCursor, Removals } from './removals'
+import type { Removals } from './removals'
+
+/** Time-based removal position of the 0.8 checkpoint; replaced in task 7 by the change-number cursor. */
+interface TimeCursor {
+  at: number
+  id: string
+}
 import { tracked, type TrackedTarget } from './tracked'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
@@ -89,17 +95,17 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
 type Checkpoint = {
   t: number
   id: string
-  r: RemovalCursor
+  r: TimeCursor
   a: string
   v?: { t: number; id: string }
-  vr?: RemovalCursor
+  vr?: TimeCursor
   va?: number
 }
 
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
 /** Snapshot position `s` = [access value, ...snapshot field values, _id] of the last doc sent. */
-type SnapshotCheckpoint = { s: KeyValue[]; t: number; r: RemovalCursor; a: string }
+type SnapshotCheckpoint = { s: KeyValue[]; t: number; r: TimeCursor; a: string }
 
 const MAX_ID = 'ffffffffffffffffffffffff'
 const DAY = 86400_000
@@ -111,7 +117,7 @@ const MAX_TIME = 8.64e15
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_TIME
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
-const isRemovalCursor = (v: unknown): v is RemovalCursor =>
+const isRemovalCursor = (v: unknown): v is TimeCursor =>
   isObject(v) && isTime(v.at) && typeof v.id === 'string' && /^[0-9a-f]{24}$/.test(v.id)
 
 const kindOf = (v: unknown): 'string' | 'number' | 'Date' | null => {
@@ -170,7 +176,7 @@ const and = (...filters: Query[]): Query => {
 }
 
 /** Later of two removal cursors. */
-const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
+const laterCursor = (a: TimeCursor, b: TimeCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
 
 /** Later of two (t, id) positions, ids in MongoDB's order. */
 const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
@@ -505,17 +511,19 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const changes = await toChanges(page, ctx)
 
       // Removal events are read up to now; the durable cursor `r` stops at the horizon, `vr` goes on past it.
-      let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
+      let r: TimeCursor = cp?.r ?? { at: horizon, id: MAX_ID }
       let vr = cp?.vr
       if (!hasMore && removals && accessField) {
+        const from = vr ?? r
+        // replaced in task 7: every event carries n 0 for now, so the log is ordered by _id alone, and a
+        // position at the end of time (MAX_ID) reads from the start
         const ev = await removals.read(collection.collectionName, A, {
-          after: vr ?? r,
-          untilMs: at,
+          after: from.id === MAX_ID ? null : { n: 0, id: from.id },
           limit: REMOVALS_PER_PULL,
           ...(narrow ?? {}),
         })
         hasMore = ev.more
-        const next = ev.next ?? vr ?? r
+        const next: TimeCursor = ev.more && ev.next ? { at: from.at, id: ev.next.id } : { at, id: ev.next?.id ?? MAX_ID }
         if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
         vr = next
         const sent = new Set(changes.map((c) => c.id))

@@ -114,7 +114,7 @@ describe('writeHooks', () => {
     const { hooks, source, signals } = await setup()
     await hooks.updated([note('a'), note('b')], [note('b')])
     expect(signals.flat()).toEqual(['u1'])
-    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
+    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual([])
   })
 
@@ -124,7 +124,7 @@ describe('writeHooks', () => {
     const before = { _id: new ObjectId(hex), owner: 'u1', scope: 's1' } as unknown as Doc
     const after = { _id: new ObjectId(hex), owner: 'u1', scope: 's2' } as unknown as Doc
     await hooks.updated([before], [after])
-    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
+    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual([hex])
   })
 
