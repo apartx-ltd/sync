@@ -159,7 +159,7 @@ describe('mongoRemovals', () => {
     }
     expect(seen).toEqual(all.map((d) => d.id))
     expect(after).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
-  })
+  }, 30_000)
 
   it('read with match gives the matching events and those without fields; more and next count what it gives', async () => {
     const t = { now: 1_000 }

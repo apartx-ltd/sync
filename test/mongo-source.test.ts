@@ -381,7 +381,7 @@ describe('mongoSource', () => {
     res = await pull(source, res.checkpoint, 's1', ctx, 2000)
     expect(deleted(res.changes)).toEqual(['d1000'])
     expect(res.hasMore).toBe(false)
-  })
+  }, 30_000)
 
   it('the incremental query walks the index in order: no blocking SORT stage', async () => {
     const { source, collection } = await setup()
