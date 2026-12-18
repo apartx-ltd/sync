@@ -42,6 +42,8 @@ type Variant = {
   profile?: SimOptions['profile']
   /** The first seed that shows the violation: `npm test` runs it alone, `npm run test:sim` searches from 1. */
   seed: number
+  /** The invariant the defect breaks: a violation of any other one fails the test (it proves nothing of this). */
+  expect: RegExp
 }
 
 /** The seed and message of the first violation the variant shows within `from..VARIANT_SEEDS`, or null. */
@@ -84,6 +86,8 @@ const variants: Variant[] = [
   {
     name: 'the position ignores the in-flight list',
     seed: 7,
+    // An ack past a write in flight: the device lacks its doc, or holds an older version of it.
+    expect: / I3m /,
     make: () => ({
       numbers: (real: Numbers, sim: SimView): Numbers => ({
         ...real,
@@ -98,6 +102,7 @@ const variants: Variant[] = [
     // flight that have not written their doc yet finish between the two reads.
     name: 'the safe mark is read after the data',
     seed: 44,
+    expect: / I3m /,
     make: () => ({
       numbers: (real: Numbers, sim: SimView): Numbers => ({
         ...real,
@@ -115,6 +120,9 @@ const variants: Variant[] = [
     // The departure is logged when the writer releases its number, after the doc changed.
     name: 'the trace is written after the doc',
     seed: 7,
+    // A writer dies between its doc write and its release: the trace never lands, the reaper frees its number,
+    // and the device keeps the doc it removed or moved out of the scope, for good.
+    expect: / I3m .* held as .*, but at that finish the server had /,
     make: () => {
       const late = new Map<number, (() => Promise<void>)[]>()
       return {
@@ -138,6 +146,7 @@ const variants: Variant[] = [
   {
     name: 'the doc is written without the condition on its number',
     seed: 4,
+    expect: / S1 doc .* down to /,
     make: () => ({
       collection: (real: Collection<any>): Collection<any> =>
         new Proxy(real, {
@@ -162,6 +171,7 @@ const variants: Variant[] = [
     // `ahead` finds a doc at or past the writer's number: the writer keeps its number instead of taking a fresh one.
     name: 'an overtaken writer keeps its old number',
     seed: 4,
+    expect: / S1 doc .* down to /,
     make: () => {
       const kept = new WeakMap<object, number>()
       return {
@@ -189,6 +199,7 @@ const variants: Variant[] = [
     // Applying a response, the store reads no stored row: every delivered doc replaces the row, older or not.
     name: 'the device applies a doc without comparing numbers',
     seed: 25,
+    expect: / N2 .* after a response delivered it at /,
     make: () => ({ store: blindStore }),
     // An older copy reaches a device in one response only: a stream read before a write moved the doc, the
     // stream of its new scope read after it, and applied first. Pulls park between their stream reads, and server
@@ -247,6 +258,8 @@ describe('numbered writes in the simulator', () => {
       const caught = scale > 0 ? await firstViolation(v, 1, VARIANT_SEEDS) : await firstViolation(v, v.seed, v.seed)
       expect(caught, `no violation in ${VARIANT_SEEDS} seeds`).not.toBeNull()
       if (scale > 0) console.log(`BROKEN: ${v.name}: seed ${caught!.seed}: ${caught!.message}`)
+      // The first violation must be the one the defect breaks, not an incidental one.
+      expect(caught!.message, `seed ${caught!.seed} broke another invariant`).toMatch(v.expect)
     }, scale > 0 ? VARIANT_SEEDS * 10_000 : timeout)
   }
 })
