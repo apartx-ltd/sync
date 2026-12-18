@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mongoSyncServer, type MongoSyncServerOptions } from '../src/server-mongo/mongo-sync-server'
-import { SyncRejected, type PullRequest, type PushRequest } from '../src/protocol'
+import { PROTOCOL, SyncRejected, type PullRequest, type PushRequest } from '../src/protocol'
 import { encode, decode } from '../src/wire'
 import { useMongo } from './support/mongo'
 
@@ -12,8 +12,9 @@ const notesDef = { name: 'notes', scope: true }
 const ctx: Ctx = { userId: 'u1', projects: ['p1', 'p2'] }
 
 let seq = 0
-const push = (name: string, args: unknown): PushRequest => ({ clientId: 'c1', seq: ++seq, name, args })
+const push = (name: string, args: unknown): PushRequest => ({ v: PROTOCOL, clientId: 'c1', seq: ++seq, name, args })
 const pullOf = (scope: string, checkpoint: unknown = null): PullRequest => ({
+  v: PROTOCOL,
   clientId: 'c1',
   limit: 100,
   streams: [{ collection: 'notes', scope, checkpoint }],

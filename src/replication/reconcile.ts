@@ -1,6 +1,6 @@
 import type Dexie from 'dexie'
 import { bucketOf, digestIds } from '../digest'
-import { SyncError, type BucketDigest, type DigestRequest, type DigestResponse, type StreamKey, type Transport } from '../protocol'
+import { SyncError, type BucketDigest, type DigestRequest, type DigestResponse, type StreamKey, type ClientTransport } from '../protocol'
 import { timed } from '../timed'
 import type { WriteDeps } from '../write/overlay'
 import { dropMembers, markReset, markSuspects, memberIds, readStreams, touchDigest } from './store'
@@ -13,7 +13,7 @@ export type ReconcileResult = 'match' | 'swept' | 'suspect' | 'reset' | 'skipped
  */
 export type ReconcileContext = {
   db: Dexie
-  transport: Transport
+  transport: ClientTransport
   requestTimeout?: number
   now(): number
   scopeLease: number

@@ -3,7 +3,8 @@ import { MongoServerError } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
-import { createSyncServer, memoryJournal } from '../src/server/index'
+import { memoryJournal } from '../src/server/index'
+import { createSyncServer, type Bare } from './support/server'
 import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
@@ -66,7 +67,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
 }
 
 let seq = 0
-const push = (name: string, args: unknown, clientId = 'direct'): PushRequest => ({ clientId, seq: ++seq, name, args })
+const push = (name: string, args: unknown, clientId = 'direct'): Bare<PushRequest> => ({ clientId, seq: ++seq, name, args })
 const u1 = { user: 'u1' }
 const u2 = { user: 'u2' }
 

@@ -5,6 +5,8 @@ export type StatusValue = {
   error: { code: string; message: string } | null
   /** Queued mutations not yet sent. */
   pending: number
+  /** The server asked for a newer app: syncing stopped for good; local reads and the queue keep working. Reload to resume. */
+  upgrade: boolean
 }
 
 export interface Status {
@@ -14,7 +16,7 @@ export interface Status {
 }
 
 export function createStatus(online = true): Status & { set(patch: Partial<StatusValue>): void } {
-  let current: StatusValue = { online, syncing: false, lastSyncedAt: null, error: null, pending: 0 }
+  let current: StatusValue = { online, syncing: false, lastSyncedAt: null, error: null, pending: 0, upgrade: false }
   const listeners = new Set<(v: StatusValue) => void>()
   return {
     get current() {

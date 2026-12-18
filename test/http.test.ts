@@ -2,11 +2,15 @@ import { describe, expect, it, vi } from 'vitest'
 import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
-import { httpTransport } from '../src/http-transport'
-import { SyncError, SyncRejected } from '../src/protocol'
+import { httpTransport as realHttpTransport, type HttpTransportOptions } from '../src/http-transport'
+import { helloTransport } from './support/server'
+import { PROTOCOL, SyncError, SyncRejected } from '../src/protocol'
 import { createSyncServer, memoryJournal } from '../src/server/index'
 import { fetchHandler } from '../src/server/fetch-handler'
 import { memorySource } from '../src/server/memory-source'
+
+/** The real transport, whose requests get the current handshake when a test names none. */
+const httpTransport = (options: HttpTransportOptions) => helloTransport(realHttpTransport(options))
 
 type Note = { _id: string; owner: string; scope: string | null; at: Date }
 type Ctx = { user: string }
@@ -21,12 +25,33 @@ function setup(authenticate: (r: Request) => Ctx | null | Promise<Ctx | null> = 
 }
 
 const pullReq = (collection = 'notes') => ({
+  v: PROTOCOL,
   clientId: 'c',
   limit: 10,
   streams: [{ collection, scope: null, checkpoint: null }],
 })
 
 describe('http', () => {
+  it('upgrade_required reaches the transport as a SyncError, for pull, push and digest', async () => {
+    const notes = memorySource<Ctx, Note>({ visible: () => true })
+    const server = createSyncServer<Ctx>({
+      identify: (c) => c.user,
+      sources: { notes },
+      mutations: { x: async () => {} },
+      journal: memoryJournal(),
+      minApp: (app) => app === 'new',
+    })
+    const handler = fetchHandler(server, { authenticate: () => ({ user: 'u1' }) })
+    const raw = realHttpTransport({ url: 'http://x/sync', fetch: (i, init) => handler(new Request(i, init)) })
+    await expect(raw.pull({ ...pullReq(), app: 'old' })).rejects.toMatchObject({ name: 'SyncError', code: 'upgrade_required' })
+    await expect(raw.pull(pullReq())).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(raw.pull({ ...pullReq(), app: 'new' })).resolves.toBeDefined()
+    await expect(raw.push!({ clientId: 'c', seq: 1, name: 'x', args: {}, v: 1 })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(raw.digest!({ collection: 'notes', scope: null, want: 'total', v: 1 })).rejects.toMatchObject({ code: 'upgrade_required' })
+    const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'pull', req: { ...pullReq(), v: 1 } }) }))
+    expect(res.status).toBe(426)
+  })
+
   it('round-trips a pull with Date fields intact', async () => {
     const { notes, transport } = setup()
     const at = new Date(1_700_000_000_000)
@@ -92,7 +117,7 @@ describe('http', () => {
 
   it('a malformed req is 400 and not reported', async () => {
     const { handler, onError } = setup()
-    const res = await handler(new Request('http://x', { method: 'POST', body: '{"op":"pull","req":{}}' }))
+    const res = await handler(new Request('http://x', { method: 'POST', body: '{"op":"pull","req":{"v":2}}' }))
     expect(res.status).toBe(400)
     expect(onError).not.toHaveBeenCalled()
   })

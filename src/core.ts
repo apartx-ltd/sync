@@ -2,7 +2,7 @@ import { liveQuery } from 'dexie'
 import type Dexie from 'dexie'
 import { clientId as readClientId, openDatabase, randomId } from './db'
 import type { CollectionDef } from './define'
-import { SyncError, type StreamKey, type Transport } from './protocol'
+import { PROTOCOL, SyncError, type ClientTransport, type StreamKey, type Transport } from './protocol'
 import { reconcileQuietly } from './replication/reconcile'
 import { runRound } from './replication/round'
 import { createScheduler } from './replication/scheduler'
@@ -27,6 +27,8 @@ export type CoreConfig = {
   scopeLease: number
   pushAttempts: number
   autoStart: boolean
+  /** The app's own version string, sent with every request (`SyncOptions.app`). */
+  app?: string
 }
 
 export type CoreDeps = { transport: Transport; applier: Applier; now(): number }
@@ -138,7 +140,7 @@ export function coreDatabase(core: Core): Promise<Dexie> | undefined {
 /** Opens the database and runs replication and the write path. Returns synchronously. */
 export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvents): Core {
   const { defs, writes, pollInterval, pullLimit, maxStreamsPerRequest, requestTimeout, scopeLease, pushAttempts } = config
-  const { transport, now } = deps
+  const { now } = deps
   const tabId = randomId()
   // Held for this instance's lifetime: while it is held, the outcomes of its online rows are kept for it.
   const releaseTab = writes ? holdLock(tabLock(config.name, tabId)) : () => {}
@@ -146,6 +148,33 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
   const activeScopes = new Map<string, string[]>()
   let closed = false
   let closedError = new SyncError('closed', 'sync is closed')
+  /** The server answered `upgrade_required`: nothing syncs until the page reloads (a new instance). */
+  let upgradeError: SyncError | undefined
+  /** Whether the instance may not talk to the server: closed, or told to upgrade. */
+  const halted = () => closed || upgradeError !== undefined
+  /**
+   * Every request carries the handshake (protocol version and app version) from here and from nowhere else.
+   * `upgrade_required` stops the instance's rounds and pushes for good; the queue, the local data and the
+   * local queries stay as they are.
+   */
+  const transport: ClientTransport = {
+    pull: (req) => deps.transport.pull(hello(req)).catch(upgrading),
+  }
+  if (deps.transport.push) transport.push = (req) => deps.transport.push!(hello(req)).catch(upgrading)
+  if (deps.transport.digest) transport.digest = (req) => deps.transport.digest!(hello(req)).catch(upgrading)
+  function hello<R extends object>(req: R): R & { v: number; app?: string } {
+    return config.app === undefined ? { ...req, v: PROTOCOL } : { ...req, v: PROTOCOL, app: config.app }
+  }
+  function upgrading(error: unknown): never {
+    if (error instanceof SyncError && error.code === 'upgrade_required' && !upgradeError) {
+      upgradeError = error
+      stop()
+      for (const waiter of waiters.values()) waiter.reject(error)
+      waiters.clear()
+      events.status({ syncing: false, upgrade: true, error: errorValue(error) })
+    }
+    throw error
+  }
   /** Callers of online mutations waiting for their outcome, by `seq`. */
   const waiters = new Map<number, Waiter>()
 
@@ -234,7 +263,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
   }
 
   async function round(): Promise<void> {
-    if (closed) return
+    if (halted()) return
     try {
       const write = await opened
       const { db } = write
@@ -254,13 +283,14 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
           now,
           limit: pullLimit,
           maxStreamsPerRequest,
-          isClosed: () => closed,
+          isClosed: halted,
           reconcileAfter: config.reconcileAfter,
           requestTimeout,
         },
         activeKeys(),
       )
       if (closed) return
+      if (upgradeError) throw upgradeError
       // A stream reset by reconciliation is pulled again at once rather than at the next poll.
       // So is a backlog too big for one round: the next round continues it.
       if (reset || more) scheduler.kick()
@@ -309,10 +339,10 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
 
   /** Sends the queue; a stop short of empty comes back as `blocked` with its error. */
   async function sendQueue(): Promise<PushResult> {
-    if (!writes || closed) return { sent: 0 }
+    if (!writes || halted()) return { sent: 0 }
     const write = await opened
     const clientId = await id
-    if (closed) return { sent: 0 }
+    if (halted()) return { sent: 0 }
     sending++
     try {
       return await pushQueue({
@@ -321,7 +351,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
         clientId,
         requestTimeout,
         attempts: pushAttempts,
-        isClosed: () => closed,
+        isClosed: halted,
       })
     } finally {
       // Whichever tab sent them, the outcomes of this instance's online rows are on the rows by now.
@@ -377,6 +407,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
       stuck = { error }
     }
     if (closed) return
+    if (upgradeError) throw upgradeError
     await round()
     if (closed || !stuck) return
     events.status({ error: errorValue(stuck.error) })
@@ -396,6 +427,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
 
   function pull(): Promise<void> {
     if (closed) return Promise.reject(closedError)
+    if (upgradeError) return Promise.reject(upgradeError)
     if (queued) return queued
     if (!current) return startRound()
     // One more round after the running one, so key-set changes made meanwhile are not lost.
@@ -425,7 +457,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
       scheduler.kick()
     }, 300)
   }
-  const unsubscribeSignal = transport.onSignal?.(kick)
+  const unsubscribeSignal = deps.transport.onSignal?.(kick)
 
   function stop(): void {
     scheduler.stop()
@@ -438,7 +470,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
   if (config.autoStart) {
     ready.then(
       () => {
-        if (!closed) scheduler.start()
+        if (!halted()) scheduler.start()
       },
       () => {},
     )
@@ -484,6 +516,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
   /** Queues an online mutation and sends the queue at once; resolves with its outcome. */
   async function mutateOnline(name: string, args: unknown): Promise<{ seq: number; outcome: OnlineOutcome }> {
     if (closed) throw closedError
+    if (upgradeError) throw upgradeError
     if (!online) throw new SyncError('offline', `"${name}" needs the network`)
     const write = await writeDeps()
     const seq = await enqueue(write, name, args, { online: true, tab: tabId })
@@ -515,6 +548,7 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
 
   async function push(): Promise<void> {
     if (closed) throw closedError
+    if (upgradeError) throw upgradeError
     try {
       const result = await sendQueue()
       if (result.blocked && !closed) throw result.error
@@ -561,7 +595,9 @@ export function createCore(config: CoreConfig, deps: CoreDeps, events: CoreEvent
       if (now) scheduler.kick()
       else kick()
     },
-    start: () => scheduler.start(),
+    start() {
+      if (!halted()) scheduler.start()
+    },
     stop,
     async close() {
       stop()

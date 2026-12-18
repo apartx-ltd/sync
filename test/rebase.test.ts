@@ -236,7 +236,7 @@ describe('rebase in a round', () => {
     deps: WriteDeps,
     pages: PullResponse[],
     keys: StreamKey[] = [s1],
-    seen?: (req: PullRequest) => Promise<void>,
+    seen?: (req: Omit<PullRequest, 'v' | 'app'>) => Promise<void>,
   ) {
     const ctx: RoundContext = {
       db: deps.db,

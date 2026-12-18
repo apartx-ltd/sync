@@ -3,7 +3,8 @@ import { defineCollection } from '../src/define'
 import { createSync } from './support/create-sync'
 import { mingoEngine } from '../src/engine-mingo'
 import { SyncRejected, type PushRequest } from '../src/protocol'
-import { createSyncServer, memoryJournal } from '../src/server/index'
+import { memoryJournal } from '../src/server/index'
+import { createSyncServer, type Bare } from './support/server'
 import { memorySource } from '../src/server/memory-source'
 import { inProcessTransport } from './support/in-process-transport'
 
@@ -56,7 +57,7 @@ const serverTitles = async (server: ReturnType<typeof setup>['server'], user = '
     .map((d) => `${d._id}:${d.title}`)
 }
 
-const push = (seq: number, name: string, args: unknown): PushRequest => ({ clientId: 'direct', seq, name, args })
+const push = (seq: number, name: string, args: unknown): Bare<PushRequest> => ({ clientId: 'direct', seq, name, args })
 
 describe('defineCollection writes: crud', () => {
   it('no longer throws', () => {

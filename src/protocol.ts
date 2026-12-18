@@ -2,7 +2,11 @@ export type Doc = { _id: string } & Record<string, unknown>
 export type Change<T extends Doc = Doc> = { id: string; doc: T } | { id: string; deleted: true }
 export type StreamKey = { collection: string; scope: string | null }
 export type StreamRequest = StreamKey & { checkpoint: unknown }
-export type PullRequest = { clientId: string; limit: number; streams: StreamRequest[] }
+/** The wire protocol version this library speaks; a server answers `upgrade_required` to a request with a lower one. */
+export const PROTOCOL = 2
+/** What every pull, push and digest request tells the server: the protocol version and the app's own version string. */
+export type Hello = { v: number; app?: string }
+export type PullRequest = Hello & { clientId: string; limit: number; streams: StreamRequest[] }
 export type StreamResponse = {
   changes: Change[]
   checkpoint: unknown
@@ -17,7 +21,7 @@ export type StreamResponse = {
 }
 export type PullResponse = { ackedThrough: number; streams: StreamResponse[] }
 export type BucketDigest = { count: number; hash: string }
-export type DigestRequest = StreamKey & { want: 'total' | 'buckets' | { ids: string[] } }
+export type DigestRequest = Hello & StreamKey & { want: 'total' | 'buckets' | { ids: string[] } }
 export type DigestResponse = {
   total: BucketDigest
   buckets?: Record<string, BucketDigest>
@@ -25,7 +29,7 @@ export type DigestResponse = {
 }
 export type Signal = { collection?: string }
 
-export type PushRequest = { clientId: string; seq: number; name: string; args: unknown; cancel?: true; online?: true }
+export type PushRequest = Hello & { clientId: string; seq: number; name: string; args: unknown; cancel?: true; online?: true }
 /** `tooLarge`: the result was not stored: longer than `limits.result` or not encodable. */
 export type PushResponse = { ok: true; result?: unknown; tooLarge?: true } | { cancelled: true }
 export type Reason = { code: string; message: string }
@@ -46,6 +50,16 @@ export interface Transport {
   onSignal?(cb: (signal?: Signal) => void): () => void
 }
 
+/**
+ * A transport as the replication and write code calls it: without the handshake, which the core adds to every
+ * request in one place (see `createCore`). A `Transport` is accepted wherever a `ClientTransport` is.
+ */
+export interface ClientTransport {
+  pull(req: Omit<PullRequest, keyof Hello>): Promise<PullResponse>
+  push?(req: Omit<PushRequest, keyof Hello>): Promise<PushResponse>
+  digest?(req: Omit<DigestRequest, keyof Hello>): Promise<DigestResponse>
+}
+
 export type SyncErrorCode =
   | 'unauthorized'
   | 'bad_request'
@@ -61,6 +75,7 @@ export type SyncErrorCode =
   | 'outcome_unknown'
   | 'result_too_large'
   | 'internal'
+  | 'upgrade_required'
 
 export class SyncError extends Error {
   constructor(

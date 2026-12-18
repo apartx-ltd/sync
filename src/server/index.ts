@@ -3,6 +3,7 @@ import { decode, encode } from '../wire'
 import { crudHandlers } from './crud'
 import type { Journal, Outcome } from './journal'
 import {
+  PROTOCOL,
   SyncError,
   SyncRejected,
   type DigestRequest,
@@ -92,6 +93,11 @@ export interface SyncServerOptions<Ctx> {
   journal?: Journal
   /** How a handler error ends: `reject` for good, or `retry` later. Default: `SyncRejected` rejects, anything else retries. */
   classify?(error: unknown): 'reject' | 'retry'
+  /**
+   * Whether this app version may still sync (`app` is what the client was created with, `undefined` when it
+   * gave none). `false` answers `upgrade_required`. Called after the protocol version check, before `identify`.
+   */
+  minApp?(app: string | undefined): boolean
 }
 
 export interface SyncServer<Ctx> {
@@ -165,6 +171,18 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     ...options.mutations,
   }
 
+  /**
+   * A request from a client older than this server accepts is answered `upgrade_required` before any work is
+   * done for it: no identity check, no source or handler call. Not an object: left to the request validation.
+   */
+  function checkHello(req: unknown): void {
+    if (!isObject(req)) return
+    const { v, app } = req
+    if (typeof v !== 'number' || v < PROTOCOL) throw new SyncError('upgrade_required', 'this client speaks an older protocol; update the app')
+    if (app !== undefined && typeof app !== 'string') throw new SyncError('bad_request', 'app must be a string')
+    if (options.minApp?.(app) === false) throw new SyncError('upgrade_required', 'this app version is no longer supported; update the app')
+  }
+
   /** The caller's owner id; unauthenticated callers are refused. */
   async function authorize(ctx: Ctx): Promise<string> {
     const owner = await options.identify(ctx)
@@ -197,6 +215,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
 
   return {
     async pull(ctx, req) {
+      checkHello(req)
       const owner = await authorize(ctx)
       validatePull(req)
       if (req.streams.length > maxStreams) {
@@ -252,6 +271,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     },
 
     async digest(ctx, req) {
+      checkHello(req)
       await authorize(ctx)
       validateDigest(req)
       const source = sourceOf(req.collection)
@@ -275,6 +295,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     },
 
     async push(ctx, req) {
+      checkHello(req)
       const owner = await authorize(ctx)
       validatePush(req)
       if (!journal) throw new SyncError('not_available', 'this server accepts no mutations')
