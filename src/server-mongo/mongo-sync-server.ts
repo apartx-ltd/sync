@@ -23,6 +23,7 @@ export interface MongoSyncServerOptions<Ctx> {
   classify?: SyncServerOptions<Ctx>['classify']
   onError?: SyncServerOptions<Ctx>['onError']
   signal?: SyncServerOptions<Ctx>['signal']
+  minApp?: SyncServerOptions<Ctx>['minApp']
   /** The mutation journal; its collection defaults to `'sync-journal'`. */
   journal?: MongoJournalOptions & { collectionName?: string }
   /** The removal log; its collection defaults to `'sync-removals'`, `ttlDays` to 30. */
@@ -149,6 +150,7 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
       limits: options.limits,
       classify: options.classify,
       onError: options.onError,
+      minApp: options.minApp,
     })
     return core
   }

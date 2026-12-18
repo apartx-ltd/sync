@@ -178,7 +178,7 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
   function checkHello(req: unknown): void {
     if (!isObject(req)) return
     const { v, app } = req
-    if (typeof v !== 'number' || v < PROTOCOL) throw new SyncError('upgrade_required', 'this client speaks an older protocol; update the app')
+    if (!(Number.isInteger(v) && (v as number) >= PROTOCOL)) throw new SyncError('upgrade_required', 'this client speaks an older protocol; update the app')
     if (app !== undefined && typeof app !== 'string') throw new SyncError('bad_request', 'app must be a string')
     if (options.minApp?.(app) === false) throw new SyncError('upgrade_required', 'this app version is no longer supported; update the app')
   }

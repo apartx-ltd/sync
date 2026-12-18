@@ -31,7 +31,7 @@ describe('createSyncServer', () => {
     const identifyAll = vi.fn(identify)
     const server = rawServer<Ctx>({ identify: identifyAll, sources: { notes: source }, mutations: { x: async () => {} }, journal: memoryJournal() })
     const old = (req: object) => req as never
-    for (const v of [undefined, 1, 0, '2']) {
+    for (const v of [undefined, 1, 0, '2', NaN]) {
       await expect(server.pull(u1, old({ ...pullBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })
       await expect(server.push(u1, old({ ...pushBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })
       await expect(server.digest(u1, old({ ...digestBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })

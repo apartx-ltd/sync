@@ -44,6 +44,13 @@ function setup(over: Partial<MongoSyncServerOptions<Ctx>> = {}) {
 const accessRules = { access: { field: 'projectId', values: (c: Ctx) => c.projects }, scope: 'projectId' } as const
 
 describe('mongoSyncServer', () => {
+  it('minApp false is answered upgrade_required through the facade', async () => {
+    const { sync } = setup({ minApp: (app) => app === 'new' })
+    sync.publish<Note>(notesDef, accessRules)
+    await expect(sync.pull(ctx, { ...pullOf('p1'), app: 'old' })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(sync.pull(ctx, { ...pullOf('p1'), app: 'new' })).resolves.toBeDefined()
+  })
+
   it('a write through the published object reaches a pull', async () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, accessRules)
