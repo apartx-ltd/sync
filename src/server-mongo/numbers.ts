@@ -13,7 +13,10 @@ export interface Numbers {
   take(collection: string, o?: { above?: number }): Promise<number>
   /** Drops `n` from the in-flight list. Idempotent. */
   release(collection: string, n: number): Promise<void>
-  /** The highest number every write up to which has finished or been reaped: min(pending) - 1, or seq. */
+  /**
+   * The highest number every write up to which has finished or been reaped: min(pending) - 1, or seq. Read by
+   * majority; with `session` (a causally consistent one, not in a transaction) in it, like the reads after it.
+   */
   safe(collection: string, o?: { session?: ClientSession }): Promise<number>
   /** Throws SyncError('retry') when this process may already have been declared dead. */
   assertAlive(): void
@@ -215,7 +218,7 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
     async safe(collection, opts) {
       const doc = await records.findOne(
         { _id: collection },
-        opts?.session ? { session: opts.session } : { readConcern: { level: 'majority' } },
+        { readConcern: { level: 'majority' }, ...(opts?.session ? { session: opts.session } : {}) },
       )
       if (!doc) return 0
       if (!doc.pending?.length) return doc.seq

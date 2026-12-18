@@ -36,12 +36,13 @@ export interface Removals {
    * events it matches. An event is matched only when its `logged` names hold every one of `roots`: one written
    * without `fields` (by 0.3) or before a field of `roots` was logged always passes, since a missing value
    * there says nothing. `more` and `next` count the events returned.
-   * Reads through the index `ensureIndexes()` creates: without it (and an access list) `read` fails.
+   * Reads through the index `ensureIndexes()` creates: without it (and an access list) `read` fails. Reads by
+   * majority; with `session` (a causally consistent one, not in a transaction) in it.
    */
   read(
     collection: string,
     access: string[],
-    o: { after: RemovalCursor | null; limit: number; match?: Filter<Document>; roots?: string[] },
+    o: { after: RemovalCursor | null; limit: number; match?: Filter<Document>; roots?: string[]; session?: ClientSession },
   ): Promise<{ ids: string[]; next: RemovalCursor | null; more: boolean }>
   /** Creates the lookup index `read` requires and the TTL index; call it before the first `read`. */
   ensureIndexes(): Promise<void>
@@ -90,7 +91,7 @@ export function mongoRemovals(
       )
     },
 
-    async read(collection, access, { after, limit, match, roots }) {
+    async read(collection, access, { after, limit, match, roots, session }) {
       if (!Number.isInteger(limit) || limit < 1) throw new SyncError('bad_request', 'limit must be an integer >= 1')
       if (match && !Array.isArray(roots)) throw new SyncError('bad_request', 'match needs roots')
       if (after && !(Number.isInteger(after.n) && after.n >= 0 && typeof after.id === 'string' && /^[0-9a-f]{24}$/.test(after.id))) {
@@ -111,7 +112,10 @@ export function mongoRemovals(
       const pages = await Promise.all(
         chunks([...new Set(access)], ACCESS_CHUNK).map((part) =>
           coll
-            .find({ collection, access: { $in: part }, ...position, ...scoped })
+            .find(
+              { collection, access: { $in: part }, ...position, ...scoped },
+              { readConcern: { level: 'majority' }, ...(session ? { session } : {}) },
+            )
             .hint(LOOKUP)
             .sort({ n: 1, _id: 1 })
             .limit(limit + 1)

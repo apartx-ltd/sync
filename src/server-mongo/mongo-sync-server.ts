@@ -74,7 +74,10 @@ export interface MongoSyncServer<Ctx extends object> {
    * overrides it.
    */
   methods(map: Record<string, MutationHandler<Ctx>>): void
-  /** Creates the indexes of every published source, of the removal log and of the journal. */
+  /**
+   * Creates the indexes of every published source, of the removal log and of the journal; throws when the
+   * server is not a replica set (see `MongoSource.ensureIndexes`).
+   */
   ensureIndexes(): Promise<void>
   handler(options: FetchHandlerOptions<Ctx>): (request: Request) => Promise<Response>
   pull: SyncServer<Ctx>['pull']
@@ -160,9 +163,7 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
     },
 
     async ensureIndexes() {
-      for (const source of Object.values(sources)) {
-        for (const key of source.requiredIndexes()) await source.options.collection.createIndex(key)
-      }
+      for (const source of Object.values(sources)) await source.ensureIndexes()
       await removals.ensureIndexes()
       await journalCollection.createIndexes(journal.requiredIndexes())
     },
