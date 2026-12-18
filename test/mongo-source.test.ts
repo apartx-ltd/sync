@@ -392,6 +392,23 @@ describe('mongoSource', () => {
     expect(res.hasMore).toBe(false)
   }, 30_000)
 
+  it('a removal log read cut by the limit keeps the age of the checkpoint: the unread events may expire', async () => {
+    const { source, w, clock } = await setup()
+    await w.insertMany(Array.from({ length: 1001 }, (_, i) => note(`d${String(i).padStart(4, '0')}`)))
+    let res: StreamResponse = await pull(source, null, 's1', ctx, 2000)
+    res = await pull(source, res.checkpoint, 's1', ctx, 2000)
+    expect(res.hasMore).toBe(false)
+    const read = (res.checkpoint as { ts: number }).ts
+    await w.deleteMany({ owner: 'u1' })
+    clock.now += 20 * DAY
+    const cut = await pull(source, res.checkpoint, 's1', ctx, 2000)
+    expect(deleted(cut.changes)).toHaveLength(1000)
+    expect(cut.hasMore).toBe(true)
+    expect((cut.checkpoint as { ts: number }).ts).toBe(read)
+    clock.now = read + 29 * DAY + 1
+    expect((await pull(source, cut.checkpoint, 's1', ctx, 2000)).reset).toBe(true)
+  }, 30_000)
+
   it('the incremental query walks the index in order: no blocking SORT stage', async () => {
     const { source, collection } = await setup()
     for (const ix of source.requiredIndexes()) await collection.createIndex(ix)

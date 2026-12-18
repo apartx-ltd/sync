@@ -576,7 +576,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
           // fields an event is matched on never change), so `r` goes to the safe mark and the next round does not
           // scan them again. Cut short by the limit, it goes to the last event read, if that is not past the mark.
           r = latest(compareRemovals, r, ev.more ? earliest(compareRemovals, ev.next!, top) : top)
-          ts = at
+          // Only a read to the end renews the age: after a cut read, the unread events are as old as before.
+          if (!ev.more) ts = at
           if (ev.more && compareRemovals(ev.next!, top) > 0) vr = ev.next!
         } else if (ev.more) vr = ev.next!
         // (4) Departures are checked against the doc as it is now, read after the events: a doc that matches the

@@ -182,37 +182,59 @@ describe('mongoSource reads by change number behind the safe mark', () => {
 
 describe('mongoSource safe mark: broken variants skip a write in flight', () => {
   /** Number 5 is in flight while 6 finishes; one pull; then 5 finishes. What the stream delivers afterwards. */
-  async function scenario(wrap: (real: Numbers, db: Db) => Numbers, finishFirst: boolean) {
+  async function scenario(wrap: (real: Numbers, db: Db) => Numbers) {
     const s = await loaded(wrap)
     const five = await s.hold()
     await s.w.insertOne(note('d6'))
-    holder.five = five
-    holder.release = finishFirst
     const first = await s.pull(s.checkpoint)
     await s.finish(five, note('d5'))
     const rest = await s.drain(first.checkpoint)
     return [...live(first.changes), ...live(rest.changes)]
   }
-  const holder = { five: 0, release: false }
 
-  it('the safe mark read after the data: the doc of 5 is never delivered', async () => {
-    // A safe read after the data read sees 5 finished, while the data read did not see its doc yet.
-    const got = await scenario(
-      (real) => ({
-        ...real,
-        async safe(c, o) {
-          if (holder.release) await real.release(c, holder.five)
-          return real.safe(c, o)
-        },
-      }),
-      true,
-    )
-    expect(got).toContain('d6')
-    expect(got).not.toContain('d5')
+  it('write 5 finishing right after the data read of a pull is still delivered: the safe mark is read first', async () => {
+    const s = await loaded()
+    const five = await s.hold()
+    await s.w.insertOne(note('d6'))
+    // The first data read of the next pull: once it has its docs, write 5 finishes (doc, then release). A pull
+    // reading the safe mark after the data would see 5 finished and move its position past the doc it missed.
+    let armed = true
+    const spy = new Proxy(s.collection, {
+      get(c, key) {
+        if (key !== 'find') return Reflect.get(c, key)
+        return (filter: Document, opts?: Document) => {
+          const cursor = c.find(filter, opts)
+          if (!armed) return cursor
+          armed = false
+          const toArray = cursor.toArray.bind(cursor)
+          cursor.toArray = async () => {
+            const docs = await toArray()
+            await s.finish(five, note('d5'))
+            return docs
+          }
+          return cursor
+        }
+      },
+    })
+    const source = mongoSource<Ctx, Note>({
+      collection: spy,
+      accessField: 'owner',
+      access: (c) => [c.user],
+      scope: (x) => ({ scope: x }),
+      membershipFields: ['scope'],
+      removals: s.removals,
+      numbers: s.real,
+      now: () => START,
+    })
+    const first = await source.pull(ctx, { scope: 's1', checkpoint: s.checkpoint, limit: 100 })
+    expect(armed).toBe(false)
+    expect(live(first.changes)).toEqual(['d6'])
+    const rest = await s.drain(first.checkpoint)
+    expect(live(rest.changes)).toContain('d5')
   })
 
   it('a position ignoring the numbers in flight: the doc of 5 is never delivered', async () => {
-    const got = await scenario((real, db) => ({ ...real, safe: async () => seqOf(db) }), false)
+    const got = await scenario((real, db) => ({ ...real, safe: async () => seqOf(db) }))
     expect(got).toContain('d6')
     expect(got).not.toContain('d5')
   })
