@@ -1,6 +1,10 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
+import type { Liveness } from './numbers'
 import type { TrackedTarget } from './tracked'
+
+/** Times a late write is stamped again (each stamp may land late itself) before it is left as it is. */
+const REPAIRS = 5
 
 /**
  * The change number of one write, taken from the collection's numbers by `WriteHooks.begin`. It stays in flight
@@ -10,12 +14,24 @@ export interface WriteTicket {
   readonly n: number
   /**
    * Takes a fresh number when a doc read for this write already carries this one or a higher one (another
-   * writer overtook this one): a doc's number only grows. Docs without a number count as 0.
+   * writer overtook this one): a doc's number only grows. Docs without a number count as 0. The number it
+   * replaces goes at once when no `assertAlive` passed under it, else as `release` lets go of one (see there).
    */
   ahead(docs: Doc[]): Promise<void>
-  /** Throws SyncError('retry') if this process may have been reaped; call right before the doc write. */
-  assertAlive(): void
-  /** Drops the number from the in-flight list. Idempotent. */
+  /**
+   * Throws SyncError('retry') if this process may have been reaped since the number was taken (its beat is late,
+   * or its liveness epoch moved on); call right before the doc write. `ids` are the `_id`s the write may change:
+   * should the write land after this process could have been declared dead, `release` stamps them again (see
+   * there). Docs passed to `leaving` count without it.
+   */
+  assertAlive(ids?: unknown[]): void
+  /**
+   * Drops the number from the in-flight list. Idempotent. When this process may have been declared dead since
+   * the first `assertAlive` under the number (a pause, a write that took long to land, a transaction committed
+   * late), a reader may already have read past it: the docs named to `assertAlive` and `leaving` that still carry
+   * it are first stamped with a fresh number, and the departures logged under it are logged again under that
+   * one. Should no fresh number be had (this process is dead), it is logged at error and the docs stay as they are.
+   */
   release(): Promise<void>
 }
 
@@ -28,17 +44,23 @@ type Stamp = Pick<WriteTicket, 'n'>
  * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive()` → the write
  * filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers' `writeTimeoutMs` →
  * nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert goes `begin` →
- * `insert` → `assertAlive` → the driver insert → `release`.
+ * `insert` → `assertAlive` → the driver insert → `release`. Pass the `_id`s each write may change to
+ * `assertAlive`: they are what `release` stamps again when the write landed too late.
  */
 export interface WriteHooks {
   /** Fields a write must read before writing: `_id`, the number field, the access field, the membership fields. */
   readonly projection: Record<string, 1>
   /**
-   * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` runs
-   * while `session` is in a transaction, the number is held until the session emits `'ended'` (one listener per
-   * session releases all its numbers), so readers stay before it until the transaction is over; an aborted
-   * transaction releases the same way. A session that is never ended keeps its numbers in flight until the
-   * reaper removes them after this process dies: ending sessions (`endSession`, `withSession`) is the caller's job.
+   * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` (or
+   * `ahead` replacing the number) runs while `session` is in a transaction, the number is held until the session
+   * emits `'ended'` (one listener per session releases all its numbers), so readers stay before it until the
+   * transaction is over; an aborted transaction releases the same way. That release is asynchronous: right after
+   * `endSession()` resolves the numbers may still be in flight (and the docs being stamped again, should the commit
+   * have landed after this process could have been declared dead). One session reused for many transactions holds
+   * the numbers of all of them until it ends, and the collection's safe mark stays before the first meanwhile:
+   * devices see none of the collection's later writes. A session that is never ended keeps its numbers in flight
+   * until the reaper removes them after this process dies: ending sessions (`endSession`, `withSession`) promptly
+   * is the caller's job.
    */
   begin(o?: { session?: ClientSession }): Promise<WriteTicket>
   /**
@@ -119,54 +141,126 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return typeof v === 'number' && Number.isFinite(v) ? v : 0
   }
 
-  // Numbers of finished transactional writes, by the session whose end releases them.
-  const held = new WeakMap<ClientSession, number[]>()
-  const holdUntilEnd = (session: ClientSession, n: number) => {
+  /**
+   * One number of a ticket: the epoch read before it was taken, the docs written under it (by `_id`, keyed by
+   * type and value), the departures logged under it, and the liveness at its first passing `assertAlive`.
+   */
+  type Held = { n: number; epoch: number; ids: Map<string, unknown>; entries: Entry[]; checked?: Liveness }
+  type Entry = ReturnType<typeof entryOf>
+
+  const idKey = (id: unknown) => `${typeof id}:${String(id)}`
+
+  /** A number taken, with the epoch read before the take: a beat after it that ends the epoch is seen. */
+  const takeHeld = async (o?: { above?: number }): Promise<Held> => {
+    const epoch = numbers.epoch()
+    const n = await numbers.take(name, o)
+    return { n, epoch, ids: new Map(), entries: [] }
+  }
+
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+  /**
+   * Lets go of a number: first, while this process may have been declared dead since the first `assertAlive` under
+   * it (a reader may have read past it before its writes landed), the docs written under it that still carry it
+   * are stamped with a fresh number and its departures logged again under that one; then every number goes. A
+   * stamp that lands late again is repaired the same way, up to REPAIRS times. Never throws.
+   */
+  const settle = async (h: Held): Promise<void> => {
+    const taken = [h.n]
+    try {
+      let cur = h
+      for (let round = 0; cur.checked && numbers.lost(cur.checked); round++) {
+        const ids = [...cur.ids.values()]
+        const what = `${name}: the docs ${ids.map(String).join(', ') || '(none)'} written under number ${cur.n}`
+        if (round === REPAIRS) {
+          console.error(`@apartx/sync: ${what} kept landing late; they stay below the safe mark until written again`)
+          return
+        }
+        let next: Held
+        try {
+          next = await takeHeld()
+        } catch (e) {
+          console.error(`@apartx/sync: ${what} may have landed after this process could be declared dead, and no fresh number could be taken to stamp them again (${message(e)}); they stay below the safe mark until written again`)
+          return
+        }
+        next.ids = cur.ids
+        next.entries = cur.entries
+        taken.push(next.n)
+        try {
+          if (removals && cur.entries.length > 0) await removals.record(name, cur.entries, { n: next.n })
+          numbers.assertAlive(next.epoch)
+          next.checked = numbers.liveness()
+          // Only docs still carrying the number: one a newer write changed meanwhile carries a higher one already.
+          if (ids.length > 0) {
+            await collection.updateMany({ _id: { $in: ids }, [numberField]: cur.n }, { $set: { [numberField]: next.n } }, { maxTimeMS: numbers.writeTimeoutMs })
+          }
+        } catch (e) {
+          // Not alive enough to stamp yet: try again from the same number with another fresh one.
+          if (e instanceof SyncError && e.code === 'retry') continue
+          console.error(`@apartx/sync: stamping again ${what} failed (${message(e)}); they stay below the safe mark until written again`)
+          return
+        }
+        cur = next
+      }
+    } finally {
+      for (const n of taken) await numbers.release(name, n)
+    }
+  }
+
+  // Numbers of finished transactional writes, by the session whose end settles them.
+  const held = new WeakMap<ClientSession, Held[]>()
+  const holdUntilEnd = (session: ClientSession, h: Held) => {
     const list = held.get(session)
     if (list) {
-      list.push(n)
+      list.push(h)
       return
     }
-    held.set(session, [n])
+    held.set(session, [h])
     session.once('ended', () => {
-      const ns = held.get(session) ?? []
+      const all = held.get(session) ?? []
       held.delete(session)
-      for (const m of ns) void numbers.release(name, m)
+      void Promise.all(all.map(settle))
     })
   }
+
+  /** The current number of each ticket, for `leaving`. */
+  const current = new WeakMap<object, () => Held>()
 
   return {
     projection,
 
     async begin(opts = {}) {
       // Never in the caller's session: every transaction of the collection would collide on the numbers record.
-      let n = await numbers.take(name)
+      let h = await takeHeld()
       let released = false
-      return {
+      // In a transaction the docs become visible at commit: its numbers wait for the session's end.
+      const letGo = (x: Held) => (opts.session?.inTransaction() ? holdUntilEnd(opts.session, x) : settle(x))
+      const ticket: WriteTicket = {
         get n() {
-          return n
+          return h.n
         },
         async ahead(docs) {
           const top = docs.reduce((m, d) => Math.max(m, numberOf(d)), 0)
-          if (top < n) return
+          if (top < h.n) return
           // One take past the doc's number, whatever seq is (a numbers record behind the docs included).
-          const old = n
-          n = await numbers.take(name, { above: top })
-          await numbers.release(name, old)
+          const old = h
+          h = await takeHeld({ above: top })
+          // Nothing written under the old number yet (no `assertAlive` passed): it goes at once, transaction or not.
+          await (old.checked ? letGo(old) : settle(old))
         },
-        assertAlive() {
-          numbers.assertAlive()
+        assertAlive(ids) {
+          numbers.assertAlive(h.epoch)
+          h.checked ??= numbers.liveness()
+          for (const id of ids ?? []) h.ids.set(idKey(id), id)
         },
         async release() {
           if (released) return
           released = true
-          if (opts.session?.inTransaction()) {
-            holdUntilEnd(opts.session, n)
-            return
-          }
-          await numbers.release(name, n)
+          await letGo(h)
         },
       }
+      current.set(ticket, () => h)
+      return ticket
     },
 
     unchanged(before) {
@@ -225,7 +319,14 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         const access = keyOf(d)
         return access === undefined ? [] : [entryOf(d, access)]
       })
-      if (entries.length > 0) await removals.record(name, entries, { n: t.n, ...(opts.session ? { session: opts.session } : {}) })
+      if (entries.length === 0) return
+      // The number the entries are logged under: a ticket of another `writeHooks` counts by its `n` alone.
+      const h = current.get(t)?.()
+      const n = h?.n ?? t.n
+      await removals.record(name, entries, { n, ...(opts.session ? { session: opts.session } : {}) })
+      if (!h || h.n !== n) return
+      h.entries.push(...entries)
+      for (const d of before) h.ids.set(idKey(d._id), d._id)
     },
 
     inserted(doc) {

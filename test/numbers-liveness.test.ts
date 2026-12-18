@@ -1,0 +1,302 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { Collection, Db } from 'mongodb'
+import { mongoNumbers, steppableNumbers, type SteppableNumbers } from '../src/server-mongo/numbers'
+import { mongoRemovals } from '../src/server-mongo/removals'
+import { mongoSource } from '../src/server-mongo/mongo-source'
+import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
+import type { Doc } from '../src/protocol'
+import { useMongo } from './support/mongo'
+
+const freshDb = useMongo()
+
+type Hooks = Partial<Record<string, (args: unknown[], call: () => Promise<unknown>) => Promise<unknown>>>
+
+/** The collection with some driver methods wrapped: `hooks[name](args, call)` decides what the call does. */
+function intercepted(real: Collection<any>, hooks: Hooks): Collection<any> {
+  return new Proxy(real, {
+    get(c, key) {
+      const v = Reflect.get(c, key)
+      if (typeof v !== 'function') return v
+      const hook = typeof key === 'string' ? hooks[key] : undefined
+      if (!hook) return v.bind(c)
+      return (...args: unknown[]) => hook(args, () => v.apply(c, args))
+    },
+  })
+}
+
+const DEAD = 1_000
+
+/**
+ * A writer process and a reaper process on one database, each on its own monotonic clock. `stall()` is the writer
+ * process pausing past the liveness window: the reaper (which saw its beat before) removes its numbers and its
+ * process record; then, on `resume()`, the writer's heartbeat fires before anything else it awaited.
+ */
+async function setup(o: { collection?(real: Collection<any>, s: { stall(): Promise<void> }): Collection<any> } = {}) {
+  const db = freshDb()
+  const real = db.collection('notes')
+  await db.createCollection('notes')
+  const removals = mongoRemovals(db, { now: () => 1_000 })
+  await removals.ensureIndexes()
+  const clock = { writer: 0, reaper: 0 }
+  const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
+  const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+  const stall = async () => {
+    // The reaper's first pass saw the writer's beat; past the window on its own clock, the next removes it.
+    await reaper.tick()
+    clock.reaper += DEAD + 1
+    clock.writer += DEAD + 1
+    await reaper.tick()
+    // The writer resumes: its heartbeat timer fires first, and its beat lands.
+    await writer.tick()
+  }
+  const target = (collection: Collection<any> = real): TrackedTarget => ({
+    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: writer, numberField: '_n', now: () => 5_000 },
+  })
+  const t = tracked(target(o.collection ? o.collection(real, { stall }) : real))
+  const doc = (id: string) => real.findOne({ _id: id as any })
+  const record = () => db.collection<{ _id: string; seq: number; pending: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' })
+  const events = () => db.collection<{ id: string; n: number }>('sync-removals').find({}).sort({ n: 1 }).toArray()
+  return { db, real, t, target, writer, reaper, clock, stall, doc, record, events, removals }
+}
+
+/** The safe mark as a reader would see it now. */
+const safeOf = (numbers: SteppableNumbers) => numbers.safe('notes')
+
+describe('liveness of a writer that was reaped and resumed', () => {
+  it('a ticket taken before the reap does not write after the resumed heartbeat (the gap)', async () => {
+    let s!: Awaited<ReturnType<typeof setup>>
+    s = await setup({
+      collection: (c, { stall }) =>
+        intercepted(c, {
+          async findOne(_, call) {
+            const r = await call()
+            await stall() // between the take and the doc write
+            return r
+          },
+        }),
+    })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0 })
+    await expect(s.t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })).rejects.toMatchObject({ code: 'retry' })
+    expect(await s.doc('a')).toMatchObject({ count: 0, _n: 0 })
+    // The next write, under a number taken after the resume, goes through.
+    const plain = tracked(s.target())
+    await plain.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })
+    expect(await s.doc('a')).toMatchObject({ count: 1 })
+  })
+
+  it("a beat that re-creates its own process record (the reaper removed it) ends the ticket's epoch, without a gap", async () => {
+    const db = freshDb()
+    const clock = { reaper: 0 }
+    const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => 0 })
+    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+    const epoch = writer.epoch()
+    await writer.take('notes')
+    const taken = writer.epoch()
+    expect(taken).toBeGreaterThanOrEqual(epoch)
+    await reaper.tick()
+    clock.reaper += DEAD + 1
+    await reaper.tick()
+    expect(await db.collection('sync-processes').countDocuments({ _id: { $ne: 'x' } as any })).toBe(1) // the reaper's own
+    await writer.tick()
+    expect(writer.epoch()).toBeGreaterThan(taken)
+    expect(() => writer.assertAlive(taken)).toThrowError(expect.objectContaining({ code: 'retry' }))
+    expect(() => writer.assertAlive(writer.epoch())).not.toThrow()
+  })
+
+  it('a doc write that lands after the reap is stamped again under a fresh number, its departure logged again', async () => {
+    let s!: Awaited<ReturnType<typeof setup>>
+    let old: number | undefined
+    s = await setup({
+      collection: (c, { stall }) =>
+        intercepted(c, {
+          async findOneAndUpdate(args, call) {
+            old ??= ((args[1] as { $set: { _n: number } }).$set._n)
+            await stall() // past assertAlive: the write is on its way, and lands after the reap
+            return call()
+          },
+        }),
+    })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
+    expect(old).toBeGreaterThan(0)
+    const after = (await s.doc('a'))!
+    expect(after.scope).toBe('s2')
+    expect(after._n).toBeGreaterThan(old!)
+    // A reader past the reaped number still sees the doc and its departure from s1.
+    const events = await s.events()
+    expect(events.some((e) => e.id === 'a' && e.n === after._n)).toBe(true)
+    expect((await s.record())!.pending).toEqual([])
+    expect(await safeOf(s.writer)).toBeGreaterThanOrEqual(after._n)
+  })
+
+  it('a write that lands in time is not stamped again', async () => {
+    const s = await setup()
+    await s.t.insertOne({ _id: 'a', owner: 'u1', scope: 's1' })
+    const n = (await s.doc('a'))!._n
+    expect((await s.record())!.seq).toBe(n)
+  })
+
+  it('a transaction committed after the reap: its docs are stamped again when the session ends', async () => {
+    const s = await setup()
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    const session = s.db.client.startSession()
+    let old: number
+    try {
+      session.startTransaction()
+      await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } }, { session })
+      old = (await s.real.findOne({ _id: 'a' as any }, { session }))!._n
+      await s.stall()
+      await session.commitTransaction()
+    } finally {
+      await session.endSession()
+    }
+    await vi.waitFor(async () => expect((await s.doc('a'))!._n).toBeGreaterThan(old))
+    await vi.waitFor(async () => expect((await s.record())!.pending).toEqual([]))
+    const after = (await s.doc('a'))!
+    expect((await s.events()).some((e) => e.id === 'a' && e.n === after._n)).toBe(true)
+  })
+
+  it('a transaction ended in time keeps its numbers', async () => {
+    const s = await setup()
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    const session = s.db.client.startSession()
+    try {
+      await session.withTransaction(() => s.t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } }, { session }))
+    } finally {
+      await session.endSession()
+    }
+    await vi.waitFor(async () => expect((await s.record())!.pending).toEqual([]))
+    expect((await s.doc('a'))!._n).toBe((await s.record())!.seq)
+  })
+
+  it('backfill bounds its writes and stamps again a batch that landed after the reap', async () => {
+    const db = freshDb()
+    const clock = { writer: 0, reaper: 0 }
+    const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
+    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+    const raw = db.collection('notes')
+    await raw.insertMany([{ _id: 'a' as any, owner: 'u1' }, { _id: 'b' as any, owner: 'u1' }])
+    const limits: unknown[] = []
+    let old: number | undefined
+    const collection = intercepted(raw, {
+      async updateMany(args, call) {
+        const set = (args[1] as { $set?: Record<string, unknown> }).$set
+        if (!set || !('_n' in set) || old !== undefined) return call()
+        old = set._n as number
+        limits.push((args[2] as { maxTimeMS?: number }).maxTimeMS)
+        await reaper.tick()
+        clock.reaper += DEAD + 1
+        clock.writer += DEAD + 1
+        await reaper.tick()
+        await writer.tick()
+        return call()
+      },
+    })
+    const source = mongoSource<{ user: string }, Doc>({ collection, accessField: 'owner', access: (c) => [c.user], numbers: writer })
+    expect(await source.backfill()).toEqual({ stamped: 2 })
+    expect(limits).toEqual([writer.writeTimeoutMs])
+    for (const d of await raw.find().toArray()) expect(d._n).toBeGreaterThan(old!)
+  })
+})
+
+describe('the reaper', () => {
+  it("does not count its own blind time: after a pass older than 2 × heartbeatMs, every process's clock starts again", async () => {
+    const db = freshDb()
+    const clock = { mono: 0 }
+    const victim = steppableNumbers(db, { deadAfterMs: DEAD })
+    await victim.take('notes')
+    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, heartbeatMs: 100, monotonic: () => clock.mono })
+    await reaper.tick()
+    // The reaper itself was blind (stalled, or the database unreachable) past the window.
+    clock.mono += DEAD + 1
+    await reaper.tick()
+    const pending = async () => (await db.collection<{ pending: unknown[] }>('sync-numbers').findOne({ _id: 'notes' as any }))!.pending
+    expect(await pending()).toHaveLength(1)
+    // Seen again, the victim's beat stays still for the window: reaped.
+    for (let i = 0; i < 11; i++) {
+      clock.mono += 100
+      await reaper.tick()
+    }
+    expect(await pending()).toEqual([])
+  })
+})
+
+describe('start and stop', () => {
+  it('start() during a pending stop() leaves one heartbeat, which the next stop() ends', async () => {
+    const d = freshDb()
+    let beats = 0
+    let block: Promise<void> | null = null
+    const wrapped = {
+      collection: (name: string) => {
+        const c = d.collection(name)
+        if (name !== 'sync-processes') return c
+        const updateOne = c.updateOne.bind(c)
+        c.updateOne = (async (...args: Parameters<typeof updateOne>) => {
+          beats++
+          if (block) await block
+          return updateOne(...args)
+        }) as never
+        return c
+      },
+      createCollection: d.createCollection.bind(d),
+    } as unknown as Db
+    const numbers = mongoNumbers(wrapped, { heartbeatMs: 20 })
+    let unblock!: () => void
+    block = new Promise((r) => (unblock = r))
+    numbers.start()
+    await vi.waitFor(() => expect(beats).toBe(1))
+    const stopping = numbers.stop()
+    block = null
+    numbers.start()
+    unblock()
+    await stopping
+    await new Promise((r) => setTimeout(r, 100))
+    await numbers.stop()
+    const after = beats
+    await new Promise((r) => setTimeout(r, 150))
+    expect(beats).toBe(after)
+  })
+})
+
+describe('writes of many documents', () => {
+  it('insertMany takes one number per batch', async () => {
+    const { t, real } = await setup()
+    await t.insertMany([1, 2, 3, 4, 5].map((i) => ({ _id: `i${i}`, owner: 'u1' })), { batch: 2 })
+    const numbers = (await real.find().sort({ _id: 1 }).toArray()).map((d) => d._n)
+    expect(numbers[0]).toBe(numbers[1])
+    expect(numbers[2]).toBe(numbers[3])
+    expect(new Set(numbers).size).toBe(3)
+    expect(numbers[4]).toBeGreaterThan(numbers[2])
+  })
+})
+
+describe('a lost numbers record', () => {
+  it('the first number taken is above every number the docs of the collection carry', async () => {
+    const db = freshDb()
+    const raw = db.collection('notes')
+    await raw.insertMany([
+      { _id: 'a' as any, owner: 'u1', _n: 500 },
+      { _id: 'b' as any, owner: 'u1', _n: 40 },
+      { _id: 'c' as any, owner: 'u1', _n: 'junk' },
+    ])
+    const numbers = steppableNumbers(db)
+    const source = mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers })
+    await tracked(source).insertOne({ _id: 'd', owner: 'u1' })
+    expect((await raw.findOne({ _id: 'd' as any }))!._n).toBe(501)
+  })
+
+  it('ensureIndexes creates the record from the docs; an existing record is left alone', async () => {
+    const db = freshDb()
+    const raw = db.collection('notes')
+    await raw.insertOne({ _id: 'a' as any, owner: 'u1', _n: 77 })
+    const numbers = steppableNumbers(db)
+    mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers })
+    await numbers.ensureIndexes()
+    expect(await numbers.safe('notes')).toBe(77)
+    await raw.updateOne({ _id: 'a' as any }, { $set: { _n: 1_000 } })
+    const again = steppableNumbers(db)
+    mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers: again })
+    await again.ensureIndexes()
+    expect(await again.safe('notes')).toBe(77)
+  })
+})

@@ -7,6 +7,7 @@ import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHi
 import type { Numbers } from './numbers'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
+import { writeHooks, type WriteHooks } from './write-hooks'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
@@ -53,7 +54,10 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
    * `MongoClient`: a pull reads all three in one session of that client.
    */
   numbers: Numbers
-  /** The doc field holding the change number of the doc's last write; default `'_n'`. */
+  /**
+   * The doc field holding the change number of the doc's last write; default `'_n'`. Only the stored name: on the
+   * wire the number is always `_n` (a doc goes out with it as `_n`), and a CRUD write may set neither field.
+   */
   numberField?: string
   /** Wall clock: the age of a checkpoint against the removal log's TTL, and `removedAt` of a CRUD remove. */
   now?(): number
@@ -306,6 +310,16 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   const { accessField, removedAt, removals, numbers } = o
   const numberField = o.numberField ?? '_n'
   const name = collection.collectionName
+  // A lost numbers record would restart the numbers below those devices have read past: the first take (and
+  // `ensureIndexes`) starts it again above the highest number a doc carries. Read through the number index when
+  // there is one (no access field and no `indexKeys`), else by a scan, once per process and only when the record is missing.
+  numbers.register(name, async () => {
+    const [top] = await collection
+      .find({ [numberField]: { $gte: 0 } }, { projection: { [numberField]: 1 }, sort: { [numberField]: -1 }, limit: 1, readConcern: { level: 'majority' } })
+      .toArray()
+    const v = top?.[numberField]
+    return typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 0
+  })
   // accessField leads the index; updatedAt, the number and removedAt change on writes that must not move a doc
   // in a snapshot
   const snapshotFields = byAccess
@@ -545,6 +559,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return { changes, checkpoint: { s: last.map(encodeKey), n: n0, r: r0, a, ts: ts0 }, hasMore: true }
   }
 
+  /** The write rules `backfill` takes its tickets from, made at its first batch. */
+  let hooks: WriteHooks | undefined
+
   const source: MongoSource<Ctx, T> = {
     options: {
       collection,
@@ -638,14 +655,19 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         const ids = (await collection.find(filter, { projection: { _id: 1 }, sort: { _id: 1 }, limit: batch, readConcern: { level: 'majority' } }).toArray()).map((d) => d._id)
         if (ids.length === 0) return { stamped }
         lastId = ids[ids.length - 1]
-        const n = await numbers.take(name)
+        // A ticket like any write's: bounded in time, and stamped again should it land after a reap.
+        const ticket = await (hooks ??= writeHooks(source)).begin()
         try {
-          numbers.assertAlive()
+          ticket.assertAlive(ids)
           // Conditional: a doc a tracked write numbered meanwhile now has a valid number and is left alone.
-          const r = await collection.updateMany({ _id: { $in: ids }, ...invalid }, { $set: { [numberField]: n } }, { writeConcern: { w: 'majority' } })
+          const r = await collection.updateMany(
+            { _id: { $in: ids }, ...invalid },
+            { $set: { [numberField]: ticket.n } },
+            { writeConcern: { w: 'majority' }, maxTimeMS: numbers.writeTimeoutMs },
+          )
           stamped += r.modifiedCount
         } finally {
-          await numbers.release(name, n)
+          await ticket.release()
         }
       }
     },
@@ -781,7 +803,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
 
     return {
-      protectedFields: [...(accessField ? [accessField] : []), u, numberField, ...(removedAt ? [removedAt] : [])],
+      // `_n` as well: the wire name of the number, whatever the number field (a client's own `_n` is never stored).
+      protectedFields: [...new Set([...(accessField ? [accessField] : []), u, numberField, '_n', ...(removedAt ? [removedAt] : [])])],
 
       async insert(ctx, doc, w) {
         if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {

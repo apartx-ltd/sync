@@ -19,12 +19,37 @@ export interface Numbers {
    * majority; with `session` (a causally consistent one, not in a transaction) in it, like the reads after it.
    */
   safe(collection: string, o?: { session?: ClientSession }): Promise<number>
-  /** Throws SyncError('retry') when this process may already have been declared dead. */
-  assertAlive(): void
+  /**
+   * The liveness epoch of this process. It grows with each beat after which this process may have been declared
+   * dead meanwhile: a beat landing more than half of `deadAfterMs` after the one before, or one that re-created
+   * the process record (the reaper had removed it). A number taken under one epoch must not be written under
+   * another: read it before `take` and pass it to `assertAlive`.
+   */
+  epoch(): number
+  /**
+   * Throws SyncError('retry') when this process may already have been declared dead: its last beat is older than
+   * half of `deadAfterMs`, or, with `epoch`, the epoch moved on since that value was read.
+   */
+  assertAlive(epoch?: number): void
+  /** The epoch and the monotonic time now, for `lost`. */
+  liveness(): Liveness
+  /**
+   * Whether this process may have been declared dead since `mark`: the epoch moved on, or more than half of
+   * `deadAfterMs` went by (a write that passed `assertAlive` at `mark` may then land after its number was reaped).
+   */
+  lost(mark: Liveness): boolean
+  /**
+   * Registers how to read the highest number the docs of `collection` carry. When the collection has no numbers
+   * record (it was never written, or the record was lost), the first `take` of this instance and `ensureIndexes`
+   * create it with `seq` at least that number, so no new number falls below one devices may have read past.
+   * `mongoSource` registers its collection; idempotent, the last registration wins.
+   */
+  register(collection: string, top: () => Promise<number>): void
   /** Starts the heartbeat and the reaper; idempotent. `take` throws until it is called. */
   start(): void
   /** Stops the heartbeat and the reaper and makes a last attempt at the releases that failed; `take` throws after it. */
   stop(): Promise<void>
+  /** Creates the collections and the index of the numbers, and the records of the registered collections that have none. */
   ensureIndexes(): Promise<void>
   /**
    * The longest a doc write under one of these numbers may take (`maxTimeMS`): short of the half of `deadAfterMs`
@@ -33,12 +58,22 @@ export interface Numbers {
   readonly writeTimeoutMs: number
 }
 
+/** A point of this process's liveness: its epoch and its monotonic time (see `Numbers.lost`). */
+export interface Liveness {
+  readonly epoch: number
+  readonly at: number
+}
+
 export interface MongoNumbersOptions {
   /** The collection of service records; default `'sync-numbers'`. */
   collectionName?: string
   /** The collection of process records `{ _id: by, beat }`; default `'sync-processes'`. */
   processesName?: string
-  /** Interval of the heartbeat and of the reaper; default 5000. */
+  /**
+   * Interval of the heartbeat and of the reaper; default 5000. A reaper pass coming more than twice this after the
+   * previous successful one (the reaper itself stalled, or the database was out of reach) judges no process: every
+   * process's clock starts again from it.
+   */
   heartbeatMs?: number
   /** A process whose beat has not changed for this long, on the reaper's own monotonic clock, is dead; default 30000. */
   deadAfterMs?: number
@@ -107,13 +142,47 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
   const by = crypto.randomUUID()
 
   let beat = 0
-  let lastBeatAt = monotonic()
+  // No beat yet: `assertAlive` throws until the first one lands.
+  let lastBeatAt = -Infinity
   let beaten = false
+  let epoch = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let running: Promise<void> | undefined
   let started = false
+  /** Grows with each `start()`: a tick of an earlier start never schedules the next one. */
+  let generation = 0
   /** For each other process: its last seen `beat` and our monotonic time at which that value first showed up. */
   const seen = new Map<string, { beat: number; since: number }>()
+  /** The end of the reaper's last successful pass, on the monotonic clock. */
+  let reapedAt: number | undefined
+
+  /** How to read the highest number of each registered collection's docs, and the seeding done once per collection. */
+  const tops = new Map<string, () => Promise<number>>()
+  const seeds = new Map<string, Promise<void>>()
+
+  /** Creates the record of `collection` from its docs when it has none; once per collection, again after a failure. */
+  function seeded(collection: string): Promise<void> | undefined {
+    const top = tops.get(collection)
+    if (!top) return undefined
+    let p = seeds.get(collection)
+    if (!p) {
+      p = (async () => {
+        if (await records.findOne({ _id: collection }, { projection: { _id: 1 }, readConcern: { level: 'majority' } })) return
+        const n = await top()
+        if (!(n > 0)) return
+        // `$max`: a take that created the record meanwhile keeps its higher seq.
+        await records
+          .updateOne({ _id: collection }, { $max: { seq: n } }, { upsert: true, ...MAJORITY })
+          .catch(async (e: { code?: number }) => {
+            if (e.code !== DUPLICATE_KEY) throw e
+            await records.updateOne({ _id: collection }, { $max: { seq: n } }, MAJORITY)
+          })
+      })()
+      seeds.set(collection, p)
+      p.catch(() => seeds.delete(collection))
+    }
+    return p
+  }
 
   /** Releases whose write failed, as `collection\0n`: retried on every tick until they succeed. */
   const unreleased = new Map<string, { collection: string; n: number }>()
@@ -134,12 +203,25 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     }
   }
 
-  async function beatOnce(): Promise<void> {
+  /** One beat at a time: a first `take` and the first tick share it, so neither counts the other's as a re-creation. */
+  let beating: Promise<void> | undefined
+  function beatOnce(): Promise<void> {
+    beating ??= beatNow().finally(() => {
+      beating = undefined
+    })
+    return beating
+  }
+
+  async function beatNow(): Promise<void> {
     const next = beat + 1
-    await processes.updateOne({ _id: by }, { $set: { beat: next, at: new Date(now()) } }, { upsert: true, ...MAJORITY })
+    const r = await processes.updateOne({ _id: by }, { $set: { beat: next, at: new Date(now()) } }, { upsert: true, ...MAJORITY })
+    const at = monotonic()
+    // Measured once the beat landed: a pause during the beat itself counts too. A record re-created means the
+    // reaper judged this process dead, its numbers in flight included.
+    if (beaten && (at - lastBeatAt > deadAfterMs / 2 || r.upsertedCount > 0)) epoch++
     beat = next
     beaten = true
-    lastBeatAt = monotonic()
+    lastBeatAt = at
   }
 
   async function reap(): Promise<void> {
@@ -151,6 +233,10 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       if (!beats.has(id)) beats.set(id, -1)
     }
     beats.delete(by)
+    // The reaper was blind since its last pass (it stalled, or the database was out of reach, an election): a beat
+    // may have changed and changed back unseen, or failed to land, so no process's stillness counts from before.
+    const blind = reapedAt !== undefined && monotonic() - reapedAt > 2 * heartbeatMs
+    if (blind) for (const entry of seen.values()) entry.since = monotonic()
     for (const [id, current] of beats) {
       const prev = seen.get(id)
       if (!prev || prev.beat !== current) {
@@ -164,6 +250,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       seen.delete(id)
     }
     for (const id of seen.keys()) if (!beats.has(id)) seen.delete(id)
+    reapedAt = monotonic()
   }
 
   /** One beat and one reaper pass; the reaper runs even when the beat failed, and the first failure is rethrown. */
@@ -184,26 +271,29 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
   }
 
   /** A background tick: a failure is reported, `assertAlive` handles a beat that stays behind. */
-  function background(): void {
-    running = tick()
+  function background(gen: number): void {
+    const p: Promise<void> = tick()
       .catch((e: unknown) => {
         const message = e instanceof Error ? e.message : String(e)
         console.warn(`@apartx/sync: change numbers heartbeat or reaper failed: ${message}`)
       })
       .finally(() => {
-        running = undefined
-        if (started) schedule()
+        if (running === p) running = undefined
+        // A tick of an earlier start (one `stop()` ended while it ran) never schedules: one chain only.
+        if (started && gen === generation) schedule(gen)
       })
+    running = p
   }
 
-  function schedule(): void {
-    timer = setTimeout(background, heartbeatMs)
+  function schedule(gen: number): void {
+    timer = setTimeout(() => background(gen), heartbeatMs)
     timer.unref?.()
   }
 
   async function take(collection: string, o: { above?: number } = {}): Promise<number> {
     const above = o.above ?? 0
     if (!Number.isFinite(above)) throw new SyncError('bad_request', 'above must be a finite number')
+    await seeded(collection)
     // A process that has not beaten yet is unknown to the reaper: its numbers would never be reaped.
     if (!beaten) await beatOnce()
     const update = [
@@ -249,15 +339,25 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       if (!doc.pending?.length) return doc.seq
       return Math.min(...doc.pending.map((p) => p.n)) - 1
     },
-    assertAlive() {
+    epoch: () => epoch,
+    assertAlive(e) {
       if (monotonic() - lastBeatAt > deadAfterMs / 2) {
         throw new SyncError('retry', 'this process has not beaten for long enough to be declared dead')
       }
+      if (e !== undefined && e !== epoch) {
+        throw new SyncError('retry', 'this process may have been declared dead since its number was taken')
+      }
+    },
+    liveness: () => ({ epoch, at: monotonic() }),
+    lost: (mark) => mark.epoch !== epoch || monotonic() - mark.at > deadAfterMs / 2,
+    register(collection, top) {
+      tops.set(collection, top)
+      seeds.delete(collection)
     },
     start() {
       if (started) return
       started = true
-      background()
+      background(++generation)
     },
     async stop() {
       started = false
@@ -273,6 +373,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
         })
       }
       await records.createIndex({ 'pending.by': 1 })
+      for (const collection of tops.keys()) await seeded(collection)
     },
     tick,
     running: () => started,

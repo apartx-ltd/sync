@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { Meteor } from 'meteor/meteor'
 import { Mongo, MongoInternals } from 'meteor/mongo'
 import { settleAll, trackedCollection } from '@apartx/sync/server-mongo'
-import type { PublishRules, Published, WriteHooks } from '@apartx/sync/server-mongo'
+import type { PublishRules, Published, WriteHooks, WriteTicket } from '@apartx/sync/server-mongo'
 import { SyncError } from '@apartx/sync/server'
 import type { Collection as DriverCollection } from 'mongodb'
 import { register, server } from './state'
@@ -226,7 +226,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const ticket = await hooks.begin()
     try {
       const stamped = hooks.insert(withId, ticket)
-      ticket.assertAlive()
+      ticket.assertAlive([stamped._id])
       const id = await (super.insertAsync as any)(stamped, options)
       hooks.inserted(stamped)
       return id
@@ -261,15 +261,14 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         const [before] = await this.#project(sel)
         if (!before) {
           if (!opts.upsert) return opts._returnObject ? { numberAffected: 0 } : 0
-          ticket.assertAlive()
-          const inserted = await this.#upsertInsert(sel, stamp(ticket), replacement, opts)
+          const inserted = await this.#upsertInsert(sel, stamp(ticket), replacement, opts, ticket)
           // A doc of the selector appeared since the read: it is written as an update, from a read of it.
           if (inserted === AGAIN) continue
           return inserted
         }
         await ticket.ahead([before])
         if (moves) await hooks.leaving([before], ticket)
-        ticket.assertAlive()
+        ticket.assertAlive([before._id])
         // Applies only while the doc holds the number and tracked fields read; otherwise (changed, or gone from the
         // selector) it reads again.
         const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket), rest)
@@ -314,7 +313,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         await ticket.ahead(docs)
         // Logged before the removal; an entry for a doc that then stays is harmless (a read checks the doc again).
         await hooks.leaving(docs, ticket)
-        ticket.assertAlive()
+        ticket.assertAlive(ids)
         // Only a doc still holding the number and tracked values read is removed, so its log entry is the one it
         // really leaves; a doc changed meanwhile is read again by the next batch.
         removed = count(await (super.removeAsync as any)({ $and: [sel, { $or: docs.map((d) => this.#guard(d)) }] }, options))
@@ -395,7 +394,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         // included. Liveness is checked right before each write, so a pause mid-pass starts no write under a
         // reaped number.
         const results = await settleAll(docs, WIDTH, (d) => {
-          ticket.assertAlive()
+          ticket.assertAlive([d._id])
           return (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, stamped, write)
         })
         const written = docs.filter((_, k) => results[k]?.status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
@@ -461,7 +460,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
    * doc it did not read. A duplicate key on a doc the selector now matches answers AGAIN, and the caller writes that
    * doc as an update (`ahead`, its departure logged); any other duplicate key is the caller's error.
    */
-  async #upsertInsert(sel: Record<string, any>, stamped: Record<string, any>, replacement: boolean, options: any): Promise<any> {
+  async #upsertInsert(sel: Record<string, any>, stamped: Record<string, any>, replacement: boolean, options: any, ticket: WriteTicket): Promise<any> {
     const hooks = this.hooks
     const doc = { ...stamped }
     const fromSelector = typeof sel._id === 'string' ? sel._id : typeof sel._id?.$eq === 'string' ? sel._id.$eq : undefined
@@ -484,6 +483,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       }
     }
     const absent = { [this.#published!.source.options.numberField]: { $lt: 0 } }
+    ticket.assertAlive([id])
     let result: any
     try {
       result = await (super.updateAsync as any)({ $and: [filter, absent] }, doc, { ...options, _returnObject: true })

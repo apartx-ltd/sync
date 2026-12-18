@@ -133,8 +133,13 @@ describe('mongoNumbers', () => {
       numbers.start()
       await vi.waitFor(() => expect(warn).toHaveBeenCalled())
       expect(String(warn.mock.calls[0]?.[0])).toContain('beat down')
-      clock.mono += 1001
-      await vi.waitFor(async () => expect((await col.findOne({ _id: 'c' }))?.pending).toEqual([]))
+      // The clock moves at about real speed: each reaper pass comes well within 2 × heartbeatMs of the last one.
+      const ticking = setInterval(() => (clock.mono += 2), 2)
+      try {
+        await vi.waitFor(async () => expect((await col.findOne({ _id: 'c' }))?.pending).toEqual([]), { timeout: 15_000 })
+      } finally {
+        clearInterval(ticking)
+      }
     } finally {
       await numbers.stop()
       warn.mockRestore()
