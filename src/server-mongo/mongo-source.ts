@@ -587,15 +587,33 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
     async backfill({ batch = 1000 } = {}) {
       if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
-      const missing = { [numberField]: { $exists: false } }
+      // Not a non-negative safe integer (what `numberOf` accepts): absent, null, a string, negative, a float, NaN.
+      const v = `$${numberField}`
+      const invalid = {
+        $expr: {
+          $not: [
+            {
+              $cond: [
+                { $in: [{ $type: v }, ['int', 'long', 'double']] },
+                { $and: [{ $gte: [v, 0] }, { $lte: [v, Number.MAX_SAFE_INTEGER] }, { $eq: [v, { $trunc: v }] }] },
+                false,
+              ],
+            },
+          ],
+        },
+      }
       let stamped = 0
+      let lastId: unknown
       for (;;) {
-        const ids = (await collection.find(missing, { projection: { _id: 1 }, sort: { _id: 1 }, limit: batch, readConcern: { level: 'majority' } }).toArray()).map((d) => d._id)
+        const filter = lastId === undefined ? invalid : { ...invalid, _id: { $gt: lastId } }
+        const ids = (await collection.find(filter, { projection: { _id: 1 }, sort: { _id: 1 }, limit: batch, readConcern: { level: 'majority' } }).toArray()).map((d) => d._id)
         if (ids.length === 0) return { stamped }
+        lastId = ids[ids.length - 1]
         const n = await numbers.take(name)
         try {
           numbers.assertAlive()
-          const r = await collection.updateMany({ _id: { $in: ids }, ...missing }, { $set: { [numberField]: n } }, { writeConcern: { w: 'majority' } })
+          // Conditional: a doc a tracked write numbered meanwhile now has a valid number and is left alone.
+          const r = await collection.updateMany({ _id: { $in: ids }, ...invalid }, { $set: { [numberField]: n } }, { writeConcern: { w: 'majority' } })
           stamped += r.modifiedCount
         } finally {
           await numbers.release(name, n)

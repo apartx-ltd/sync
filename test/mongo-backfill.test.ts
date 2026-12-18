@@ -106,3 +106,39 @@ describe('backfill of change numbers', () => {
     expect(live(r.changes)).toEqual(['d'])
   })
 })
+
+describe('backfill of invalid numbers', () => {
+  it('stamps docs whose _n is null, a string, negative, a float or NaN, and the read error is gone', async () => {
+    const s = await setup()
+    await s.collection.insertMany([
+      { _id: 'a', owner: 'u1', _n: null },
+      { _id: 'b', owner: 'u1', _n: 'x' },
+      { _id: 'c', owner: 'u1', _n: -3 },
+      { _id: 'd', owner: 'u1', _n: 1.5 },
+      { _id: 'e', owner: 'u1', _n: NaN },
+      { _id: 'f', owner: 'u1' },
+    ] as any[])
+    const good = await s.w.insertOne({ _id: 'g', owner: 'u1' } as any).then(() => s.collection.findOne({ _id: 'g' } as any))
+    await expect(s.pull()).rejects.toThrow('backfill')
+    expect(await s.source.backfill({ batch: 2 })).toEqual({ stamped: 6 })
+    expect((await s.collection.findOne({ _id: 'g' } as any))!._n).toBe(good!._n)
+    const { seen } = await s.drain()
+    expect(seen.sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  })
+
+  it('does not spin when the conditional update of a found doc matches nothing', async () => {
+    const s = await setup()
+    await s.legacy(['a', 'b', 'c'])
+    let calls = 0
+    const stubbed = new Proxy(s.collection, {
+      get(t, k) {
+        if (k === 'updateMany') return async () => (calls++, { modifiedCount: 0 })
+        const v = (t as any)[k]
+        return typeof v === 'function' ? v.bind(t) : v
+      },
+    })
+    const source = mongoSource<Ctx, Note>({ collection: stubbed, accessField: 'owner', access: (c) => [c.user], removals: mongoRemovals(freshDb()), numbers: s.numbers })
+    expect(await source.backfill({ batch: 2 })).toEqual({ stamped: 0 })
+    expect(calls).toBe(2)
+  })
+})
