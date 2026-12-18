@@ -255,11 +255,14 @@ describe('numbered writes in the simulator', () => {
   for (const v of variants) {
     it(`BROKEN: ${v.name} — a violation within ${VARIANT_SEEDS} seeds`, async () => {
       // `npm test` runs the pinned seed; `npm run test:sim` searches every seed from 1, stopping at the first.
-      const caught = scale > 0 ? await firstViolation(v, 1, VARIANT_SEEDS) : await firstViolation(v, v.seed, v.seed)
+      // `npm run test:worker` searches too: the seeds are pinned in the mixed mode (even seeds in a worker), and
+      // here every seed runs in one.
+      const search = scale > 0 || process.env.SYNC_WORKER === '1'
+      const caught = search ? await firstViolation(v, 1, VARIANT_SEEDS) : await firstViolation(v, v.seed, v.seed)
       expect(caught, `no violation in ${VARIANT_SEEDS} seeds`).not.toBeNull()
-      if (scale > 0) console.log(`BROKEN: ${v.name}: seed ${caught!.seed}: ${caught!.message}`)
+      if (search) console.log(`BROKEN: ${v.name}: seed ${caught!.seed}: ${caught!.message}`)
       // The first violation must be the one the defect breaks, not an incidental one.
       expect(caught!.message, `seed ${caught!.seed} broke another invariant`).toMatch(v.expect)
-    }, scale > 0 ? VARIANT_SEEDS * 10_000 : timeout)
+    }, scale > 0 || process.env.SYNC_WORKER === '1' ? VARIANT_SEEDS * 10_000 : timeout)
   }
 })

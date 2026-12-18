@@ -72,7 +72,7 @@ const one = await sync.collections.notes.findOneAsync('note-1')
 const handle = sync.collections.notes.find({ projectId: 'project-1' }).observe((docs) => render(docs))
 handle.stop()
 
-// online, syncing, lastSyncedAt, error. `status` is also a Svelte store.
+// online, syncing, lastSyncedAt, error, pending, upgrade. `status` is also a Svelte store.
 sync.status.subscribe(({ syncing, error }) => showSpinner(syncing, error))
 ```
 
@@ -108,6 +108,9 @@ after a second. Without a running scheduler nothing re-runs it: call `sync.pull(
 refetches a stream that misses server docs; a lighter check also runs on its own about once a day per stream
 (`reconcileAfter`). Bumping a collection's `version` drops its local copy
 and refetches it. `sync.stop()` / `sync.start()` pause and resume the scheduler; `sync.close()` shuts down.
+`app` (the app's own version, sent with every request) lets the server refuse an old app: it answers
+`upgrade_required`, `status.upgrade` turns true and syncing stops until the page reloads (see
+[Protocol version and upgrades](#protocol-version-and-upgrades)).
 
 Indexes drive local queries: a selector is served from an index only when every field of it has a usable
 condition (equality on all fields, the last may be a range); otherwise the collection is scanned.
@@ -274,7 +277,8 @@ const sync = mongoSyncServer<Ctx>({
   db,
   identify: (ctx) => ctx.userId,
   // Optional: journal: { keep, runTimeout, ttlDays, collectionName }, removals: { ttlDays, collectionName },
-  // limits, classify, onError, signal, now.
+  // numbers: { collectionName, processesName, heartbeatMs, deadAfterMs }, minApp, limits, classify, onError,
+  // signal, now.
 })
 
 const notes = sync.publish(notesDef, {
@@ -283,7 +287,8 @@ const notes = sync.publish(notesDef, {
   fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 },     // the client's Note shape
 })
 
-// Writes go to the returned object: it stamps updatedAt, logs removals and scope moves, and signals.
+// Writes go to the returned object: it takes a change number, stamps `_n` and updatedAt, logs removals and scope
+// moves, and signals.
 await notes.updateOne({ _id: 'note-1' }, { $set: { title: 'Renamed' } })
 await notes.deleteOne({ _id: 'note-2' })
 
@@ -319,8 +324,13 @@ export const handle = sync.handler({
   name throws. A method named like a built-in CRUD mutation of a published collection (`<name>/insert`,
   `<name>/update`, `<name>/remove`) overrides it. The journal exists whether or not there are mutations.
 - **`start()` / `stop()`**: one set of change numbers (`options.numbers`, see `mongoNumbers`) serves every
-  published collection. Its heartbeat starts with the first request or tracked write, or with `start()`
-  (idempotent); call `stop()` on shutdown. After `stop()` tracked writes throw until `start()`.
+  published collection (see [How the feed is ordered](#how-the-feed-is-ordered)). Its heartbeat starts with the
+  first request or tracked write, or with `start()` (idempotent); call `stop()` on shutdown. After `stop()`
+  tracked writes throw until `start()`. The numbers' `take` on an instance nobody started (the lower-level
+  `mongoNumbers`) throws too.
+- **`minApp(app)`** is `createSyncServer`'s: `false` answers a client's app version `upgrade_required` (see
+  [Protocol version and upgrades](#protocol-version-and-upgrades)).
+- **`backfill`** on each `Published` (and on a `mongoSource`): see [Existing collections](#existing-collections).
 - **`ensureIndexes()`** creates the indexes of every published source, of the removal log, of the journal and of
   the change numbers.
   Run it before serving: the queries are hinted, so a missing index fails the pull.
@@ -350,8 +360,9 @@ export const handle = sync.handler({
 The object `publish` returns (and `tracked(source, { signal })`, which it is built from) has the driver's
 write methods, each taking the driver's options last: `insertOne`, `insertMany`, `updateOne`, `updateMany`,
 `replaceOne`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndDelete`, `bulkWrite`. Every write stamps
-`updatedAt` (a caller's value is overwritten), logs the removals and scope moves it causes, and signals the
-access values it touched.
+`updatedAt` and the change number `_n` (a caller's values are overwritten), logs the removals and scope moves it
+causes, and signals the access values it touched. The writes go in the order of
+[How the feed is ordered](#how-the-feed-is-ordered): number, trace, conditional doc write.
 
 - `insertOne`, `insertMany`: every `_id` must be a string. `insertMany` inserts in one driver call
   (`ordered` is passed on) and signals each access value once; when the driver fails midway (a duplicate key)
@@ -383,12 +394,15 @@ access values it touched.
   a transaction aborts the log entries with the write. Two caveats. The signals are not transactional: they
   fire when the write returns, so an aborted transaction leaves an extra signal behind, which only makes
   clients pull once more. And outside a transaction the removal-log write does not take the caller's
-  `writeConcern`. **A transaction must commit within `lagMs`** (default 10 s) of its first tracked write, or raise
-  `lagMs` (see the `lagMs` constraint under [Limits](#limits)): `updatedAt` and a removal event's `at` are stamped
-  at write time but become visible only at commit, and a pull that moves its checkpoint past them before the
-  commit misses the update and the removal or move event until reconciliation.
-- A write that fails after the document was changed (logging a removal failed) rejects although the write is
-  applied; reconciliation repairs the missing event.
+  `writeConcern`. **A transaction needs no time limit of its own**: the change number of a write inside it is
+  taken outside the session, and when the write finishes it is held in flight until the session ends (commit or
+  abort; end every session with `endSession` or `withSession`). Readers stay before that number meanwhile, so
+  they miss nothing; devices keep receiving other changes, and their position stands before the held number
+  (the same docs may be sent again).
+- The departure is logged before the doc is written, so a write that fails while logging changed nothing. A
+  write that fails after the doc was changed (the signal or a later step) rejects although the write is applied.
+- A process declared dead (it stopped beating for `deadAfterMs`) that wakes up in the middle of a write does not
+  finish it: the write fails with `retry`, and the caller repeats it.
 
 **When the re-read is skipped.** To notice that an update moved a doc to another access value or scope, an
 update reads the doc before and after the write. That is only needed when the modifier touches the access field
@@ -429,16 +443,20 @@ together. Each can be used on its own, for a setup the facade does not fit:
 ```ts
 import { MongoClient } from 'mongodb'
 import { createSyncServer, fetchHandler, SyncError } from '@apartx/sync/server'
-import { mongoRemovals, mongoSource, tracked } from '@apartx/sync/server-mongo'
+import { mongoNumbers, mongoRemovals, mongoSource, tracked } from '@apartx/sync/server-mongo'
 
 type Ctx = { userId: string; projectIds: string[] }
 
 const db = new MongoClient(process.env.MONGO_URL!).db()
 const removals = mongoRemovals(db) // a log of removals and scope moves, kept 30 days
 await removals.ensureIndexes()
+const numbers = mongoNumbers(db) // the change numbers, one set for all the sources of this process
+await numbers.ensureIndexes()
+numbers.start() // the heartbeat; `take` (so every write) throws until it runs. `await numbers.stop()` on shutdown
 
 const notes = mongoSource<Ctx, Note>({
   collection: db.collection('notes'),
+  numbers,                           // required; `numberField` (default '_n') names the stored field
   accessField: 'projectId',          // a doc is visible when its projectId is one of access(ctx)
   access: (ctx) => ctx.projectIds,
   scope: (scope) => {                // the scope string comes from the client: validate it
@@ -451,14 +469,15 @@ const notes = mongoSource<Ctx, Note>({
   fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 }, // the client's Note shape
   removals,
 })
-for (const key of notes.requiredIndexes()) await db.collection('notes').createIndex(key)
+await notes.ensureIndexes() // refuses a standalone server (a replica set is required); creates the source's indexes
+await notes.backfill() // once, on a collection that existed before; see "Existing collections"
 
 const server = createSyncServer<Ctx>({
   identify: (ctx) => ctx.userId,
   sources: { notes },
 })
 
-// Writes go through `tracked`: it stamps updatedAt and logs removals and scope moves.
+// Writes go through `tracked`: it takes a change number, stamps `_n` and updatedAt, and logs removals and scope moves.
 const notesWrites = tracked(notes, { signal: (keys) => server.changed('notes', keys) })
 await notesWrites.updateOne({ _id: 'note-1' }, { $set: { title: 'Renamed' } })
 await notesWrites.deleteOne({ _id: 'note-2' })
@@ -482,8 +501,8 @@ data to a page of docs before it is sent. `removedAt` turns a soft-removal field
 With `accessField`/`access`, a stream loads in two phases. The first load (and the one after a reset) is a
 snapshot read in the order of the index `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`, so the scope's
 own conditions bound the index scan however many access values the caller has; name in `snapshotIndex` the
-fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by `updatedAt`
-from the moment the snapshot started, which picks up everything written meanwhile. Every field of
+fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by change number
+from the safe mark read before the snapshot started, which picks up everything written meanwhile. Every field of
 `snapshotIndex` must hold a string, a number or a Date on every synced doc; the types may be mixed in one
 field (docs arrive in index order: numbers, strings, Dates). Anything else there (no field, `null`, a boolean,
 an object) fails the pull: the client sees `internal`, and the error naming the doc and the field goes to the
@@ -517,6 +536,64 @@ keyed by it); `mongoSource` caches `access(ctx)` that way. An unknown collection
 (`limits`); a source error other than `SyncError` is reported to `onError` and reaches the client as
 `internal`. The client's `httpTransport` only polls; to push changes sooner, pass `signal` to
 `createSyncServer` and deliver its events to a transport whose `onSignal` triggers a round.
+
+### How the feed is ordered
+
+A device reads a collection in the order of a **change number**, not of a clock. Every write to a synced doc
+takes a fresh integer from the collection's service record (`sync-numbers`, one record per collection) and
+stores it in the doc as `_n`; it only grows. `updatedAt` is still stamped by the server on every write, but for
+the application's screens: nothing in the sync is ordered by it, and `lagMs` is gone from `mongoSource` and
+`publish`.
+
+The service record also lists the numbers whose writes have not finished (the "in flight" list). A pull first
+reads the **safe mark**, the highest number below every unfinished one, and then reads the docs and removal
+events past its position. The position it stores never passes the safe mark, so a write that took a low number
+and finishes late is read by the next round: no write is missed however long it takes, and no
+clock-skew allowance is needed. Within one round the pages may go on past the mark; the next round starts from
+the stored position again, so some docs may be sent twice (repeats are harmless).
+
+A write goes in four steps: take a number (listed as in flight), log the departure of a doc leaving its access
+value or scope under that number (before the doc is touched), write the doc conditionally (it still carries the
+number it was read with, and its new number is above the old one), and release the number in `finally`. A write
+inside a transaction takes its number outside the session and releases it when the session ends (see
+[Writes through the published object](#writes-through-the-published-object)). A process that stops beating for
+`deadAfterMs` (default 30 s) is declared dead, and the other processes drop its numbers; a process that wakes
+after that fails its write with `retry` instead of finishing it. Process records live in `sync-processes`.
+`start()` begins the heartbeat, `stop()` ends it.
+
+- **A replica set is required.** Writes use `w: 'majority'`, pulls read by `readConcern: 'majority'` in a
+  causally consistent session. `ensureIndexes()` refuses a standalone server with an error saying so.
+- **Writes must go through the library**: `tracked()`, `writeHooks`, `trackedCollection`, the facade's published
+  object or the Meteor `Sync.Collection`. A write made around them (a shell, another service without the
+  package, a raw driver call) carries no number and is not delivered; a removal made that way leaves no event.
+  Only the daily reconciliation can repair a device after such a write.
+- **`numberField`** names the stored field (default `'_n'`). On the wire the field is always `_n`, whatever the
+  option says; a device compares and applies docs by it.
+
+#### Existing collections
+
+A collection that existed before it was synced holds docs without a number. Run `backfill()` once on it
+(`source.backfill()`, or `published.backfill()` on the facade) before serving: it stamps a number on every doc that
+lacks a valid one, `batch` docs (default 1000) under one number each time, conditionally (a doc a tracked write
+numbered meanwhile keeps its higher number), and it is safe to repeat and to run under load. It leaves `updatedAt`
+alone and logs nothing. Until it has run, a first load or a by-id read that meets such a doc fails with an
+`internal` error naming the collection and `backfill`; an incremental read does not look for the missing number,
+so the docs are skipped there. A device of a 0.8 library is answered `reset` for its streams and loads again.
+
+#### Protocol version and upgrades
+
+Every request carries the protocol version `v` (2 in 0.9) and the app's own version, `app`, that you give to
+`createSync({ app })`. A server answers `upgrade_required` to a client with a lower protocol version, and to an
+app version its `minApp(app)` refuses (`createSyncServer({ minApp })` and `mongoSyncServer({ minApp })`; `app` is
+`undefined` for a client that gave none). The client then sets `status.upgrade` to true and stops syncing for
+good: its queue and local data stay, and it works again after the page reloads with a newer app. The
+version check runs before `identify` and before any work, but **a transport's own authentication runs before the
+check**: the Meteor methods need a user, and `fetchHandler`'s `authenticate` returns the context. A client that
+is not logged in, however old, gets `unauthorized`, not `upgrade_required`.
+
+On the device a doc is applied only if its `_n` is at least the one it holds, so a late older copy never
+replaces a newer one. Reconciliation compares ids and numbers: a row that is behind the server's is a missing
+doc, and for now the only repair for it is a stream reset (a refetch of the stream), until a fetch by id exists.
 
 ### Source obligations
 
@@ -593,7 +670,7 @@ queries need them.
 ### What is tracked
 
 After `publish()` these write through the library's tracked writes, so signals fire, the removal log is written
-and `updatedAt` is stamped:
+and `updatedAt` and the change number `_n` are stamped:
 
 | Call | Notes |
 | --- | --- |
@@ -704,13 +781,15 @@ reading the access sets and replays the events that came in meanwhile, so none i
    `Sync.Collection`, so it is tracked and there is nothing to do. This is the recommended way.
 2. **A service writes into a synced collection itself.** It adds the package, declares the same
    `Sync.Collection` with the same `publish` rules (keep the rules in a server module shared by the services) and
-   turns the transport off with `Sync.configure({ methods: false })`. Its writes stamp `updatedAt` and log
-   removals in the shared removal log (the database is the same). Signals reach clients connected to another
+   turns the transport off with `Sync.configure({ methods: false })`. Its writes take numbers from the shared
+   `sync-numbers` records, stamp `_n` and `updatedAt` and log removals in the shared removal log (the database
+   is the same); each such process keeps its own heartbeat in `sync-processes`. Signals reach clients connected to another
    service only through a shared bus (`Sync.configure({ signal })`); without one the change arrives at the next
    poll, correctly.
-3. **Code without the package** (non-Meteor code, a shell, a service not migrated yet): inserts and updates that
-   set a fresh `updatedAt` arrive at the next poll; an update without `updatedAt` never arrives; removals and
-   moves are seen only after the daily reconciliation. The package cannot catch these.
+3. **Code without the package** (non-Meteor code, a shell, a service not migrated yet): a write made
+   around the library carries no change number, so it is **not delivered** (setting `updatedAt` or `_n` by hand
+   does not help: the number must come from the service record); removals and moves are seen only after the
+   daily reconciliation. The package cannot catch these, so route every write through the library.
 
 ## Writes
 
@@ -955,67 +1034,99 @@ const server = createSyncServer<Ctx>({
   permanent one.
 - The layer's writes must still keep the source's obligations. `writeHooks(source, { signal })` from
   `@apartx/sync/server-mongo` is `tracked()` split into steps, for a write layer that makes its own driver
-  calls (a `Published` object carries one as `hooks`):
+  calls (a `Published` object carries one as `hooks`). A write takes a **ticket** (`hooks.begin()`: a change
+  number, in flight until `ticket.release()`), and the steps go in this order (see
+  [How the feed is ordered](#how-the-feed-is-ordered)):
+
+  1. `begin` takes the ticket; everything after it runs in `try`, and `release()` in `finally`, whatever
+     happens (an unreleased number holds every reader back until the process is declared dead);
+  2. read the doc by `hooks.projection`;
+  3. `ticket.ahead([doc])`: when the doc already carries this number or a higher one (another writer overtook
+     this one), takes a fresh one above it, so a doc's number only grows;
+  4. when the write can take a doc out of its access value or scope (`moves(modifier)`, a delete, a replace),
+     `hooks.leaving([doc], ticket)` logs the departure under the ticket's number, **before** the doc is written;
+  5. `ticket.assertAlive()`, then the write, filtered by `{ ...filter, _id, ...hooks.unchanged(doc) }` (the doc
+     still carries the number it was read with) and with `maxTimeMS` no longer than the numbers'
+     `writeTimeoutMs`. Nothing matched: read again and repeat from step 3.
+
+  A transaction's `{ session }` goes to `begin` and `leaving`: the number is taken outside the session and held
+  after `release()` until the session ends.
 
 ```ts
 const hooks = writeHooks(notes, { signal: (keys) => server.changed('notes', keys) })
 
-// insert: stamp updatedAt, then signal
-const doc = hooks.insert({ _id: id, projectId, title })
-await col.insertOne(doc)
-hooks.inserted(doc)
-
-// update: read `hooks.projection` first, write the stamped modifier, read it again
-const before = await col.find(filter, { projection: hooks.projection }).toArray()
-await col.updateMany(filter, hooks.update({ $set: { pinned } }))
-const after = await col.find({ _id: { $in: before.map((d) => d._id) } }, { projection: hooks.projection }).toArray()
-await hooks.updated(before, after) // logs moves out of an access key or membership, signals
-
-// update that cannot move docs: `moves` says whether the modifier can touch the access field, a membership
-// field or an unknown operator. When it cannot, skip the second read and signal what was read before.
-const modifier = hooks.update({ $set: { pinned } })
-if (hooks.moves(modifier)) {
-  /* the three steps above */
-} else {
-  const docs = await col.find(filter, { projection: hooks.projection }).toArray()
-  await col.updateMany(filter, modifier)
-  hooks.touched(docs)
+// insert: stamp updatedAt and the number, write, then signal
+const ticket = await hooks.begin()
+try {
+  const doc = hooks.insert({ _id: id, projectId, title }, ticket)
+  ticket.assertAlive()
+  await col.insertOne(doc)
+  hooks.inserted(doc)
+} finally {
+  await ticket.release()
 }
 
-// replace: stamp updatedAt, write, then pass the projection before and the new doc (with its `_id`)
-const [old] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
-await col.replaceOne({ _id: id }, hooks.replace(newDoc))
-await hooks.updated([old], [{ ...newDoc, _id: id }])
+// update of one doc that may move (`moves` says whether the modifier can touch the access field, a membership
+// field or an unknown operator). The write is conditional on the number the doc was read with.
+const ticket = await hooks.begin()
+try {
+  for (;;) {
+    const [before] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
+    if (!before) break
+    await ticket.ahead([before])
+    const modifier = hooks.update({ $set: { pinned } }, ticket)
+    if (hooks.moves(modifier)) await hooks.leaving([before], ticket) // the trace first
+    ticket.assertAlive()
+    const res = await col.updateOne({ _id: id, ...hooks.unchanged(before) }, modifier)
+    if (res.matchedCount === 0) continue // someone wrote it meanwhile: read again
+    const [after] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
+    hooks.updated([before], [after]) // signals the keys of both
+    break
+  }
+} finally {
+  await ticket.release()
+}
 
-// delete: in batches — read the projection, delete, then log.
-// Assumes no concurrent writer moves a doc out of the filter between find and delete: such a doc survives
-// but is logged as removed. `tracked()` re-checks the survivors when the deleted count falls short.
-for (;;) {
-  const gone = await col.find(filter, { projection: hooks.projection }).limit(1000).toArray()
-  if (gone.length === 0) break
-  await col.deleteMany({ $and: [{ _id: { $in: gone.map((d) => d._id) } }, filter] })
-  await hooks.removed(gone)
+// update that cannot move the doc: no trace, so `touched` signals what was read before.
+//   hooks.touched([before])
+
+// replace: `hooks.replace(newDoc, ticket)` is the stamped replacement; log the departure first, pass the
+// projection before and the new doc (with its `_id`) to `updated` after.
+
+// delete: log the departures first, then delete the docs still unchanged, then signal.
+const ticket = await hooks.begin()
+try {
+  const gone = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
+  await ticket.ahead(gone)
+  await hooks.leaving(gone, ticket)
+  ticket.assertAlive()
+  const res = await col.deleteOne({ _id: id, ...hooks.unchanged(gone[0]) })
+  if (res.deletedCount > 0) hooks.removed(gone)
+} finally {
+  await ticket.release()
 }
 ```
 
-  `tracked()` is built on these steps, so the two cannot drift apart. `updated` and `removed` take
-  `{ session }` as a last argument: the log entry then joins the write's transaction.
+  `tracked()` is built on these steps (a batch of docs shares one ticket), so the two cannot drift apart. The
+  sketches above leave out the retry bounds and the batching `tracked()` adds. `leaving` logs a departure for a
+  doc that may in the end not have left: harmless, a read checks the doc again. `updated`, `removed`,
+  `touched` and `inserted` only signal: they log nothing.
 
   Bulk writes through `tracked()` work in batches of `{ batch }` docs (default 1000):
 
   - `deleteMany` reads the filter through one cursor and holds one batch in memory (the projections of its
-    docs): it deletes the batch, logs its removals and signals, then takes the next. When the cursor is done it
+    docs): under one change number it logs the batch's removals, deletes the batch and signals, then takes the
+    next. When the cursor is done it
     reads the filter again until it is empty, so a doc that started matching during the run is deleted too.
     `updateMany` holds the projections of all matching docs from before the write, plus one chunk read after
     it, and writes them in chunks of `batch`.
   - A batch's ids go in one `$in`, so keep `batch` in the thousands: a value of hundreds of thousands hits
     the 16 MB BSON document limit.
   - A failure midway leaves the batches already done done, with their removals logged and signalled. A re-run
-    of `deleteMany` with the same filter finishes the rest. If logging a batch's removals is what failed, that
-    batch stays deleted without events (at most `batch` docs): only reconciliation repairs those clients, and
-    a re-run does not restore the events.
+    of `deleteMany` with the same filter finishes the rest. The removals are logged before the docs are
+    deleted, so a batch whose log write failed is not deleted; a trace left for a doc that survived is harmless.
   - Run bulk cleanups through the wrapper, not around it: a `deleteMany` straight on the collection removes
-    docs with no removal event, and only reconciliation (`resync`) repairs the clients.
+    docs with no removal event and no number, and only reconciliation (`resync`) repairs the clients.
 
 ### CRUD on the server
 
@@ -1093,10 +1204,16 @@ const notes = mongoSource<Ctx, Note>({
 
 - Indexed fields must hold scalars, not arrays. Queries served from that index can miss a doc that holds an
   array there; the client warns once per collection and field.
-- `mongoSource`: `updatedAt` (or the field named by the `updatedAt` option) must be a `Date` on every synced
-  doc. `tracked()` writes stamp it; existing docs need a backfill, or pulls fail.
-- `mongoSource`: `lagMs` (default 10 000) must exceed the largest clock skew between app servers plus the
-  longest delay between stamping a write and its commit, or late commits can be missed.
+- `mongoSource` needs a replica set (majority writes, majority reads in a causally consistent session): a
+  standalone server fails `ensureIndexes()`.
+- `mongoSource`: every synced doc needs a change number (`_n`, or the `numberField` option), a non-negative
+  integer. Tracked writes stamp it; existing docs need `backfill()` once, or a first load meeting one fails
+  with `internal`. A write made around the library carries none and is not delivered.
+- `mongoSource`: `updatedAt` is stamped on every tracked write for the application's use; nothing in the sync
+  depends on it, and the old `lagMs` option is gone.
+- A process that stops beating for `deadAfterMs` (default 30 s) loses its in-flight numbers; if it wakes in the
+  middle of a write, the write fails with `retry`. The numbers of a live process's slow write keep the safe mark
+  behind them until it finishes: devices still read, but only up to that mark.
 - `mongoSource`: each `snapshotIndex` field holds a string, a number or a Date on every synced doc; the types
   may be mixed. Anything else fails the pull, naming the doc and the field. An array there is not supported
   and is not reliably detected.
@@ -1123,6 +1240,28 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.8
+
+0.9 replaces the time-based read position with change numbers; nothing of 0.8 is kept compatible. A 0.8 stream
+position is answered `reset` (the device loads the stream again), not an error.
+
+- **Mongo must be a replica set**; `ensureIndexes()` refuses a standalone server.
+- **`lagMs` is removed** from `mongoSource` and `publish`, and so is the transaction time limit.
+- **`mongoSource` requires `numbers`** (a `mongoNumbers(db)`, shared by all the sources of a process) and takes
+  `numberField` (default `'_n'`). `mongoSyncServer` and the Meteor package create it for you (`numbers` option,
+  `start()` / `stop()`, `Sync.stop()`); with the lower-level pieces call `numbers.ensureIndexes()` and
+  `numbers.start()` yourself. Run `ensureIndexes()` again: the indexes now lead with the change number.
+- **Run `backfill()` once** on every existing collection before serving, or its first loads fail with `internal`.
+- **`writeHooks` has a new contract**: `begin()` returns a ticket, `insert`, `update` and `replace` take it, and
+  `leaving` logs a departure before the doc write. `updated` and `removed` only signal now (they no longer log
+  and take no `{ session }`). See [Delegating to an existing operation layer](#delegating-to-an-existing-operation-layer).
+- **Writes outside the library are not delivered** any more (a hand-set `updatedAt` used to be enough).
+- **Protocol version 2**: requests carry `v` and `app`; `createSync({ app })`, `minApp` on the server and the
+  facade, `upgrade_required` and `status.upgrade`. Old clients are refused, after the transport's own
+  authentication.
+- A device applies a doc only if its `_n` is at least the one it holds. A custom `Source` that numbers its docs
+  sends `_n` with each change and lists `{ id, n }` from `ids()`; one that does not keeps working without it.
 
 ## Upgrading from 0.7
 
@@ -1156,11 +1295,8 @@ Nothing breaks: `mongoSource`, `tracked`, `writeHooks`, `mongoRemovals`, `mongoJ
   implementation should forward that `{ session }` to its own write; otherwise its events are written outside
   the caller's transaction and survive an abort.
 - `updateMany` with `upsert: true` (directly or inside `bulkWrite`) throws `updateMany: upsert is not supported`.
-- With the `session` now passed through, a write can run inside a transaction. **The transaction must commit
-  within `lagMs`** (default 10 s) of its first tracked write, or `lagMs` must be raised (see the `lagMs`
-  constraint under [Limits](#limits)): `updatedAt` and a removal event's `at` are stamped at write time but become
-  visible only at commit, and a pull that moves its checkpoint past them before the commit loses the update and the
-  removal or move event until reconciliation.
+- With the `session` now passed through, a write can run inside a transaction (since 0.9 it needs no time limit:
+  see [Writes through the published object](#writes-through-the-published-object)).
 - `raw` and `explain` are refused by every tracked write (they change what the driver returns).
 
 ## Upgrading from 0.3

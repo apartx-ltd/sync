@@ -7,9 +7,11 @@ import { SyncError, SyncRejected } from '@apartx/sync/server'
 
 const rules = { access: { field: 'ownerId', values: (ctx: any) => ctx.owners ?? [ctx.userId] }, scope: 'projectId' }
 const handlers = () => (Meteor as any).server.method_handlers
+// Every request of a client carries the protocol version (2); a test that sets its own `v` overrides it.
 const call = (userId: string | null, op: 'pull' | 'push' | 'digest', req: any) =>
-  handlers()[`apartx:sync/${op}`].call({ userId, unblock() {} }, req)
+  handlers()[`apartx:sync/${op}`].call({ userId, unblock() {} }, req !== null && typeof req === 'object' ? { v: 2, ...req } : req)
 const pullOf = (collection: string, scope: string, checkpoint: unknown = null) => ({
+  v: 2,
   clientId: 'c1',
   limit: 100,
   streams: [{ collection, scope, checkpoint }],
@@ -72,6 +74,11 @@ describe('Meteor methods transport', () => {
 
   it('pull without a user is unauthorized', async () => {
     await assert.rejects(() => call(null, 'pull', pullOf(n, 'p1')), (e: any) => e.error === 'unauthorized')
+  })
+
+  it('an older protocol is answered upgrade_required, after the user check', async () => {
+    await assert.rejects(() => call('u1', 'pull', { ...pullOf(n, 'p1'), v: 1 }), (e: any) => e.error === 'upgrade_required')
+    await assert.rejects(() => call(null, 'pull', { ...pullOf(n, 'p1'), v: 1 }), (e: any) => e.error === 'unauthorized')
   })
 
   it('a non-object request fails the check', async () => {
