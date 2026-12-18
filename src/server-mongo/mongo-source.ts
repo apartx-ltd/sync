@@ -82,6 +82,14 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
      * tracked write waits for the majority) and creates `requiredIndexes()`; a standalone server throws.
      */
     ensureIndexes(): Promise<void>
+    /**
+     * Stamps a change number on every doc that has none (a collection that existed before it was synced), `batch`
+     * docs (default 1000) under one number each time, conditionally: a doc a tracked write numbered meanwhile
+     * keeps its higher number. Safe to repeat and to run under load. Moves no doc, so it logs no departure and
+     * leaves `updatedAt` alone. Until it has run, a first load or a by-id read meeting such a doc fails with
+     * `SyncError('internal')` naming the collection.
+     */
+    backfill(o?: { batch?: number }): Promise<{ stamped: number }>
   }
 
 /**
@@ -368,7 +376,9 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   /** The doc's change number; a doc read by number always has one. */
   const numberOf = (d: Document): number => {
     const v = d[numberField]
-    if (!isNumber(v)) throw new Error(`${name}/${checkId(d)}: ${numberField} must be a non-negative integer (backfill required)`)
+    if (!isNumber(v)) {
+      throw new SyncError('internal', `${name}/${String(d._id)}: ${numberField} must be a non-negative integer, run backfill() on the collection`)
+    }
     return v
   }
 
@@ -498,6 +508,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     let last: KeyValue[] = cp?.s ?? []
     for (const d of page) {
       checkId(d)
+      numberOf(d)
       last = snapshotKeyOf(d)
     }
     const changes = await toChanges(page, ctx)
@@ -568,7 +579,28 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
     async *ids(ctx, { scope, memo }) {
       const cond = await condition(ctx, scope, await accessOf(ctx, memo))
-      for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
+      for await (const d of collection.find(and(cond, alive), { projection: { _id: 1, [numberField]: 1 } })) {
+        numberOf(d)
+        yield String(d._id)
+      }
+    },
+
+    async backfill({ batch = 1000 } = {}) {
+      if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
+      const missing = { [numberField]: { $exists: false } }
+      let stamped = 0
+      for (;;) {
+        const ids = (await collection.find(missing, { projection: { _id: 1 }, sort: { _id: 1 }, limit: batch, readConcern: { level: 'majority' } }).toArray()).map((d) => d._id)
+        if (ids.length === 0) return { stamped }
+        const n = await numbers.take(name)
+        try {
+          numbers.assertAlive()
+          const r = await collection.updateMany({ _id: { $in: ids }, ...missing }, { $set: { [numberField]: n } }, { writeConcern: { w: 'majority' } })
+          stamped += r.modifiedCount
+        } finally {
+          await numbers.release(name, n)
+        }
+      }
     },
   }
 

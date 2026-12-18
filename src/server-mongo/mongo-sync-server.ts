@@ -63,6 +63,8 @@ export interface Published<Ctx extends object, T extends Doc> extends Tracked {
   hooks: WriteHooks
   /** The raw driver collection: writes through it are not tracked. */
   collection: Collection<any>
+  /** Stamps change numbers on the docs that have none; see `MongoSource.backfill`. */
+  backfill: MongoSource<Ctx, T>['backfill']
 }
 
 export interface MongoSyncServer<Ctx extends object> {
@@ -151,7 +153,7 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
       })
       sources[name] = source
       const o = { signal: (keys: string[]) => signal(name, keys) }
-      return { ...tracked(source, o), source, hooks: writeHooks(source, o), collection }
+      return { ...tracked(source, o), source, hooks: writeHooks(source, o), collection, backfill: (b) => source.backfill(b) }
     },
 
     methods(map) {

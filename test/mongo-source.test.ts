@@ -514,7 +514,7 @@ describe('mongoSource', () => {
 
   it('throws a plain Error for a non-string _id', async () => {
     const { source, collection } = await setup()
-    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START) })
+    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START), _n: 0 })
     const err = await pull(source, null).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(Error)
     expect(err).not.toBeInstanceOf(SyncError)
@@ -645,7 +645,7 @@ describe('mongoSource snapshot phase', () => {
       ...over,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
-    if (docs.length > 0) await collection.insertMany(docs.map((d) => ({ updatedAt: new Date(START), ...d })))
+    if (docs.length > 0) await collection.insertMany(docs.map((d) => ({ updatedAt: new Date(START), _n: 0, ...d })))
     return { source, m, collection }
   }
 
@@ -869,7 +869,7 @@ describe('mongoSource snapshot phase', () => {
   it('fails clearly when the snapshot index does not exist', async () => {
     const collection = freshDb().collection('notes')
     const numbers = mongoNumbers(collection.db)
-    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START) } as Document)
+    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START), _n: 0 } as Document)
     const source = mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: (c) => [c.user], snapshotIndex: { n: 1 } })
     await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/requiredIndexes/)
   })
@@ -1170,7 +1170,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
     const db = freshDb()
     const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), numbers: mongoNumbers(db), accessField: 'owner', access: () => ['u1'] })
     // on a collection that does not exist yet any hint passes
-    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START) } as any)
+    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START), _n: 0 } as any)
     const err = await source.pull(ctx, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
     expect((err as Error).message).toMatch(/^notes: index .* is missing, create requiredIndexes\(\)$/)
     expect((err as Error).cause).toMatchObject({ name: 'MongoServerError', code: 2 })

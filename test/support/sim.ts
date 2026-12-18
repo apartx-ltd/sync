@@ -900,7 +900,7 @@ class Simulation {
     }
     const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('raw'), n: Math.floor(this.rand() * 4) }
     this.visible.add(`${owner}|${doc.scope}|${doc._id}`)
-    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH) })
+    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH), _n: 0 })
     this.rawIds.add(doc._id)
     this.log.push({ kind: 'put', doc: structuredClone(doc) })
     this.note(`server raw put ${doc._id} ${owner}/${doc.scope}`)

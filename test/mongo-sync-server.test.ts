@@ -254,7 +254,7 @@ describe('mongoSyncServer', () => {
     }
     expect(Object.keys(Notes).sort()).toEqual(
       [
-        'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
+        'backfill', 'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
         'insertMany', 'insertOne', 'replaceOne', 'source', 'updateMany', 'updateOne',
       ].sort(),
     )
