@@ -30,6 +30,24 @@ describe('mongoNumbers', () => {
     expect(await numbers.safe('c')).toBe(3)
   })
 
+  it('take with above jumps seq past the floor in one step', async () => {
+    const d = db()
+    const numbers = mongoNumbers(d)
+    expect(await numbers.take('c')).toBe(1)
+    expect(await numbers.take('c', { above: 1_000 })).toBe(1_001)
+    // a floor below seq changes nothing
+    expect(await numbers.take('c', { above: 5 })).toBe(1_002)
+    // on a collection with no record yet
+    expect(await numbers.take('fresh', { above: 41 })).toBe(42)
+    const got = await Promise.all(Array.from({ length: 20 }, (_, i) => numbers.take('c', { above: i % 2 ? 2_000 : 0 })))
+    expect(new Set(got).size).toBe(20)
+    expect(Math.min(...got)).toBeGreaterThan(1_002)
+    expect(got.filter((n) => n > 2_000).length).toBeGreaterThanOrEqual(10)
+    const rec = await d.collection<{ _id: string; seq: number; pending: { n: number }[] }>('sync-numbers').findOne({ _id: 'c' })
+    expect(rec?.seq).toBe(Math.max(...got))
+    expect(rec?.pending).toHaveLength(23)
+  })
+
   it('release is idempotent', async () => {
     const numbers = mongoNumbers(db())
     const n = await numbers.take('c')

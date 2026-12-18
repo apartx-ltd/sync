@@ -6,8 +6,11 @@ import { SyncError } from '../protocol'
  * holds the last number given out and the list of numbers whose writes have not finished ("in flight").
  */
 export interface Numbers {
-  /** A new number for `collection`, listed as in flight. Never inside the caller's session. */
-  take(collection: string): Promise<number>
+  /**
+   * A new number for `collection`, listed as in flight. Never inside the caller's session. With `above`, the number is also greater than `above`: `seq` becomes `max(seq, above) + 1` in the same atomic
+   * operation (for a writer whose doc already carries a number at or past `seq`).
+   */
+  take(collection: string, o?: { above?: number }): Promise<number>
   /** Drops `n` from the in-flight list. Idempotent. */
   release(collection: string, n: number): Promise<void>
   /** The highest number every write up to which has finished or been reaped: min(pending) - 1, or seq. */
@@ -150,11 +153,13 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
     timer.unref?.()
   }
 
-  async function take(collection: string): Promise<number> {
+  async function take(collection: string, o: { above?: number } = {}): Promise<number> {
+    const above = o.above ?? 0
+    if (!Number.isFinite(above)) throw new SyncError('bad_request', 'above must be a finite number')
     // A process that has not beaten yet is unknown to the reaper: its numbers would never be reaped.
     if (!beaten) await beatOnce()
     const update = [
-      { $set: { seq: { $add: [{ $ifNull: ['$seq', 0] }, 1] } } },
+      { $set: { seq: { $add: [{ $max: [{ $ifNull: ['$seq', 0] }, Math.floor(above)] }, 1] } } },
       { $set: { pending: { $concatArrays: [{ $ifNull: ['$pending', []] }, [{ n: '$seq', by }]] } } },
     ]
     for (;;) {

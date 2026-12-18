@@ -105,6 +105,26 @@ describe('single-document writes take a number', () => {
     expect(final!._n).toBeGreaterThan(nB)
   })
 
+  it('a doc whose _n is above seq is written with a higher number in one re-take', async () => {
+    let takes = 0
+    const { t, real, doc } = await setup({
+      numbers: (_, base) => ({
+        ...base,
+        take: (c, o) => {
+          takes++
+          return base.take(c, o)
+        },
+      }),
+    })
+    // A doc carrying a number far past the numbers record (restored, copied, or the record reset).
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', count: 0, _n: 1_000_000 })
+    await t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })
+    const after = await doc('a')
+    expect(after!.count).toBe(1)
+    expect(after!._n).toBeGreaterThan(1_000_000)
+    expect(takes).toBe(2)
+  })
+
   it('the departure trace is in the log before the doc changes', async () => {
     const boom = new Error('write failed')
     const { t, real, events, doc, record } = await setup({

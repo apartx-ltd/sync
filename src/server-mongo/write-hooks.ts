@@ -110,7 +110,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
   const numberOf = (doc: Doc) => {
     const v = doc[numberField]
-    return typeof v === 'number' ? v : 0
+    return typeof v === 'number' && Number.isFinite(v) ? v : 0
   }
 
   return {
@@ -126,11 +126,11 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         },
         async ahead(docs) {
           const top = docs.reduce((m, d) => Math.max(m, numberOf(d)), 0)
-          while (top >= n) {
-            const old = n
-            n = await numbers.take(name)
-            await numbers.release(name, old)
-          }
+          if (top < n) return
+          // One take past the doc's number, whatever seq is (a numbers record behind the docs included).
+          const old = n
+          n = await numbers.take(name, { above: top })
+          await numbers.release(name, old)
         },
         assertAlive() {
           numbers.assertAlive()
