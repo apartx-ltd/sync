@@ -196,6 +196,22 @@ const variants: Variant[] = [
     },
   },
   {
+    // 0.9.0 as first written: liveness is only "the last beat is recent". A process that stalled past the window
+    // while holding a ticket was reaped; on resume its heartbeat lands first, so `assertAlive` passes and the doc is
+    // written under the reaped number (or a write already on its way lands under it), below what devices read past.
+    name: 'a resumed process writes under its reaped number',
+    seed: 26,
+    expect: / I3m /,
+    make: () => ({
+      numbers: (real: Numbers): Numbers => ({
+        ...real,
+        assertAlive: () => real.assertAlive(),
+        lost: () => false,
+      }),
+    }),
+    profile: { stall: 3 },
+  },
+  {
     // Applying a response, the store reads no stored row: every delivered doc replaces the row, older or not.
     name: 'the device applies a doc without comparing numbers',
     seed: 25,
@@ -238,6 +254,22 @@ describe('numbered writes in the simulator', () => {
       runs++
     }, timeout)
   }
+
+  /** Stats of the stalling runs, summed over the seeds. */
+  const stalls: Record<string, number> = {}
+  let stallRuns = 0
+  for (let seed = 1; seed <= seeds; seed++) {
+    it(`server processes stall past the liveness window and resume: devices converge (seed ${seed})`, async () => {
+      const { stats } = await runSim({ ...base, seed, profile: { ...contention, stall: 3 } })
+      for (const [k, v] of Object.entries(stats)) stalls[k] = (stalls[k] ?? 0) + v
+      stallRuns++
+    }, timeout)
+  }
+
+  it('coverage floors of the stalling runs', (ctx) => {
+    if (stallRuns < seeds) ctx.skip()
+    for (const key of ['stalled', 'resumed', 'restamped']) expect(stalls[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+  })
 
   it('coverage floors across the seeds', (ctx) => {
     if (runs < seeds) ctx.skip() // a filtered run: the floors do not apply

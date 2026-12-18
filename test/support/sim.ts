@@ -116,6 +116,12 @@ export type SimProfile = {
   openPark: number
   crash: number
   reaper: number
+  /**
+   * Step weight of a stall: a server process holding parked writers pauses (it neither beats nor runs its calls)
+   * while the others' clock moves past the liveness window, so the reaper removes its numbers; a later step
+   * resumes it (its heartbeat first, then its writers). Default 0.
+   */
+  stall: number
   /** Server writes pick among the first `hot` docs of an owner (0: any of them), for writers on the same docs. */
   hot: number
 }
@@ -128,6 +134,7 @@ const DEFAULT_PROFILE: SimProfile = {
   openPark: 8,
   crash: 1,
   reaper: 1,
+  stall: 0,
   hot: 0,
 }
 
@@ -665,6 +672,8 @@ type Proc = {
   /** Its process id in the numbers record, learnt when it dies with numbers in flight; `reaped` once they are gone. */
   by?: string
   reaped: boolean
+  /** Paused (see `SimProfile.stall`): it does not beat, and its parked calls stay parked until it resumes. */
+  stalled: boolean
 }
 
 type Park = { task: Task; point: GatePoint; stamp: number; step: number; open(): void; fail(e: Error): void }
@@ -681,6 +690,8 @@ const tasks = new AsyncLocalStorage<Task>()
 
 /** The numbers' liveness window on the simulator's monotonic clock. */
 const DEAD_AFTER = 30_000
+/** The processes' heartbeat: the clock moves by at most this between two beats of a process that is not stalled. */
+const HEARTBEAT = DEAD_AFTER / 4
 
 /** Collection methods that write: each parks at the `write` gate before it runs and is recorded once it landed. */
 const WRITE_METHODS = new Set([
@@ -884,9 +895,9 @@ class Simulation {
 
   /** A process with its own numbers, and its parts (as substituted, see `SimOptions.substitute`) gated. */
   makeProc(crashable: boolean): Proc {
-    const real = steppableNumbers(this.db!, { monotonic: () => this.mono.t, deadAfterMs: DEAD_AFTER, now: () => this.serverClock.t })
+    const real = steppableNumbers(this.db!, { monotonic: () => this.mono.t, deadAfterMs: DEAD_AFTER, heartbeatMs: HEARTBEAT, now: () => this.serverClock.t })
     const sub = this.o.substitute
-    const proc = { id: this.procs.length, real, dead: false, crashable, reaped: false } as Proc
+    const proc = { id: this.procs.length, real, dead: false, crashable, reaped: false, stalled: false } as Proc
     proc.parts = {
       numbers: this.gatedNumbers(proc, sub?.numbers ? sub.numbers(real, this.view) : real),
       removals: this.gatedRemovals(proc, sub?.removals ? sub.removals(this.removalLog!, this.view) : this.removalLog!),
@@ -901,10 +912,14 @@ class Simulation {
     return {
       writeTimeoutMs: inner.writeTimeoutMs,
       safe: (collection, o) => inner.safe(collection, o),
-      assertAlive: () => {
+      assertAlive: (epoch) => {
         if (proc.dead) throw new Crashed()
-        inner.assertAlive()
+        inner.assertAlive(epoch)
       },
+      epoch: () => inner.epoch(),
+      liveness: () => inner.liveness(),
+      lost: (mark) => inner.lost(mark),
+      register: (collection, top) => inner.register(collection, top),
       start: () => inner.start(),
       stop: () => inner.stop(),
       ensureIndexes: () => inner.ensureIndexes(),
@@ -952,6 +967,9 @@ class Simulation {
         if (typeof prop !== 'string' || !WRITE_METHODS.has(prop)) return value.bind(target)
         return async (...args: unknown[]) => {
           await sim.gate('write', proc)
+          // A late write stamped again: only the number is set, on docs still carrying the late one.
+          const set = (args[1] as { $set?: object } | undefined)?.$set
+          if (prop === 'updateMany' && set && Object.keys(set).join() === '_n') sim.count('restamped')
           const task = tasks.getStore()
           try {
             return await value.apply(target, args)
@@ -1075,6 +1093,11 @@ class Simulation {
       const p = this.parks.find((q) => q.task.kind === 'server' && (q.task.bulk || q.task.ids.some((id) => ids.includes(id))))
       if (!p) return
       this.count('handlerWaited')
+      // A stalled process resumes first: its writers go on with its heartbeat behind them.
+      if (p.task.proc?.stalled) {
+        await this.resumeProc(p.task.proc)
+        continue
+      }
       await this.openPark(p, 'drain')
     }
   }
@@ -1156,10 +1179,15 @@ class Simulation {
     this.makeProc(true)
   }
 
-  /** The reaper's clock moves by `by`; every live process beats and runs its reaper pass. */
+  /**
+   * The processes' clock moves by `by`, a heartbeat at a time: at each, every live process that is not stalled
+   * beats and runs its reaper pass. A stalled one neither beats nor reaps.
+   */
   async reap(by: number): Promise<void> {
-    this.mono.t += by
-    for (const proc of this.procs) if (!proc.dead) await proc.real.tick()
+    for (let left = by; left > 0; left -= HEARTBEAT) {
+      this.mono.t += Math.min(left, HEARTBEAT)
+      for (const proc of this.procs) if (!proc.dead && !proc.stalled) await proc.real.tick()
+    }
     // A dead process with numbers in flight is reaped once none of them is left.
     const holders = new Set(await this.db!.collection('sync-numbers').distinct('pending.by'))
     for (const proc of this.procs) {
@@ -1403,7 +1431,10 @@ class Simulation {
     const busy = this.busyIds()
     let ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner && !busy.has(id))
     if (this.profile.hot > 0) ids = ids.slice(0, this.profile.hot)
-    const proc = this.pick(this.procs.filter((p) => p.crashable && !p.dead))
+    // A stalled process starts nothing.
+    const running = this.procs.filter((p) => p.crashable && !p.dead && !p.stalled)
+    if (running.length === 0) return this.note('no server write: every server process stalls')
+    const proc = this.pick(running)
     const label = `w${this.taskCounter + 1}`
     const run = (what: string, ids: string[], write: () => Promise<unknown>, bulk?: true) => {
       this.note(`server ${what} (${label} on p${proc.id})`)
@@ -2121,6 +2152,9 @@ class Simulation {
     if (parkedHandler) return this.openPark(parkedHandler)
     const handlerRuns = this.handlerTasks.size > 0
     const crashable = this.procs.some((p) => p.crashable && !p.dead && this.parks.some((q) => q.task.proc === p))
+    // A stalled process's parked calls wait for it to resume.
+    const openable = this.parks.filter((p) => !p.task.proc?.stalled)
+    const stallable = this.procs.some((p) => p.crashable && !p.dead && !p.stalled && this.parks.some((q) => q.task.proc === p))
     const options: [number, () => Promise<void>][] = [
       [30, () => this.stepMutate()],
       [12, () => this.stepPull()],
@@ -2140,9 +2174,12 @@ class Simulation {
       [this.workerMode ? 2 : 0, () => this.stepUnresponsive()],
       [this.workerMode ? 2 : 0, () => this.stepWorkerRestart()],
       // MongoDB only: the gated writes.
-      [this.mongo && this.parks.length > 0 ? this.profile.openPark : 0, () => this.openPark(this.pick(this.parks))],
+      [this.mongo && openable.length > 0 ? this.profile.openPark : 0, () => this.openPark(this.pick(openable))],
       [this.mongo && crashable ? this.profile.crash : 0, () => this.stepProcCrash()],
       [this.mongo ? this.profile.reaper : 0, () => this.stepReaper()],
+      // Zero weights (the default profile) leave the draws of the other steps as they were.
+      [this.mongo && stallable ? this.profile.stall : 0, () => this.stepStall()],
+      [this.mongo && this.procs.some((p) => p.stalled && !p.dead) ? this.profile.stall * 2 : 0, () => this.stepResume()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
     let r = this.rand() * total
@@ -2619,6 +2656,41 @@ class Simulation {
   }
 
   /**
+   * MongoDB: a server process holding parked writers stalls (a long GC pause, a frozen VM): it stops beating while
+   * the clock of the others moves past the liveness window, and their reaper removes its numbers and its process
+   * record. Its writers stay parked, still holding their tickets, while other steps run (devices read past the
+   * reaped numbers) until `stepResume`.
+   */
+  async stepStall(): Promise<void> {
+    const proc = this.pick(this.procs.filter((p) => p.crashable && !p.dead && !p.stalled && this.parks.some((q) => q.task.proc === p)))
+    proc.stalled = true
+    const held = this.parks.filter((q) => q.task.proc === proc)
+    this.note(`process p${proc.id} stalls (${held.map((p) => `${p.task.label} at ${p.point}`).join(', ')})`)
+    this.count('stalled')
+    await this.reap(DEAD_AFTER + 2 * HEARTBEAT)
+  }
+
+  /** MongoDB: a stalled process resumes. */
+  async stepResume(): Promise<void> {
+    await this.resumeProc(this.pick(this.procs.filter((p) => p.stalled && !p.dead)))
+  }
+
+  /**
+   * A stalled process resumes: its heartbeat timer fires first and its beat lands, then each of its parked writers
+   * goes on and runs to its end in this step (no step runs between a late write and what follows it in the writer).
+   */
+  async resumeProc(proc: Proc): Promise<void> {
+    proc.stalled = false
+    this.note(`process p${proc.id} resumes`)
+    this.count('resumed')
+    await proc.real.tick()
+    for (const p of this.parks.filter((q) => q.task.proc === proc)) {
+      p.task.steady = true
+      await this.openPark(p, 'resume')
+    }
+  }
+
+  /**
    * MongoDB only: the server clock jumps a month. Every checkpoint is now older than the removal log keeps
    * (`ttlDays - 1`), so the next pull of each stream is answered with `reset` and the stream loads again.
    */
@@ -2788,6 +2860,7 @@ class Simulation {
       // Nothing parks from now on; the writes in flight end, and the numbers of the dead processes are reaped
       // (a first pass sees their beats, a later one past the liveness window removes them).
       this.gatesOn = false
+      for (const proc of this.procs) if (proc.stalled && !proc.dead) await this.resumeProc(proc)
       await this.drive(Promise.resolve())
       await this.checkStep()
       for (let i = 0; i < 3; i++) await this.reap(DEAD_AFTER + 1)
