@@ -364,9 +364,10 @@ write methods, each taking the driver's options last: `insertOne`, `insertMany`,
 causes, and signals the access values it touched. The writes go in the order of
 [How the feed is ordered](#how-the-feed-is-ordered): number, trace, conditional doc write.
 
-- `insertOne`, `insertMany`: every `_id` must be a string. `insertMany` inserts in one driver call
-  (`ordered` is passed on) and signals each access value once; when the driver fails midway (a duplicate key)
-  the docs it did insert are signalled before the error is rethrown.
+- `insertOne`, `insertMany`: every `_id` must be a string. `insertMany` inserts `batch` docs (default 1000) per
+  driver call and per change number (`ordered` is passed on) and signals each access value once per batch; when
+  the driver fails midway (a duplicate key) the docs it did insert are signalled before the error is rethrown,
+  and no later batch runs.
 - `updateOne` returns 1 when a doc was updated or inserted, else 0. A modifier without operators (the form
   `Notes.updateAsync(id, doc)` takes in Meteor) is a replacement and goes to `replaceOne`.
 - `replaceOne` replaces the first matching doc whole: its `_id` is kept, `updatedAt` is stamped. A move between
@@ -398,11 +399,22 @@ causes, and signals the access values it touched. The writes go in the order of
   taken outside the session, and when the write finishes it is held in flight until the session ends (commit or
   abort; end every session with `endSession` or `withSession`). Readers stay before that number meanwhile, so
   they miss nothing; devices keep receiving other changes, and their position stands before the held number
-  (the same docs may be sent again).
+  (the same docs may be sent again). The release on the session's end is asynchronous (the number may still be
+  in flight right after `endSession()` resolves), and a session reused for many transactions holds all their
+  numbers until it ends: the collection's safe mark stays before the first meanwhile, so end sessions promptly.
 - The departure is logged before the doc is written, so a write that fails while logging changed nothing. A
   write that fails after the doc was changed (the signal or a later step) rejects although the write is applied.
-- A process declared dead (it stopped beating for `deadAfterMs`) that wakes up in the middle of a write does not
-  finish it: the write fails with `retry`, and the caller repeats it.
+- **Liveness.** A process declared dead (it stopped beating for `deadAfterMs`) loses its numbers in flight, and
+  readers may go past them. One that wakes up in the middle of a write does not finish it: its liveness epoch
+  moved on (its first beat came after a long gap, or found its process record removed), so the write fails with
+  `retry` and the caller repeats it. A write may still land after its number was dropped although it started in
+  time: a driver call that waits for a server or a connection, a retried write, a transaction committed late
+  (no driver time limit covers all of these). So when a write's number goes, and this process may have been
+  declared dead since the write's liveness check, its docs that still carry the number are stamped again under a
+  fresh one and its departures logged again under it, before the number is released (for a transaction, when the
+  session ends). Such a doc is missing from a device that read past its old number until that stamp lands; if
+  this process is really dead and cannot take a number, the docs stay as they are (logged at error) until written
+  again or reconciled.
 
 **When the re-read is skipped.** To notice that an update moved a doc to another access value or scope, an
 update reads the doc before and after the write. That is only needed when the modifier touches the access field
@@ -558,7 +570,12 @@ number it was read with, and its new number is above the old one), and release t
 inside a transaction takes its number outside the session and releases it when the session ends (see
 [Writes through the published object](#writes-through-the-published-object)). A process that stops beating for
 `deadAfterMs` (default 30 s) is declared dead, and the other processes drop its numbers; a process that wakes
-after that fails its write with `retry` instead of finishing it. Process records live in `sync-processes`.
+after that fails its write with `retry` instead of finishing it, and a write that landed late anyway is stamped
+again (see Liveness under [Writes through the published object](#writes-through-the-published-object)). A
+reaper that was itself blind for more than two heartbeats starts every process's clock again. When a
+collection's numbers record is missing (`sync-numbers`, lost or never written), the first number a process
+takes for it, or `ensureIndexes()`, starts the record above the highest number its docs carry. Process records
+live in `sync-processes`.
 `start()` begins the heartbeat, `stop()` ends it.
 
 - **A replica set is required.** Writes use `w: 'majority'`, pulls read by `readConcern: 'majority'` in a
@@ -578,7 +595,9 @@ lacks a valid one, `batch` docs (default 1000) under one number each time, condi
 numbered meanwhile keeps its higher number), and it is safe to repeat and to run under load. It leaves `updatedAt`
 alone and logs nothing. Until it has run, a first load or a by-id read that meets such a doc fails with an
 `internal` error naming the collection and `backfill`; an incremental read does not look for the missing number,
-so the docs are skipped there. A device of a 0.8 library is answered `reset` for its streams and loads again.
+so the docs are skipped there. A 0.8 client sends no protocol version and is answered `upgrade_required` (see
+below); a 0.9 device still holding a stream position a 0.8 library stored is answered `reset` for that stream and
+loads it again.
 
 #### Protocol version and upgrades
 
@@ -1045,7 +1064,8 @@ const server = createSyncServer<Ctx>({
      this one), takes a fresh one above it, so a doc's number only grows;
   4. when the write can take a doc out of its access value or scope (`moves(modifier)`, a delete, a replace),
      `hooks.leaving([doc], ticket)` logs the departure under the ticket's number, **before** the doc is written;
-  5. `ticket.assertAlive()`, then the write, filtered by `{ ...filter, _id, ...hooks.unchanged(doc) }` (the doc
+  5. `ticket.assertAlive([doc._id])` (the `_id`s the write may change: `release()` stamps them again should
+     the write land too late), then the write, filtered by `{ ...filter, _id, ...hooks.unchanged(doc) }` (the doc
      still carries the number it was read with) and with `maxTimeMS` no longer than the numbers'
      `writeTimeoutMs`. Nothing matched: read again and repeat from step 3.
 
@@ -1059,7 +1079,7 @@ const hooks = writeHooks(notes, { signal: (keys) => server.changed('notes', keys
 const ticket = await hooks.begin()
 try {
   const doc = hooks.insert({ _id: id, projectId, title }, ticket)
-  ticket.assertAlive()
+  ticket.assertAlive([id])
   await col.insertOne(doc)
   hooks.inserted(doc)
 } finally {
@@ -1076,7 +1096,7 @@ try {
     await ticket.ahead([before])
     const modifier = hooks.update({ $set: { pinned } }, ticket)
     if (hooks.moves(modifier)) await hooks.leaving([before], ticket) // the trace first
-    ticket.assertAlive()
+    ticket.assertAlive([id])
     const res = await col.updateOne({ _id: id, ...hooks.unchanged(before) }, modifier)
     if (res.matchedCount === 0) continue // someone wrote it meanwhile: read again
     const [after] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
@@ -1099,7 +1119,7 @@ try {
   const gone = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
   await ticket.ahead(gone)
   await hooks.leaving(gone, ticket)
-  ticket.assertAlive()
+  ticket.assertAlive([id])
   const res = await col.deleteOne({ _id: id, ...hooks.unchanged(gone[0]) })
   if (res.deletedCount > 0) hooks.removed(gone)
 } finally {
@@ -1212,7 +1232,8 @@ const notes = mongoSource<Ctx, Note>({
 - `mongoSource`: `updatedAt` is stamped on every tracked write for the application's use; nothing in the sync
   depends on it, and the old `lagMs` option is gone.
 - A process that stops beating for `deadAfterMs` (default 30 s) loses its in-flight numbers; if it wakes in the
-  middle of a write, the write fails with `retry`. The numbers of a live process's slow write keep the safe mark
+  middle of a write, the write fails with `retry`, and a write that lands after its number was dropped is
+  stamped again under a fresh one (a device that read past the old number misses the doc until then). The numbers of a live process's slow write keep the safe mark
   behind them until it finishes: devices still read, but only up to that mark.
 - `mongoSource`: each `snapshotIndex` field holds a string, a number or a Date on every synced doc; the types
   may be mixed. Anything else fails the pull, naming the doc and the field. An array there is not supported
@@ -1243,8 +1264,9 @@ next round, seconds apart:
 
 ## Upgrading from 0.8
 
-0.9 replaces the time-based read position with change numbers; nothing of 0.8 is kept compatible. A 0.8 stream
-position is answered `reset` (the device loads the stream again), not an error.
+0.9 replaces the time-based read position with change numbers; nothing of 0.8 is kept compatible. A 0.8 client
+sends no protocol version and is answered `upgrade_required` until the app reloads with 0.9; a stream position
+the 0.8 library stored on the device is then answered `reset` (the device loads the stream again), not an error.
 
 - **Mongo must be a replica set**; `ensureIndexes()` refuses a standalone server.
 - **`lagMs` is removed** from `mongoSource` and `publish`, and so is the transaction time limit.
