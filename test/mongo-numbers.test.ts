@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mongoNumbers, steppableNumbers } from '../src/server-mongo/numbers'
+import type { Db } from 'mongodb'
 import { useMongo } from './support/mongo'
 
 const db = useMongo()
@@ -73,6 +74,53 @@ describe('mongoNumbers', () => {
       await b.tick()
     }
     expect(await b.safe('c')).toBe(n - 1)
+  })
+
+  it('a number whose owner has no process record is reaped after deadAfterMs; one whose owner beats in time is kept', async () => {
+    const d = db()
+    const clock = { mono: 0 }
+    const reaper = steppableNumbers(d, { deadAfterMs: 1000, monotonic: () => clock.mono })
+    const live = steppableNumbers(d, { deadAfterMs: 1000, monotonic: () => 0 })
+    const orphans = d.collection<{ _id: string; seq: number; pending: { n: number; by: string }[] }>('sync-numbers')
+    await orphans.insertOne({ _id: 'c', seq: 2, pending: [{ n: 1, by: 'ghost' }] })
+    await reaper.tick()
+    clock.mono += 600
+    await reaper.tick()
+    // the owner of number 2 comes into being (its record is created by a beat) before the deadline
+    await orphans.updateOne({ _id: 'c' }, { $push: { pending: { n: 2, by: 'late' } } })
+    await d.collection<{ _id: string; beat: number }>('sync-processes').insertOne({ _id: 'late', beat: 1 })
+    await live.tick()
+    clock.mono += 600
+    await reaper.tick()
+    expect((await orphans.findOne({ _id: 'c' }))?.pending).toEqual([{ n: 2, by: 'late' }])
+    expect(await reaper.safe('c')).toBe(1)
+  })
+
+  it('a failing beat is reported and the reaper still runs', async () => {
+    const d = db()
+    const clock = { mono: 0 }
+    const col = d.collection<{ _id: string; seq: number; pending: { n: number; by: string }[] }>('sync-numbers')
+    await col.insertOne({ _id: 'c', seq: 1, pending: [{ n: 1, by: 'ghost' }] })
+    // a handle on the same database whose heartbeat writes fail
+    const broken = {
+      collection: (name: string) => {
+        const c = d.collection(name)
+        if (name === 'sync-processes') c.updateOne = (() => Promise.reject(new Error('beat down'))) as never
+        return c
+      },
+    } as unknown as Db
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const numbers = mongoNumbers(broken, { deadAfterMs: 1000, heartbeatMs: 10, monotonic: () => clock.mono })
+    try {
+      numbers.start()
+      await vi.waitFor(() => expect(warn).toHaveBeenCalled())
+      expect(String(warn.mock.calls[0]?.[0])).toContain('beat down')
+      clock.mono += 1001
+      await vi.waitFor(async () => expect((await col.findOne({ _id: 'c' }))?.pending).toEqual([]))
+    } finally {
+      await numbers.stop()
+      warn.mockRestore()
+    }
   })
 
   it('assertAlive throws retry once the last successful beat is older than deadAfterMs / 2', async () => {

@@ -88,40 +88,60 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
   }
 
   async function reap(): Promise<void> {
-    const present = new Set<string>()
-    for (const p of await processes.find({}, { readConcern: { level: 'majority' } }).toArray()) {
-      if (p._id === by) continue
-      present.add(p._id)
-      const prev = seen.get(p._id)
-      if (!prev || prev.beat !== p.beat) {
-        seen.set(p._id, { beat: p.beat, since: monotonic() })
+    // A process counts by its record or by its numbers in flight: one with numbers and no record (it crashed
+    // between a late `take` and its next beat, or the record was removed) is judged like one whose beat froze.
+    const beats = new Map<string, number>()
+    for (const p of await processes.find({}, { readConcern: { level: 'majority' } }).toArray()) beats.set(p._id, p.beat)
+    for (const id of await records.distinct('pending.by', {}, { readConcern: { level: 'majority' } })) {
+      if (!beats.has(id)) beats.set(id, -1)
+    }
+    beats.delete(by)
+    for (const [id, current] of beats) {
+      const prev = seen.get(id)
+      if (!prev || prev.beat !== current) {
+        seen.set(id, { beat: current, since: monotonic() })
         continue
       }
       if (monotonic() - prev.since <= deadAfterMs) continue
       // Numbers first: should the process wake up meanwhile, its record is recreated by its next beat.
-      await records.updateMany({ 'pending.by': p._id }, { $pull: { pending: { by: p._id } } }, MAJORITY)
-      await processes.deleteOne({ _id: p._id, beat: p.beat }, MAJORITY)
-      seen.delete(p._id)
+      await records.updateMany({ 'pending.by': id }, { $pull: { pending: { by: id } } }, MAJORITY)
+      await processes.deleteOne({ _id: id, beat: current }, MAJORITY)
+      seen.delete(id)
     }
-    for (const id of seen.keys()) if (!present.has(id)) seen.delete(id)
+    for (const id of seen.keys()) if (!beats.has(id)) seen.delete(id)
   }
 
+  /** One beat and one reaper pass; the reaper runs even when the beat failed, and the first failure is rethrown. */
   async function tick(): Promise<void> {
-    await beatOnce()
-    await reap()
+    let failure: unknown
+    try {
+      await beatOnce()
+    } catch (e) {
+      failure = e
+    }
+    try {
+      await reap()
+    } catch (e) {
+      failure ??= e
+    }
+    if (failure !== undefined) throw failure
+  }
+
+  /** A background tick: a failure is reported, `assertAlive` handles a beat that stays behind. */
+  function background(): void {
+    running = tick()
+      .catch((e: unknown) => {
+        const message = e instanceof Error ? e.message : String(e)
+        console.warn(`@apartx/sync: change numbers heartbeat or reaper failed: ${message}`)
+      })
+      .finally(() => {
+        running = undefined
+        if (started) schedule()
+      })
   }
 
   function schedule(): void {
-    timer = setTimeout(() => {
-      running = tick()
-        .catch(() => {
-          // A failed beat leaves `lastBeatAt` behind: `assertAlive` takes it from here.
-        })
-        .finally(() => {
-          running = undefined
-          if (started) schedule()
-        })
-    }, heartbeatMs)
+    timer = setTimeout(background, heartbeatMs)
     timer.unref?.()
   }
 
@@ -171,12 +191,7 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
     start() {
       if (started) return
       started = true
-      running = tick()
-        .catch(() => {})
-        .finally(() => {
-          running = undefined
-          if (started) schedule()
-        })
+      background()
     },
     async stop() {
       started = false
