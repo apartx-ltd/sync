@@ -172,4 +172,44 @@ describe('mongoNumbers', () => {
       await session.endSession()
     }
   })
+
+  it('a release whose write fails is reported, does not throw, and is retried on the next tick', async () => {
+    const d = db()
+    let fail = false
+    const flaky = new Proxy(d, {
+      get(t, key) {
+        const v = Reflect.get(t, key)
+        if (key !== 'collection') return typeof v === 'function' ? v.bind(t) : v
+        return (name: string) => {
+          const c = t.collection(name)
+          return new Proxy(c, {
+            get(cc, k) {
+              const f = Reflect.get(cc, k)
+              if (typeof f !== 'function') return f
+              if (k === 'updateOne' && name === 'sync-numbers') {
+                return (...args: unknown[]) => (fail ? Promise.reject(new Error('step-down')) : (f as any).apply(cc, args))
+              }
+              return f.bind(cc)
+            },
+          })
+        }
+      },
+    }) as Db
+    const numbers = steppableNumbers(flaky)
+    const n = await numbers.take('c')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      fail = true
+      await expect(numbers.release('c', n)).resolves.toBeUndefined()
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0][0]).toContain('@apartx/sync:')
+      expect(await numbers.safe('c')).toBe(n - 1)
+      fail = false
+      await numbers.tick()
+      expect(await numbers.safe('c')).toBe(n)
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+    }
+  })
 })

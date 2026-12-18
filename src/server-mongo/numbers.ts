@@ -87,6 +87,25 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
   /** For each other process: its last seen `beat` and our monotonic time at which that value first showed up. */
   const seen = new Map<string, { beat: number; since: number }>()
 
+  /** Releases whose write failed, as `collection\0n`: retried on every tick until they succeed. */
+  const unreleased = new Map<string, { collection: string; n: number }>()
+
+  async function dropOnce(collection: string, n: number): Promise<void> {
+    await records.updateOne({ _id: collection }, { $pull: { pending: { n } } }, MAJORITY)
+  }
+
+  /** Tries every failed release again; a failure stays in the set and is reported. */
+  async function retryReleases(): Promise<void> {
+    for (const [key, { collection, n }] of [...unreleased]) {
+      try {
+        await dropOnce(collection, n)
+        unreleased.delete(key)
+      } catch (e) {
+        console.warn(`@apartx/sync: retrying the release of number ${n} of "${collection}" failed: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+  }
+
   async function beatOnce(): Promise<void> {
     const next = beat + 1
     await processes.updateOne({ _id: by }, { $set: { beat: next, at: new Date(now()) } }, { upsert: true, ...MAJORITY })
@@ -122,6 +141,7 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
   /** One beat and one reaper pass; the reaper runs even when the beat failed, and the first failure is rethrown. */
   async function tick(): Promise<void> {
     let failure: unknown
+    await retryReleases()
     try {
       await beatOnce()
     } catch (e) {
@@ -183,7 +203,14 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
     writeTimeoutMs: Math.max(1, Math.floor(deadAfterMs / 4)),
     take,
     async release(collection, n) {
-      await records.updateOne({ _id: collection }, { $pull: { pending: { n } } }, MAJORITY)
+      try {
+        await dropOnce(collection, n)
+      } catch (e) {
+        // Never thrown: the caller's own error must win. The reaper only removes numbers of dead processes, so
+        // this live process keeps the number and retries it on each tick.
+        unreleased.set(`${collection}\0${n}`, { collection, n })
+        console.warn(`@apartx/sync: releasing number ${n} of "${collection}" failed, will retry: ${e instanceof Error ? e.message : String(e)}`)
+      }
     },
     async safe(collection, opts) {
       const doc = await records.findOne(
@@ -209,6 +236,7 @@ export function steppableNumbers(db: Db, o: MongoNumbersOptions = {}): Steppable
       if (timer) clearTimeout(timer)
       timer = undefined
       await running
+      await retryReleases()
     },
     async ensureIndexes() {
       for (const name of [records.collectionName, processes.collectionName]) {

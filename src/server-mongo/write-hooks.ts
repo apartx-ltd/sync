@@ -131,7 +131,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     session.once('ended', () => {
       const ns = held.get(session) ?? []
       held.delete(session)
-      for (const m of ns) numbers.release(name, m).catch(() => {})
+      for (const m of ns) void numbers.release(name, m)
     })
   }
 
