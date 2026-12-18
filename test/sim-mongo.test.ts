@@ -34,7 +34,8 @@ describe('sync simulator on MongoDB', () => {
     }, timeout)
 
     it(`self-check: a scope move that skips the re-read is caught (${mode})`, async () => {
-      await expect(runSim({ ...base, seed: worker ? 3 : 1, steps: 200, faults: faulty, breakage: 'skip-move-read', worker })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
+      // Seed 2 (one thread): reads by change number changed seed 1's history, which no longer meets the defect.
+      await expect(runSim({ ...base, seed: worker ? 3 : 2, steps: 200, faults: faulty, breakage: 'skip-move-read', worker })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
     }, timeout)
 
     it(`is deterministic for a seed (${mode})`, async () => {
@@ -74,8 +75,9 @@ describe('sync simulator on MongoDB', () => {
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
     const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove', 'replaceWrite', 'upsertWrite', 'findAndUpdateWrite', 'bulkWrite', 'skippedRead']
-    // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
-    if (scale > 0) floors.push('ackCapped')
+    // A drain capped by an earlier volatile read needs a pull above the safe mark, i.e. a write holding its number
+    // across a pull. The simulator's writes finish before any pull runs until it gates inside writes (plan 3a,
+    // task 13), which brings back the floor `if (scale > 0) floors.push('ackCapped')`.
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })

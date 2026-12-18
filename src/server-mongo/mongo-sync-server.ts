@@ -53,7 +53,6 @@ export interface PublishRules<Ctx extends object, T extends Doc> {
   membershipFields?: string[]
   removedAt?: string
   updatedAt?: string
-  lagMs?: number
   enrich?: MongoSourceOptions<Ctx, T>['enrich']
 }
 

@@ -7,6 +7,7 @@ export type Harness = {
   source: Source<{ user: string }>
   put(doc: TestDoc): Promise<void>
   remove(id: string): Promise<void>
+  /** Called after writes, before the pulls that must see them; every write has finished by then. */
   settle(): Promise<void>
   close?(): Promise<void>
 }
@@ -171,6 +172,13 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       await h.settle()
       const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
       for (const cp of [-1, 'x', [], { t: 'x' }]) expect(await pull('s1', cp)).toEqual(reset)
+    })
+
+    it('answers a checkpoint of the time-ordered 0.8 format with a reset', async () => {
+      await h.put(doc('d1'))
+      await h.settle()
+      const old = { t: 1_767_225_600_000, id: 'd1', r: { at: 1_767_225_600_000, id: 'ffffffffffffffffffffffff' }, a: '' }
+      expect(await pull('s1', old)).toEqual({ changes: [], checkpoint: null, hasMore: true, reset: true })
     })
 
     it('ids() lists exactly the docs visible now', async () => {

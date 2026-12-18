@@ -341,7 +341,10 @@ function memoryBackend(clock: { t: number }): Backend {
 
 /** Server time of the MongoDB backend: far ahead of the real clock, so no TTL index ever expires a record. */
 const MONGO_EPOCH = Date.UTC(2100, 0, 1)
-/** mongoSource's default `lagMs`. */
+/**
+ * The old `lagMs` of mongoSource (0.8), which ordered reads by time. Reads go by change number now and the clock
+ * orders nothing; the clock steps and skews built on it are kept so seed histories stay as they are.
+ */
 const LAG = 10_000
 
 type StoredNote = Note & { updatedAt: Date }
