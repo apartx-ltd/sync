@@ -343,7 +343,7 @@ describe('worker mode', () => {
     await expect(pulling).rejects.toMatchObject({ code: 'closed' })
     // A read waits for the worker's open transaction to end, which it does by rolling back.
     expect(await checkpoints()).toEqual(before)
-    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1 }])
+    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1, _n: 1 }])
     await sync.close()
   })
 
@@ -375,7 +375,7 @@ describe('worker mode', () => {
     const started = Date.now()
     expect(await checkpoints()).toEqual(before)
     expect(Date.now() - started).toBeLessThan(2000)
-    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1 }])
+    expect((await dump(name, ['notes'])).notes).toEqual([{ _id: 'a', title: 'A', n: 1, _n: 1 }])
     await sync.close()
   })
 

@@ -48,7 +48,7 @@ export function memorySource<Ctx, T extends Doc>(o: {
 
   function changeFor(ctx: Ctx, scope: string | null, id: string, states: State<T>[]): Change | null {
     const now = states.at(-1)!.doc
-    if (now && o.visible(ctx, scope, now)) return { id, doc: structuredClone(now) }
+    if (now && o.visible(ctx, scope, now)) return { id, doc: { ...structuredClone(now), _n: states.at(-1)!.version } }
     const seen = states.some((s) => s.doc !== null && o.visible(ctx, scope, s.doc))
     if (seen) return { id, deleted: true }
     return null

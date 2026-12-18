@@ -307,7 +307,7 @@ describe('http', () => {
     })
     await sync.pull()
     const docs = await sync.collections.notes.find().fetchAsync()
-    expect(docs).toEqual([{ _id: 'a', owner: 'u1', scope: null, at: new Date(5) }])
+    expect(docs).toEqual([{ _id: 'a', owner: 'u1', scope: null, at: new Date(5), _n: 1 }])
     await sync.close()
   })
 })

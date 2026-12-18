@@ -298,6 +298,12 @@ type Backend = {
   dispose(): Promise<void>
 }
 
+/** The memory source stamps `_n`; the model knows nothing of it. */
+function withoutN(doc: Note): Note {
+  const { _n, ...rest } = doc as Note & { _n?: number }
+  return rest as Note
+}
+
 function memoryBackend(clock: { t: number }): Backend {
   const source = memorySource<Ctx, Note>({
     visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
@@ -313,7 +319,9 @@ function memoryBackend(clock: { t: number }): Backend {
     async docs() {
       const r = await source.pull(god, { scope: null, checkpoint: null, limit: 1e9 })
       const docs = new Map<string, Note>()
-      for (const c of r.changes) if ('doc' in c) docs.set(c.id, c.doc as Note)
+      for (const c of r.changes) if ('doc' in c) {
+          docs.set(c.id, withoutN(c.doc as Note))
+        }
       return docs
     },
     async put(doc) {
@@ -1134,12 +1142,12 @@ class Simulation {
     const db = client.inspector!
     return db.transaction('r', db.tables, async () => {
       const table = new Map<string, Note>()
-      for (const d of (await db.table('notes').toArray()) as Note[]) table.set(d._id, d)
+      for (const d of (await db.table('notes').toArray()) as Note[]) table.set(d._id, withoutN(d))
       const meta = new Map<string, unknown>()
       for (const m of await db.table('_meta').toArray()) meta.set(m.key, m.value)
       return {
         table,
-        base: await db.table('_base').toArray(),
+        base: (await db.table('_base').toArray()).map((b) => (b.doc ? { ...b, doc: withoutN(b.doc) } : b)),
         outbox: await db.table('_outbox').toArray(),
         rejected: await db.table('_rejected').toArray(),
         members: await db.table('_members').toArray(),
@@ -1250,7 +1258,7 @@ class Simulation {
   async checkView(client: Client, s: Snapshot): Promise<void> {
     const table = canon([...s.table.values()].sort((a, b) => (a._id < b._id ? -1 : 1)))
     for (const tab of this.openTabs(client).filter((t) => t.ready)) {
-      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()) as Note[]
+      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()).map((d) => withoutN(d as Note))
       if (canon(docs) !== table) throw new Violation(`V1 ${tab.label}: find() shows ${canon(docs)}, the table holds ${table}`)
     }
   }

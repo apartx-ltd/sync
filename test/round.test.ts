@@ -234,7 +234,7 @@ describe('runRound', () => {
       const { notes, ctx } = await shared()
       notes.put({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
       await runRound(ctx, [s1])
-      expect(await ctx.db.table('notes').get('a')).toEqual({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      expect(await ctx.db.table('notes').get('a')).toEqual({ _id: 'a', owner: 'u1', scope: 's2', n: 2, _n: 2 })
       expect((await ctx.db.table('_members').get(['notes', 's2', 'a'])).doubt).toBeUndefined()
       expect((await readStreams(ctx.db, [s2]))[0]).toMatchObject({ doubtsChecked: true, leases: { other: T } })
     })

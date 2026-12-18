@@ -63,7 +63,7 @@ describe('createSync', () => {
     expect(await sync.collections.tasks.find().fetchAsync()).toEqual([])
     await sync.pull()
     expect(transport.calls[0].streams).toEqual([{ collection: 'tasks', scope: null, checkpoint: null }])
-    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 1 }])
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 1, _n: 1 }])
     await sync.close()
   })
 
@@ -104,7 +104,7 @@ describe('createSync', () => {
     tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 10 })
     tasks.remove('t2')
     await sync.pull()
-    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 10 }])
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 10, _n: 3 }])
     await sync.close()
   })
 
@@ -483,7 +483,7 @@ describe('createSync', () => {
     await a.pull() // march delivers x again: the doubt is gone
     await a.close()
     await b.pull()
-    expect(await b.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'march', n: 2 }])
+    expect(await b.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'march', n: 2, _n: 2 }])
     const march = (await streamRows(name))['notes|march']
     expect(march.dirty).toBeFalsy()
     expect(march.gen).toBe(gen)
@@ -553,7 +553,7 @@ describe('createSync', () => {
     await sync.pull() // round 2: march reports x gone, december's claim dates from round 1
     sync.scopes('notes').set(['march'])
     await sync.pull()
-    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'december', n: 2 }])
+    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'december', n: 2, _n: 2 }])
     expect((await streamRows(name))['notes|december'].dirty).toBeFalsy()
     sync.scopes('notes').set(['march', 'december'])
     const before = transport.calls.length
