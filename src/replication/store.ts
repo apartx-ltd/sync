@@ -475,8 +475,19 @@ export async function applyResponse(
       const stored = (await db.table(key.collection).bulkGet([...docs.keys()])) as (Doc | undefined)[]
       await db.table(key.collection).bulkPut([...docs.values()].filter((d, i) => !stored[i] || !older(d, stored[i]!)))
       // A fresh membership row, whether the row was replaced or not: an upsert by the stream lifts any doubt on it.
-      const ack = clock.ackedThrough === undefined ? {} : { ack: clock.ackedThrough }
-      await db.table('_members').bulkPut([...docs.keys()].map((id) => ({ collection: key.collection, scope: memberScope(key), id, gen: row.gen, ...ack })))
+      // Its ack never goes down while both versions carry numbers: the held row is then the newer one (rule 7) and
+      // still holds every effect the earlier ack proved, so a late page read before a mutation cannot lower it.
+      const scope = memberScope(key)
+      const ids = [...docs.keys()]
+      const held = (await db.table('_members').bulkGet(ids.map((id) => [key.collection, scope, id]))) as (MemberRow | undefined)[]
+      await db.table('_members').bulkPut(
+        ids.map((id, i) => {
+          const numbered = numberOf(stored[i]) !== undefined && numberOf(docs.get(id)) !== undefined
+          const kept = numbered ? held[i]?.ack : undefined
+          const ack = kept === undefined ? clock.ackedThrough : Math.max(kept, clock.ackedThrough ?? kept)
+          return { collection: key.collection, scope, id, gen: row.gen, ...(ack === undefined ? {} : { ack }) }
+        }),
+      )
     }
 
     for (const { key, response } of active) {
