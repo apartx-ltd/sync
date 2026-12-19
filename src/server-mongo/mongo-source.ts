@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto'
-import type { Collection, Document, Filter } from 'mongodb'
+import { Timestamp, type ClientSession, type Collection, type Db, type Document, type Filter } from 'mongodb'
 import { SyncError, SyncRejected, type Change, type Doc, type StreamResponse } from '../protocol'
 import type { Source, SourceWrite } from '../server/index'
 import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
+import type { Numbers } from './numbers'
 import type { RemovalCursor, Removals } from './removals'
 import { tracked, type TrackedTarget } from './tracked'
+import { writeHooks, type WriteHooks } from './write-hooks'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
@@ -24,7 +26,7 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   /**
    * Access mode only. The fields after `accessField` in the index a first load reads in, each `1`, e.g.
    * `{ day: 1 }` when scopes are ranges of `day`. The snapshot index is `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`.
-   * Default `{}`; it must not name `_id`, `accessField`, `updatedAt` or `removedAt`. Every field named here
+   * Default `{}`; it must not name `_id`, `accessField`, `updatedAt`, `numberField` or `removedAt`. Every field named here
    * must be present on every synced doc and hold a string, a number or a Date there (not null, not an
    * array); docs may mix these types in one field and are read in index order (numbers, strings, Dates).
    * A snapshot page that meets anything else fails with an error naming the doc and the field.
@@ -33,8 +35,8 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   /** Adds data to live docs, a page at a time; must return the same docs in the same order. */
   enrich?(docs: T[], ctx: Ctx): T[] | Promise<T[]>
   /**
-   * Default `'updatedAt'`. Every doc must carry it as a Date (`tracked()` writes stamp it); a pulled doc
-   * without one is an error, so existing data needs a backfill.
+   * Default `'updatedAt'`: the field `tracked()` writes stamp with the server's time. It is a plain date for
+   * screens; nothing in the sync is ordered by it (the change number `numberField` is).
    */
   updatedAt?: string
   /** Soft removal: a doc whose field is set (not null) is sent as deleted. Unset — no soft removal. */
@@ -48,13 +50,16 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   membershipFields?: string[]
   removals?: Removals
   /**
-   * How far behind now the checkpoint stays, to catch writes committed late. Default 10000. Must exceed the
-   * largest clock skew between app servers plus the longest delay from stamping to commit; it applies to both
-   * `updatedAt` and the removal log's `at`. It delays nothing: a pull sends every doc and removal visible
-   * now, and only the checkpoint a drained stream keeps stays this far behind, so the next round sends the
-   * newer ones again.
+   * The change numbers every tracked write of this collection takes. Like `removals`, on the collection's own
+   * `MongoClient`: a pull reads all three in one session of that client.
    */
-  lagMs?: number
+  numbers: Numbers
+  /**
+   * The doc field holding the change number of the doc's last write; default `'_n'`. Only the stored name: on the
+   * wire the number is always `_n` (a doc goes out with it as `_n`), and a CRUD write may set neither field.
+   */
+  numberField?: string
+  /** Wall clock: the age of a checkpoint against the removal log's TTL, and `removedAt` of a CRUD remove. */
   now?(): number
   /**
    * Enables the built-in CRUD mutations for this collection; without it the source accepts no writes.
@@ -73,46 +78,84 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
   TrackedTarget & {
-    ids(ctx: Ctx, req: { scope: string | null; memo?: object }): AsyncIterable<string>
+    /** Each visible id with its change number, read no older than the token of `checkpoint` (see `Source.ids`). */
+    ids(ctx: Ctx, req: { scope: string | null; memo?: object; checkpoint?: unknown }): AsyncIterable<{ id: string; n: number }>
     /** Indexes the pull query needs on the collection. */
     requiredIndexes(): Document[]
+    /**
+     * Checks that the server is a replica set (a pull reads by majority in a causally consistent session, a
+     * tracked write waits for the majority) and creates `requiredIndexes()`; a standalone server throws.
+     */
+    ensureIndexes(): Promise<void>
+    /**
+     * Stamps a change number on every doc that has none (a collection that existed before it was synced), `batch`
+     * docs (default 1000) under one number each time, conditionally: a doc a tracked write numbered meanwhile
+     * keeps its higher number. Safe to repeat and to run under load. Moves no doc, so it logs no departure and
+     * leaves `updatedAt` alone. Until it has run, a first load or a by-id read meeting such a doc fails with
+     * `SyncError('internal')` naming the collection.
+     */
+    backfill(o?: { batch?: number }): Promise<{ stamped: number }>
   }
 
 /**
- * The incremental checkpoint. (`t`, `id`) and `r` are durable: they never pass the horizon (`now - lagMs`),
- * so a write committed late with an older stamp is still read by the next round. Within one round the pages
- * go on past the horizon from the volatile keysets `v` (docs) and `vr` (removal events), which a page that
- * ends the stream never returns: the next round starts again from the durable position. `va` is the ack
- * read before the page that first set a volatile keyset; pages read from them answer it as `ackCap`, since a
- * write finished after that read may carry a stamp before the keyset and is only read by the next round.
+ * A position in the docs, in (change number, `_id`) order: every doc up to (`n`, `id`) has been sent.
+ * `id: null` stands past every doc of number `n` (a doc of one number may be any string, so no id can).
  */
-type Checkpoint = {
-  t: number
-  id: string
+type DocCursor = { n: number; id: string | null }
+
+/**
+ * The incremental checkpoint. (`n`, `id`) and `r` are durable: they never pass the safe mark (every write up to
+ * it has finished), so a write that took a lower number and finishes later is still read by the next round.
+ * Within one round the pages go on past the safe mark from the volatile keysets `v` (docs) and `vr` (removal
+ * events), which a page that ends the stream never returns: the next round starts again from the durable
+ * position. `va` is the ack read before the page that first set a volatile keyset; pages read from them answer
+ * it as `ackCap`, since a write finished after that read may carry a number before the keyset and is only read
+ * by the next round. `ts` is the wall time of the read the durable `r` stands for: a checkpoint older than the
+ * removal log keeps is reset. `c` is the consistency token: the operation time of the pull's session, from which
+ * the next pull's session starts, so no read of it is older than what this one read.
+ */
+type Checkpoint = DocCursor & {
   r: RemovalCursor
   a: string
-  v?: { t: number; id: string }
+  ts: number
+  v?: { n: number; id: string }
   vr?: RemovalCursor
   va?: number
+  c?: Token
 }
+
+/** A cluster time (`Timestamp`) as plain numbers: seconds `t` and the increment `i`. */
+type Token = { t: number; i: number }
 
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
-/** Snapshot position `s` = [access value, ...snapshot field values, _id] of the last doc sent. */
-type SnapshotCheckpoint = { s: KeyValue[]; t: number; r: RemovalCursor; a: string }
+/**
+ * Snapshot position `s` = [access value, ...snapshot field values, _id] of the last doc sent; `n`, `r` and `ts`
+ * are the safe mark, the removal position and the time of the snapshot's start, where the incremental phase begins;
+ * `c` is the consistency token, as in the incremental checkpoint.
+ */
+type SnapshotCheckpoint = { s: KeyValue[]; n: number; r: RemovalCursor; a: string; ts: number; c?: Token }
 
-const MAX_ID = 'ffffffffffffffffffffffff'
+/** The removal log id past every event of one number (log ids are ObjectIds). */
+const END_OF_NUMBER = 'ffffffffffffffffffffffff'
 const DAY = 86400_000
 const REMOVALS_PER_PULL = 1000
 
 /** Largest time value a Date can hold. */
 const MAX_TIME = 8.64e15
 
+/** The collection's database: the public `collection.db` of driver 7, the internal `s.db` driver 6 keeps it in. */
+const dbOf = (collection: Collection<any>): Db => collection.db ?? (collection as unknown as { s: { db: Db } }).s.db
+
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_TIME
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+const isNumber = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0
 
 const isRemovalCursor = (v: unknown): v is RemovalCursor =>
-  isObject(v) && isTime(v.at) && typeof v.id === 'string' && /^[0-9a-f]{24}$/.test(v.id)
+  isObject(v) && isNumber(v.n) && typeof v.id === 'string' && /^[0-9a-f]{24}$/.test(v.id)
+
+/** A cluster time: both halves are unsigned 32-bit integers. */
+const isToken = (v: unknown): v is Token => isObject(v) && isNumber(v.t) && isNumber(v.i) && v.t <= 0xffffffff && v.i <= 0xffffffff
 
 const kindOf = (v: unknown): 'string' | 'number' | 'Date' | null => {
   if (typeof v === 'string') return 'string'
@@ -138,28 +181,44 @@ function decodeKey(v: unknown): KeyValue | undefined {
 }
 
 /**
- * The checkpoint comes from the client: anything but an exact shape is `'invalid'`. A snapshot checkpoint
- * (`s`, never `id`) needs `fields`, the snapshot index fields; without them only the incremental shape exists.
+ * The checkpoint comes from the client: anything but an exact shape is `'invalid'`, which resets the stream; so
+ * is a checkpoint of 0.8 (ordered by time, with `t`). A snapshot checkpoint (`s`, never `id`) needs `fields`, the
+ * snapshot index fields; without them only the incremental shape exists.
  */
 function parseCheckpoint(v: unknown, fields: string[] | null): Checkpoint | SnapshotCheckpoint | null | 'invalid' {
   if (v === null || v === undefined) return null
-  if (!isObject(v) || !isTime(v.t) || typeof v.a !== 'string' || !isRemovalCursor(v.r)) return 'invalid'
+  if (!isObject(v) || 't' in v || !isNumber(v.n) || typeof v.a !== 'string' || !isRemovalCursor(v.r) || !isTime(v.ts)) {
+    return 'invalid'
+  }
   if (!('s' in v)) {
-    if (typeof v.id !== 'string') return 'invalid'
-    if (v.v !== undefined && !(isObject(v.v) && isTime(v.v.t) && typeof v.v.id === 'string')) return 'invalid'
+    if (typeof v.id !== 'string' && v.id !== null) return 'invalid'
+    if (v.v !== undefined && !(isObject(v.v) && isNumber(v.v.n) && typeof v.v.id === 'string')) return 'invalid'
     if (v.vr !== undefined && !isRemovalCursor(v.vr)) return 'invalid'
-    if (v.va !== undefined && !(Number.isSafeInteger(v.va) && (v.va as number) >= 0)) return 'invalid'
+    if (v.va !== undefined && !isNumber(v.va)) return 'invalid'
+    if (v.c !== undefined && !isToken(v.c)) return 'invalid'
     return v as Checkpoint
   }
   const keys = Object.keys(v)
-  if (!fields || keys.length !== 4 || !Array.isArray(v.s) || v.s.length !== fields.length + 2) return 'invalid'
+  if (v.c !== undefined && !isToken(v.c)) return 'invalid'
+  const size = v.c === undefined ? 5 : 6
+  if (!fields || keys.length !== size || !Array.isArray(v.s) || v.s.length !== fields.length + 2) return 'invalid'
   const [access, ...rest] = v.s as unknown[]
   const id = rest.pop()
   if (typeof access !== 'string' || typeof id !== 'string') return 'invalid'
   const values = rest.map(decodeKey)
   if (values.some((x) => x === undefined)) return 'invalid'
-  return { s: [access, ...(values as KeyValue[]), id], t: v.t, r: v.r, a: v.a }
+  return { s: [access, ...(values as KeyValue[]), id], n: v.n, r: v.r, a: v.a, ts: v.ts, ...(v.c ? { c: v.c } : {}) }
 }
+
+/** How every read of one pull goes: in its session, by majority. */
+type Reads = { session: ClientSession; readConcern: { level: 'majority' } }
+
+/**
+ * The server refused a read after a cluster time it has not reached: InvalidOptions (72), "readConcern
+ * afterClusterTime value must not be greater than the current clusterTime" (mongod and mongos alike).
+ */
+const aheadOfNode = (e: unknown) =>
+  isServerError(e) && e.code === 72 && /must not be greater than the current clusterTime/.test(e.message)
 
 /** Internal queries use string `_id`s, which the driver's default `Document` typing rejects. */
 type Query = Filter<any>
@@ -169,12 +228,20 @@ const and = (...filters: Query[]): Query => {
   return parts.length === 0 ? {} : { $and: parts }
 }
 
-/** Later of two removal cursors. */
-const laterCursor = (a: RemovalCursor, b: RemovalCursor) => (b.at > a.at || (b.at === a.at && b.id > a.id) ? b : a)
+/** Order of two removal cursors (hex ids of one length compare as strings). */
+const compareRemovals = (a: RemovalCursor, b: RemovalCursor) => a.n - b.n || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 
-/** Later of two (t, id) positions, ids in MongoDB's order. */
-const later = (a: { t: number; id: string }, b: { t: number; id: string }) =>
-  b.t > a.t || (b.t === a.t && compareIds(b.id, a.id) > 0) ? b : a
+/** Order of two doc positions, ids in MongoDB's order, `null` after every id. */
+const compareDocs = (a: DocCursor, b: DocCursor) => {
+  if (a.n !== b.n) return a.n - b.n
+  if (a.id === b.id) return 0
+  if (a.id === null) return 1
+  if (b.id === null) return -1
+  return compareIds(a.id, b.id)
+}
+
+const latest = <C>(compare: (a: C, b: C) => number, a: C, b: C) => (compare(b, a) > 0 ? b : a)
+const earliest = <C>(compare: (a: C, b: C) => number, a: C, b: C) => (compare(b, a) < 0 ? b : a)
 
 /**
  * The projection to read with: `fields` plus the bookkeeping fields, and which of those
@@ -209,14 +276,18 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
 }
 
 /**
- * A `Source` over a MongoDB collection, paged by (`updatedAt`, `_id`) with a removal log for deletes.
- * Create `requiredIndexes()` on the collection; access mode reads through them by hint, so a missing one fails
- * the pull.
+ * A `Source` over a MongoDB collection, paged by (change number `numberField`, `_id`) with a removal log for
+ * deletes. Create `requiredIndexes()` on the collection; access mode reads through them by hint, so a missing one
+ * fails the pull.
+ *
+ * A pull reads `numbers.safe()` first, then the docs and removal events after its position, those of writes still
+ * in flight included; the position it returns never passes the safe mark, so a write that took a lower number and
+ * finishes later is read by the next round.
  *
  * In access mode a stream starts with a snapshot: the first load (and the one after a reset) reads the scope
  * in snapshot index order (`accessField`, `snapshotIndex`, `_id`), with tight index bounds whatever the number
- * of access values. It then goes on with the incremental phase from the time the snapshot started. A filter
- * function source has no snapshot phase.
+ * of access values. It then goes on with the incremental phase from the safe mark read when the snapshot
+ * started. A filter function source has no snapshot phase.
  *
  * The removal log is kept per access value, so a `deleted` id never leaves the caller's access values:
  * `access` must be the visibility boundary. Each event also keeps the doc's access and membership values,
@@ -235,12 +306,24 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
 
   const collection = o.collection
   const u = o.updatedAt ?? 'updatedAt'
-  const lagMs = o.lagMs ?? 10_000
   const now = o.now ?? Date.now
-  const { accessField, removedAt, removals } = o
-  // accessField leads the index; updatedAt and removedAt change on writes that must not move a doc in a snapshot
+  const { accessField, removedAt, removals, numbers } = o
+  const numberField = o.numberField ?? '_n'
+  const name = collection.collectionName
+  // A lost numbers record would restart the numbers below those devices have read past: the first take (and
+  // `ensureIndexes`) starts it again above the highest number a doc carries. Read through the number index when
+  // there is one (no access field and no `indexKeys`), else by a scan, once per process and only when the record is missing.
+  numbers.register(name, async () => {
+    const [top] = await collection
+      .find({ [numberField]: { $gte: 0 } }, { projection: { [numberField]: 1 }, sort: { [numberField]: -1 }, limit: 1, readConcern: { level: 'majority' } })
+      .toArray()
+    const v = top?.[numberField]
+    return typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 0
+  })
+  // accessField leads the index; updatedAt, the number and removedAt change on writes that must not move a doc
+  // in a snapshot
   const snapshotFields = byAccess
-    ? snapshotFieldsOf(o.snapshotIndex, [accessField!, u, ...(removedAt ? [removedAt] : [])])
+    ? snapshotFieldsOf(o.snapshotIndex, [accessField!, u, numberField, ...(removedAt ? [removedAt] : [])])
     : null
   if (!byAccess && o.snapshotIndex !== undefined) throw new Error('mongoSource: snapshotIndex needs accessField + access')
   const snapshotKey: Document | null = snapshotFields && {
@@ -249,7 +332,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     _id: 1,
   }
   const { projection, hidden } = readProjection(o.fields, [
-    u,
+    numberField,
     ...(removedAt ? [removedAt] : []),
     ...(snapshotFields ? [accessField!, ...snapshotFields] : []),
   ])
@@ -303,20 +386,21 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   const condition = async (ctx: Ctx, scope: string | null, A: string[]): Promise<Query> =>
     and(accessField ? { [accessField]: { $in: A } } : {}, await scoped(ctx, scope))
 
-  /** Strictly after (t, id), written so the planner keeps the index order (an `$or` here forces a sort). */
-  const after = (t: number, id: string): Query => ({
-    [u]: { $gte: new Date(t) },
-    $nor: [{ [u]: new Date(t), _id: { $lte: id } }],
-  })
-
-  const timeOf = (d: Document): number => {
-    if (typeof d._id !== 'string') throw new Error(`${collection.collectionName}: _id must be a string, got ${String(d._id)}`)
-    const v = d[u]
-    if (!(v instanceof Date)) {
-      throw new Error(`${collection.collectionName}/${d._id}: ${u} must be a Date (backfill required)`)
-    }
-    return v.getTime()
+  const checkId = (d: Document): string => {
+    if (typeof d._id !== 'string') throw new Error(`${name}: _id must be a string, got ${String(d._id)}`)
+    return d._id
   }
+
+  /** The doc's change number; a doc read by number always has one. */
+  const numberOf = (d: Document): number => {
+    const v = d[numberField]
+    if (!isNumber(v)) {
+      throw new SyncError('internal', `${name}/${String(d._id)}: ${numberField} must be a non-negative integer, run backfill() on the collection`)
+    }
+    return v
+  }
+
+  const byNumber = (p: Document, q: Document) => numberOf(p) - numberOf(q) || compareIds(checkId(p), checkId(q))
 
   async function enriched(docs: T[], ctx: Ctx): Promise<T[]> {
     if (!o.enrich || docs.length === 0) return docs
@@ -326,12 +410,18 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return out
   }
 
-  const incremental: Document = { ...o.indexKeys, ...(accessField ? { [accessField]: 1 } : {}), [u]: 1, _id: 1 }
+  const incremental: Document = { ...o.indexKeys, ...(accessField ? { [accessField]: 1 } : {}), [numberField]: 1, _id: 1 }
+  const order = { [numberField]: 1, _id: 1 } as const
 
   const isRemoved = (d: Document) => !!removedAt && d[removedAt] !== null && d[removedAt] !== undefined
 
-  /** Docs as changes: removed ones as deleted, live ones stripped of bookkeeping fields and enriched. */
+  /**
+   * Docs as changes: removed ones as deleted, live ones stripped of bookkeeping fields and enriched. A live doc
+   * goes out with its change number as `_n`, whatever `numberField` and `fields` say: the device applies rows by
+   * it and reconciliation compares it.
+   */
   async function toChanges(page: Document[], ctx: Ctx): Promise<Change[]> {
+    const numberById = new Map(page.map((d) => [String(d._id), numberOf(d)]))
     const live = await enriched(
       page.filter((d) => !isRemoved(d)).map((d) => {
         for (const f of hidden) delete d[f]
@@ -340,16 +430,36 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       ctx,
     )
     const liveById = new Map(live.map((d) => [String(d._id), d]))
-    return page.map((d) =>
-      isRemoved(d) ? { id: String(d._id), deleted: true } : { id: String(d._id), doc: liveById.get(String(d._id))! },
-    )
+    return page.map((d) => {
+      const id = String(d._id)
+      return isRemoved(d) ? { id, deleted: true } : { id, doc: { ...liveById.get(id)!, _n: numberById.get(id)! } }
+    })
+  }
+
+  /**
+   * Runs `fn` with every read in one causally consistent session, by majority, started from the consistency
+   * token `c`: no read is older than what the stream already read, even from a new primary whose majority
+   * snapshot is behind for a moment (majority alone does not ensure that). A token ahead of the node (a lagging
+   * node, or a token of another deployment) fails as `retry`.
+   */
+  async function inSession<R>(c: Token | undefined, fn: (reads: Reads) => Promise<R>): Promise<R> {
+    const session = dbOf(collection).client.startSession({ causalConsistency: true })
+    try {
+      if (c) session.advanceOperationTime(new Timestamp(c))
+      return await fn({ session, readConcern: { level: 'majority' } })
+    } catch (e) {
+      if (aheadOfNode(e)) throw new SyncError('retry', `${name}: the server has not reached the stream's consistency token yet`)
+      throw e
+    } finally {
+      await session.endSession()
+    }
   }
 
   /** A page read through `index`; a missing index fails with a message pointing at `requiredIndexes()`. */
-  async function readIndexed(filter: Query, index: Document, sort: Document, limit: number): Promise<Document[]> {
+  async function readIndexed(filter: Query, index: Document, sort: Document, limit: number, reads: Reads): Promise<Document[]> {
     try {
       return await collection
-        .find(filter, projection ? { projection } : {})
+        .find(filter, { ...reads, ...(projection ? { projection } : {}) })
         .hint(index)
         .sort(sort)
         .limit(limit)
@@ -374,9 +484,30 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   }
 
   /**
-   * The first load (access mode): pages in snapshot index order, then the incremental phase from `t0`.
-   * Correct because anything written while the snapshot runs has `updatedAt >= t0` or a removal event after
-   * `r0`, so the incremental phase delivers it; repeats are harmless.
+   * Up to `limit + 1` docs strictly after `from` in (number, `_id`) order. Read as a range on the number (`>=` the
+   * cursor's number, `>` past a whole number) with the ties already passed skipped here: the keyset form
+   * `$or: [{ n > X }, { n: X, _id > Y }]` makes MongoDB sort in memory. A read short of fresh docs after the skip
+   * (many docs of one number, a batch) is repeated twice as large until it holds `limit + 1` or the range ends.
+   */
+  async function readAfter(base: Query, from: DocCursor, limit: number, index: Document | null, reads: Reads): Promise<Document[]> {
+    const { n, id } = from
+    const range = and(base, { [numberField]: id === null ? { $gt: n } : { $gte: n } })
+    const passed = (d: Document) => id !== null && numberOf(d) === n && compareIds(checkId(d), id) <= 0
+    // Usually the doc at the cursor is the only one passed: one more than the page needs.
+    for (let lim = limit + (id === null ? 1 : 2); ; lim *= 2) {
+      const raw = index
+        ? await readIndexed(range, index, order, lim, reads)
+        : await collection.find(range, { ...reads, ...(projection ? { projection } : {}) }).sort(order).limit(lim).toArray()
+      const fresh = raw.filter((d) => !passed(d))
+      if (fresh.length > limit || raw.length < lim) return fresh.slice(0, limit + 1)
+    }
+  }
+
+  /**
+   * The first load (access mode): pages in snapshot index order, then the incremental phase from the safe mark
+   * `n` read before the first page. Correct because a write numbered up to `n` had finished before any page was
+   * read, and one numbered after it leaves its doc with a greater number or a removal event after `r` (logged
+   * before the doc changes), which the incremental phase delivers; repeats are harmless.
    *
    * After the cursor `[a, v1..vn, id]` the rest of the index is read as a chain of keyset queries, each an
    * equality prefix plus `$gt` on the next field, so every query has tight index bounds (no residual filter
@@ -388,12 +519,14 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   async function snapshotPull(
     ctx: Ctx,
     cp: SnapshotCheckpoint | null,
-    o2: { A: string[]; scopeCond: Query; limit: number; a: string; horizon: number },
+    o2: { A: string[]; scopeCond: Query; limit: number; a: string; at: number; reads: Reads },
   ): Promise<StreamResponse> {
-    const { A, scopeCond, limit, a, horizon } = o2
+    const { A, scopeCond, limit, a, at, reads } = o2
     const af = accessField!
-    const t0 = cp?.t ?? horizon
-    const r0 = cp?.r ?? { at: horizon, id: MAX_ID }
+    // The safe mark first, before any page: the incremental phase starts from it.
+    const n0 = cp ? cp.n : await numbers.safe(name, { session: reads.session })
+    const r0: RemovalCursor = cp?.r ?? { n: n0, id: END_OF_NUMBER }
+    const ts0 = cp?.ts ?? at
     const steps: Query[] = []
     if (!cp) steps.push({ [af]: { $in: A } })
     if (cp) {
@@ -411,19 +544,23 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     const docs: Document[] = []
     for (const step of steps) {
       if (docs.length > limit) break
-      docs.push(...(await readIndexed(and(step, scopeCond, alive), snapshotKey!, snapshotKey!, limit + 1 - docs.length)))
+      docs.push(...(await readIndexed(and(step, scopeCond, alive), snapshotKey!, snapshotKey!, limit + 1 - docs.length, reads)))
     }
     const hasMore = docs.length > limit
     const page = hasMore ? docs.slice(0, limit) : docs
     let last: KeyValue[] = cp?.s ?? []
     for (const d of page) {
-      timeOf(d)
+      checkId(d)
+      numberOf(d)
       last = snapshotKeyOf(d)
     }
     const changes = await toChanges(page, ctx)
-    if (!hasMore) return { changes, checkpoint: { t: t0, id: '', r: r0, a }, hasMore: true }
-    return { changes, checkpoint: { s: last.map(encodeKey), t: t0, r: r0, a }, hasMore: true }
+    if (!hasMore) return { changes, checkpoint: { n: n0, id: null, r: r0, a, ts: ts0 }, hasMore: true }
+    return { changes, checkpoint: { s: last.map(encodeKey), n: n0, r: r0, a, ts: ts0 }, hasMore: true }
   }
+
+  /** The write rules `backfill` takes its tickets from, made at its first batch. */
+  let hooks: WriteHooks | undefined
 
   const source: MongoSource<Ctx, T> = {
     options: {
@@ -432,11 +569,20 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       updatedAt: u,
       membershipFields: o.membershipFields ?? [],
       removals,
+      numbers: o.numbers,
+      numberField,
       now,
     },
 
     requiredIndexes() {
       return snapshotKey ? [incremental, snapshotKey] : [incremental]
+    },
+
+    async ensureIndexes() {
+      const admin = dbOf(collection).admin()
+      const hello = await admin.command({ hello: 1 }).catch(() => admin.command({ isMaster: 1 }))
+      if (!hello.setName) throw new Error('mongoSource needs a replica set (majority reads and writes)')
+      for (const key of source.requiredIndexes()) await collection.createIndex(key)
     },
 
     async pull(ctx, { scope, checkpoint, limit, memo, ackedThrough = 0 }) {
@@ -450,102 +596,198 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         ? await o.accessVersion(ctx)
         : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
       const at = now()
-      const horizon = at - lagMs
-      if (parsed && (parsed.a !== a || parsed.r.at < at - resetAfterMs)) return reset
-      if (snapshotFields && (parsed === null || 's' in parsed)) {
-        if (parsed && !A.includes(parsed.s[0] as string)) return reset
-        return snapshotPull(ctx, parsed, { A, scopeCond, limit, a, horizon })
-      }
-      if (parsed && 's' in parsed) return reset
-      const cp = parsed
-      const cond = and(accessField ? { [accessField]: { $in: A } } : {}, scopeCond)
+      if (parsed && (parsed.a !== a || parsed.ts < at - resetAfterMs)) return reset
+      const snapshot = !!snapshotFields && (parsed === null || 's' in parsed)
+      if (snapshot && parsed && 's' in parsed && !A.includes(parsed.s[0] as string)) return reset
+      if (!snapshot && parsed && 's' in parsed) return reset
 
-      // Docs: from the volatile keyset when the round already paged past the horizon, else from the durable one.
-      const from = cp?.v ?? cp
-      const position = from ? after(from.t, from.id) : alive
-      const sort: Record<string, 1> = { [u]: 1, _id: 1 }
-      // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
-      // A long access list is read per chunk, each in index order, and merged here: past ~200 values in one
-      // `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first limit + 1 of the chunks.
-      const docs = snapshotFields
-        ? mergeSorted(
-            await Promise.all(
-              chunks([...new Set(A)], ACCESS_CHUNK).map((part) =>
-                readIndexed(and({ [accessField!]: { $in: part } }, scopeCond, position), incremental, sort, limit + 1),
-              ),
-            ),
-            (p, q) => timeOf(p) - timeOf(q) || compareIds(p._id, q._id),
-            limit + 1,
-          )
-        : await collection
-            .find(and(cond, position), projection ? { projection } : {})
-            .sort(sort)
-            .limit(limit + 1)
-            .toArray()
-      let hasMore = docs.length > limit
-      const page = hasMore ? docs.slice(0, limit) : docs
-      const times = page.map(timeOf)
-      const lastTime = times.at(-1)
-
-      // Everything visible is sent, past the horizon too. The durable position moves only up to the horizon,
-      // and only on a page read from it; past the horizon the round goes on from `v`.
-      let pos = { t: cp?.t ?? 0, id: cp?.id ?? '' }
-      let v = cp?.v
-      if (lastTime !== undefined) {
-        const last = { t: lastTime, id: String(page[page.length - 1]._id) }
-        if (v) v = last
-        else if (lastTime <= horizon) pos = last
-        else {
-          // Sorted by time: every doc up to the horizon after `pos` is in this page.
-          pos = later({ t: horizon, id: '' }, pos)
-          v = last
-        }
-      }
-
-      const changes = await toChanges(page, ctx)
-
-      // Removal events are read up to now; the durable cursor `r` stops at the horizon, `vr` goes on past it.
-      let r: RemovalCursor = cp?.r ?? { at: horizon, id: MAX_ID }
-      let vr = cp?.vr
-      if (!hasMore && removals && accessField) {
-        const ev = await removals.read(collection.collectionName, A, {
-          after: vr ?? r,
-          untilMs: at,
-          limit: REMOVALS_PER_PULL,
-          ...(narrow ?? {}),
-        })
-        hasMore = ev.more
-        const next = ev.next ?? vr ?? r
-        if (!vr) r = laterCursor(r, next.at <= horizon ? next : { at: horizon, id: MAX_ID })
-        vr = next
-        const sent = new Set(changes.map((c) => c.id))
-        const ids = ev.ids.filter((id) => !sent.has(id))
-        if (ids.length > 0) {
-          const visible = await collection
-            .find(and({ _id: { $in: ids } }, cond, alive), { projection: { _id: 1 } })
-            .toArray()
-          const still = new Set(visible.map((d) => String(d._id)))
-          for (const id of ids) if (!still.has(id)) changes.push({ id, deleted: true })
-        }
-      }
-      if (!hasMore && !(removals && accessField) && horizon > r.at) r = { at: horizon, id: MAX_ID }
-
-      // The ack before the first volatile read caps the stream's ack (a keyset from before `va` existed: 0).
-      const volatile = !!(cp?.v || cp?.vr)
-      const va = volatile ? (cp?.va ?? 0) : ackedThrough
-      const cap = volatile ? { ackCap: va } : {}
-      // A page that ends the stream returns the durable position only: the next round reads again from it,
-      // which catches a write committed late with a stamp before the horizon.
-      if (!hasMore) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore, ...cap }
-      if (!v && !vr) return { changes, checkpoint: { t: pos.t, id: pos.id, r, a }, hasMore }
-      return { changes, checkpoint: { t: pos.t, id: pos.id, r, a, ...(v ? { v } : {}), ...(vr ? { vr } : {}), va }, hasMore, ...cap }
+      // Every read of the pull goes through one session started from the checkpoint's token. The new token is
+      // the session's operation time after the reads.
+      return inSession(parsed?.c, async (reads) => {
+        const res = snapshot
+          ? await snapshotPull(ctx, parsed as SnapshotCheckpoint | null, { A, scopeCond, limit, a, at, reads })
+          : await incrementalPull(parsed as Checkpoint | null, { ctx, A, scopeCond, narrow, limit, a, at, ackedThrough, reads })
+        const t = reads.session.operationTime
+        const c = t ? { t: t.t, i: t.i } : parsed?.c
+        return c && res.checkpoint ? { ...res, checkpoint: { ...(res.checkpoint as object), c } } : res
+      })
     },
 
-    async *ids(ctx, { scope, memo }) {
+    /**
+     * Read in a session started from the token of `checkpoint` (the stream's, as the client stored it): a doc the
+     * device received is never missing from a read older than its pull. Any checkpoint without a valid token
+     * reads by majority from no token. Listed in one go, once the session's reads are done.
+     */
+    async *ids(ctx, { scope, memo, checkpoint }) {
       const cond = await condition(ctx, scope, await accessOf(ctx, memo))
-      for await (const d of collection.find(and(cond, alive), { projection: { _id: 1 } })) yield String(d._id)
+      const c = isObject(checkpoint) && isToken(checkpoint.c) ? checkpoint.c : undefined
+      const listed = await inSession(c, async (reads) => {
+        const out: { id: string; n: number }[] = []
+        for await (const d of collection.find(and(cond, alive), { ...reads, projection: { _id: 1, [numberField]: 1 } })) {
+          out.push({ id: String(d._id), n: numberOf(d) })
+        }
+        return out
+      })
+      yield* listed
+    },
+
+    async backfill({ batch = 1000 } = {}) {
+      if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
+      // Not a non-negative safe integer (what `numberOf` accepts): absent, null, a string, negative, a float, NaN.
+      const v = `$${numberField}`
+      const invalid = {
+        $expr: {
+          $not: [
+            {
+              $cond: [
+                { $in: [{ $type: v }, ['int', 'long', 'double']] },
+                { $and: [{ $gte: [v, 0] }, { $lte: [v, Number.MAX_SAFE_INTEGER] }, { $eq: [v, { $trunc: v }] }] },
+                false,
+              ],
+            },
+          ],
+        },
+      }
+      let stamped = 0
+      let lastId: unknown
+      for (;;) {
+        const filter = lastId === undefined ? invalid : { ...invalid, _id: { $gt: lastId } }
+        const ids = (await collection.find(filter, { projection: { _id: 1 }, sort: { _id: 1 }, limit: batch, readConcern: { level: 'majority' } }).toArray()).map((d) => d._id)
+        if (ids.length === 0) return { stamped }
+        lastId = ids[ids.length - 1]
+        // A ticket like any write's: bounded in time, and stamped again should it land after a reap.
+        const ticket = await (hooks ??= writeHooks(source)).begin()
+        try {
+          ticket.assertAlive(ids)
+          // Conditional: a doc a tracked write numbered meanwhile now has a valid number and is left alone.
+          const r = await collection.updateMany(
+            { _id: { $in: ids }, ...invalid },
+            { $set: { [numberField]: ticket.n } },
+            { writeConcern: { w: 'majority' }, maxTimeMS: numbers.writeTimeoutMs },
+          )
+          stamped += r.modifiedCount
+        } finally {
+          await ticket.release()
+        }
+      }
     },
   }
+
+  /** The incremental phase of a pull (after the snapshot in access mode, the only one with a filter function). */
+  async function incrementalPull(
+    cp: Checkpoint | null,
+    o2: {
+      ctx: Ctx
+      A: string[]
+      scopeCond: Query
+      narrow: { match: Query; roots: string[] } | null
+      limit: number
+      a: string
+      at: number
+      ackedThrough: number
+      reads: Reads
+    },
+  ): Promise<StreamResponse> {
+    const { ctx, A, scopeCond, narrow, limit, a, at, ackedThrough, reads } = o2
+    const cond = and(accessField ? { [accessField]: { $in: A } } : {}, scopeCond)
+
+    // (1) The safe mark, before any data: every write numbered up to it has finished, so the docs and events
+    // read next hold all of them. Read after the data, it could count a write whose doc the data read missed.
+    const safe = await numbers.safe(name, { session: reads.session })
+    const mark: DocCursor = { n: safe, id: null }
+
+    // (2) Docs: from the volatile keyset when the round already paged past the safe mark, else from the durable
+    // one; above the safe mark too (writes in flight that already wrote their doc). A first load of a filter
+    // function source (no snapshot phase) reads every live doc from before the first number.
+    const from: DocCursor = cp?.v ?? (cp ? { n: cp.n, id: cp.id } : { n: -1, id: null })
+    const base = cp ? scopeCond : and(scopeCond, alive)
+    // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
+    // A long access list is read per chunk, each in index order, and merged here: past ~200 values in one
+    // `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first limit + 1 of the chunks.
+    const docs = snapshotFields
+      ? mergeSorted(
+          await Promise.all(
+            chunks([...new Set(A)], ACCESS_CHUNK).map((part) =>
+              readAfter(and({ [accessField!]: { $in: part } }, base), from, limit, incremental, reads),
+            ),
+          ),
+          byNumber,
+          limit + 1,
+        )
+      : await readAfter(base, from, limit, null, reads)
+    let hasMore = docs.length > limit
+    const page = hasMore ? docs.slice(0, limit) : docs
+
+    // Everything read is sent, above the safe mark too. The durable position moves only up to the safe mark,
+    // and only on a page read from it; above it the round goes on from `v`.
+    let pos: DocCursor = cp ? { n: cp.n, id: cp.id } : from
+    let v = cp?.v
+    const lastDoc = page.at(-1)
+    if (lastDoc) {
+      const last = { n: numberOf(lastDoc), id: checkId(lastDoc) }
+      if (v) v = last
+      else if (last.n <= safe) pos = last
+      else {
+        // In number order: every doc up to the safe mark after `pos` is in this page.
+        pos = latest(compareDocs, pos, mark)
+        v = last
+      }
+    }
+    // A short page read from the durable position held every doc up to the safe mark.
+    if (!hasMore && !v) pos = latest(compareDocs, pos, mark)
+
+    const changes = await toChanges(page, ctx)
+
+    // (3) Removal events after the position, above the safe mark too; the durable cursor `r` stops at the safe
+    // mark, `vr` goes on past it. `ts` is when the log was last read from `r`.
+    const top: RemovalCursor = { n: safe, id: END_OF_NUMBER }
+    let r: RemovalCursor = cp?.r ?? top
+    let vr = cp?.vr
+    let ts = cp?.ts ?? at
+    if (!hasMore && removals && accessField) {
+      const ev = await removals.read(name, A, {
+        after: vr ?? r,
+        limit: REMOVALS_PER_PULL,
+        ...(narrow ?? {}),
+        session: reads.session,
+      })
+      hasMore = ev.more
+      if (!vr) {
+        // Read from `r` to the end: every event numbered up to the safe mark was scanned, matched or not (the
+        // fields an event is matched on never change), so `r` goes to the safe mark and the next round does not
+        // scan them again. Cut short by the limit, it goes to the last event read, if that is not past the mark.
+        r = latest(compareRemovals, r, ev.more ? earliest(compareRemovals, ev.next!, top) : top)
+        // Only a read to the end renews the age: after a cut read, the unread events are as old as before.
+        if (!ev.more) ts = at
+        if (ev.more && compareRemovals(ev.next!, top) > 0) vr = ev.next!
+      } else if (ev.more) vr = ev.next!
+      // (4) Departures are checked against the doc as it is now, read after the events: a doc that matches the
+      // stream (its write moved it back, or the writer died between the event and the doc) is not deleted.
+      const sent = new Set(changes.map((c) => c.id))
+      const ids = ev.ids.filter((id) => !sent.has(id))
+      if (ids.length > 0) {
+        const visible = await collection.find(and({ _id: { $in: ids } }, cond, alive), { ...reads, projection: { _id: 1 } }).toArray()
+        const still = new Set(visible.map((d) => String(d._id)))
+        for (const id of ids) if (!still.has(id)) changes.push({ id, deleted: true })
+      }
+    }
+    if (!hasMore && !(removals && accessField)) {
+      r = latest(compareRemovals, r, top)
+      ts = at
+    }
+
+    // The ack before the first volatile read caps the stream's ack (a keyset from before `va` existed: 0).
+    const volatile = !!(cp?.v || cp?.vr)
+    const va = volatile ? (cp?.va ?? 0) : ackedThrough
+    const cap = volatile ? { ackCap: va } : {}
+    // (5) A page that ends the stream returns the durable position only, never past the safe mark: the next
+    // round reads again from it, which catches a write that took a lower number and finished later.
+    const durable: Checkpoint = { n: pos.n, id: pos.id, r, a, ts }
+    if (!hasMore) return { changes, checkpoint: durable, hasMore, ...cap }
+    if (!v && !vr) return { changes, checkpoint: durable, hasMore }
+    return { changes, checkpoint: { ...durable, ...(v ? { v } : {}), ...(vr ? { vr } : {}), va }, hasMore, ...cap }
+  }
+
   if (o.writes && !byAccess) {
     // A filter function cannot tell which fields decide access, so an update could move a doc to another tenant.
     throw new SyncError('bad_request', 'mongoSource: CRUD writes need accessField + access, not a filter function')
@@ -561,7 +803,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
 
     return {
-      protectedFields: [...(accessField ? [accessField] : []), u, ...(removedAt ? [removedAt] : [])],
+      // `_n` as well: the wire name of the number, whatever the number field (a client's own `_n` is never stored).
+      protectedFields: [...new Set([...(accessField ? [accessField] : []), u, numberField, '_n', ...(removedAt ? [removedAt] : [])])],
 
       async insert(ctx, doc, w) {
         if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {
@@ -574,8 +817,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         if (await collection.findOne({ _id: doc._id } as Query, { projection: { _id: 1 } })) return exists()
         if (accessField && !(await accessOf(ctx)).includes(doc[accessField] as string)) throw forbidden('insert')
         if (!(await allow(ctx, 'insert', doc))) throw forbidden('insert')
+        // The number field is stamped over; a client's `_n` (the wire name) is dropped when it is another field.
+        const { _n: _, ...rest } = doc
         try {
-          await writer(w?.signal).insertOne(doc)
+          await writer(w?.signal).insertOne(numberField === '_n' ? doc : rest)
         } catch (e) {
           // Inserted meanwhile by someone else: answered as if it had been there before.
           if ((e as { code?: unknown }).code === 11000) return exists()

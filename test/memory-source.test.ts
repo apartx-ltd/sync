@@ -31,7 +31,7 @@ describe('memorySource', () => {
     source.removeSilently('a')
     const next = await source.pull(ctx, { scope: 's1', checkpoint: first.checkpoint, limit: 10 })
     expect(next).toEqual({ changes: [], checkpoint: first.checkpoint, hasMore: false })
-    const ids: string[] = []
+    const ids: unknown[] = []
     for await (const id of source.ids(ctx, { scope: 's1' })) ids.push(id)
     expect(ids).toEqual([])
   })
@@ -64,8 +64,8 @@ describe('memorySource', () => {
       more = res.hasMore
     }
     expect(changes).toEqual([
-      { id: 'b', doc: { _id: 'b', owner: 'u1', scope: 's1', n: 0 } },
-      { id: 'c', doc: { _id: 'c', owner: 'u1', scope: 's1', n: 0 } },
+      { id: 'b', doc: { _id: 'b', owner: 'u1', scope: 's1', n: 0, _n: 2 } },
+      { id: 'c', doc: { _id: 'c', owner: 'u1', scope: 's1', n: 0, _n: 4 } },
       { id: 'a', deleted: true },
     ])
   })
@@ -78,5 +78,16 @@ describe('memorySource', () => {
     const res = await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10 })
     expect(res.changes).toEqual([])
     expect(res.hasMore).toBe(false)
+  })
+
+  it('every pulled doc carries _n equal to the version of its last change', async () => {
+    const source = make()
+    source.put({ _id: 'a', owner: 'u1', scope: 's1', n: 0 }) // version 1
+    source.put({ _id: 'b', owner: 'u1', scope: 's1', n: 0 }) // version 2
+    source.put({ _id: 'a', owner: 'u1', scope: 's1', n: 1 }) // version 3
+    const res = await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10 })
+    const ns = Object.fromEntries(res.changes.map((c) => [c.id, 'doc' in c ? (c.doc as { _n?: number })._n : undefined]))
+    expect(ns).toEqual({ b: 2, a: 3 })
+    expect(res.checkpoint).toBe(3)
   })
 })

@@ -1,6 +1,7 @@
 import { Collection } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 import type { Change } from '../src/protocol'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
@@ -14,14 +15,23 @@ function setup() {
   const removals = mongoRemovals(db, { now: () => 1_000 })
   const real = db.collection('notes')
   const target: TrackedTarget = {
-    options: { collection: real, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, now: () => 5_000 },
+    options: {
+      collection: real,
+      accessField: 'owner',
+      updatedAt: 'updatedAt',
+      membershipFields: ['scope'],
+      removals,
+      numbers: steppableNumbers(db),
+      numberField: '_n',
+      now: () => 5_000,
+    },
   }
   const signals: string[][] = []
   const signal = (k: string[]) => signals.push([...k].sort())
   const t = tracked(target, { signal })
   const c = trackedCollection(target, { signal })
   const events = () => db.collection('sync-removals').find({}).toArray()
-  return { t, c, real, signals, events }
+  return { db, t, c, real, signals, events }
 }
 
 const zero = { insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 }
@@ -40,8 +50,8 @@ describe('Tracked.bulkWrite', () => {
     ])
     expect(res).toEqual({ ...zero, insertedCount: 1, matchedCount: 1, modifiedCount: 1, deletedCount: 1 })
     expect(await real.find({}, { sort: { _id: 1 } }).toArray()).toEqual([
-      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000) },
-      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000) },
+      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000), _n: expect.any(Number) },
+      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000), _n: expect.any(Number) },
     ])
     const ev = await events()
     expect(ev).toHaveLength(2)
@@ -141,7 +151,7 @@ describe('trackedCollection', () => {
       n: 5,
     })
     expect(await c.findOneAndUpdate({ _id: 'nope' }, { $set: { n: 5 } })).toBeNull()
-    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000) })
+    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000), _n: expect.any(Number) })
     expect(await c.findOneAndDelete({ _id: 'c' })).toBeNull()
     expect(await c.deleteOne({ _id: 'b' })).toEqual({ acknowledged: true, deletedCount: 1 })
     expect(await c.deleteMany({ owner: 'u1' })).toEqual({ acknowledged: true, deletedCount: 1 })
@@ -151,7 +161,43 @@ describe('trackedCollection', () => {
       insertedIds: { 0: 'd' },
       upsertedIds: {},
     })
-    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000) })
+    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000), _n: expect.any(Number) })
+  })
+
+  it('updateMany and deleteMany count the docs they wrote when another writer got to some first', async () => {
+    const { db, real } = setup()
+    let between: (() => Promise<unknown>) | undefined
+    // Runs `between` once, after the next read of the filter and before the writes.
+    const racing = new Proxy(real, {
+      get(col, key) {
+        if (key !== 'find') return Reflect.get(col, key)
+        return (...args: any[]) => {
+          const cursor = (col.find as any)(...args)
+          const run = between
+          between = undefined
+          if (!run) return cursor
+          const toArray = cursor.toArray.bind(cursor)
+          cursor.toArray = async () => {
+            const docs = await toArray()
+            await run()
+            return docs
+          }
+          return cursor
+        }
+      },
+    })
+    const c = trackedCollection({
+      options: { collection: racing, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: steppableNumbers(db), numberField: '_n', now: () => 5_000 },
+    })
+    await real.insertMany(['a', 'b', 'c'].map((id) => ({ _id: id as any, owner: 'u1', n: 0 })))
+    // b leaves the filter, c is changed but still matches: b is dropped, c written once on a second pass.
+    between = async () => {
+      await real.updateOne({ _id: 'b' as any }, { $set: { owner: 'u2' } })
+      await real.updateOne({ _id: 'c' as any }, { $set: { _n: 99, n: 10 } })
+    }
+    expect(await c.updateMany({ owner: 'u1' }, { $inc: { n: 1 } })).toMatchObject({ matchedCount: 2, modifiedCount: 2 })
+    expect((await real.find().sort({ _id: 1 }).toArray()).map((d) => d.n)).toEqual([1, 0, 11])
+    expect(await c.deleteMany({ owner: { $in: ['u1', 'u2'] } })).toEqual({ acknowledged: true, deletedCount: 3 })
   })
 
   it('an upserting updateOne reports upsertedId and upsertedCount', async () => {
@@ -232,6 +278,7 @@ describe('trackedCollection', () => {
       access: (ctx) => [ctx.user],
       membershipFields: [],
       removals,
+      numbers: steppableNumbers(db),
       now: () => clock.now,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)

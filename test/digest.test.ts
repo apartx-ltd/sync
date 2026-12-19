@@ -37,4 +37,29 @@ describe('digestIds', () => {
   it('an empty set has a zero total', () => {
     expect(digestIds([])).toEqual({ total: { count: 0, hash: '0000000000000000' }, buckets: {} })
   })
+
+  it('digests of a source without numbers are unchanged', () => {
+    // The values of 0.8, before ids could carry a change number.
+    expect(digestIds(['a', 'b', 'c'])).toEqual({
+      total: { count: 3, hash: 'e50c289b4f74b880' },
+      buckets: {
+        '2c': { count: 1, hash: 'e40c292c4c74b617' },
+        '52': { count: 1, hash: 'e60c2c524e74b93d' },
+        e5: { count: 1, hash: 'e70c2de54d74b7aa' },
+      },
+    })
+    expect(digestIds(ids).total).toEqual({ count: 300, hash: '400341d02a0020ac' })
+  })
+
+  it('an id with a number hashes id and number, in the bucket of its id', () => {
+    const numbered = digestIds([{ id: 'a', n: 5 }])
+    const plain = digestIds(['a'])
+    expect(Object.keys(numbered.buckets)).toEqual([bucketOf('a')])
+    expect(numbered.total.count).toBe(1)
+    expect(numbered.total.hash).not.toBe(plain.total.hash)
+    expect(digestIds([{ id: 'a', n: 6 }]).total.hash).not.toBe(numbered.total.hash)
+    expect(digestIds([{ id: 'a', n: 5 }, 'b'])).toEqual(digestIds(['b', { id: 'a', n: 5 }]))
+    // The same item hashed the same way on both sides.
+    expect(digestIds([{ id: 'a', n: 5 }])).toEqual(numbered)
+  })
 })

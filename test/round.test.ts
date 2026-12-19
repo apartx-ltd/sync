@@ -5,7 +5,7 @@ import { openDatabase } from '../src/db'
 import { SyncError, type PullRequest, type PullResponse, type StreamKey, type Transport } from '../src/protocol'
 import { claimStreams, readStreams } from '../src/replication/store'
 import { runRound, type RoundContext } from '../src/replication/round'
-import { createSyncServer } from '../src/server/index'
+import { createSyncServer } from './support/server'
 import { memorySource } from '../src/server/memory-source'
 import { inProcessTransport } from './support/in-process-transport'
 
@@ -132,7 +132,7 @@ describe('runRound', () => {
   it('puts streams that received no data in the previous page first', async () => {
     const { make } = setup()
     const ctx = await make()
-    const calls: PullRequest[] = []
+    const calls: Omit<PullRequest, 'v' | 'app'>[] = []
     ctx.transport = {
       async pull(req): Promise<PullResponse> {
         calls.push(req)
@@ -234,7 +234,7 @@ describe('runRound', () => {
       const { notes, ctx } = await shared()
       notes.put({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
       await runRound(ctx, [s1])
-      expect(await ctx.db.table('notes').get('a')).toEqual({ _id: 'a', owner: 'u1', scope: 's2', n: 2 })
+      expect(await ctx.db.table('notes').get('a')).toEqual({ _id: 'a', owner: 'u1', scope: 's2', n: 2, _n: 2 })
       expect((await ctx.db.table('_members').get(['notes', 's2', 'a'])).doubt).toBeUndefined()
       expect((await readStreams(ctx.db, [s2]))[0]).toMatchObject({ doubtsChecked: true, leases: { other: T } })
     })
@@ -294,7 +294,7 @@ describe('runRound', () => {
       const guests = Array.from({ length: 25 }, (_, i) => key(`g${i}`))
       await claimStreams(ctx.db, guests, 'other', { now: T, lease: ctx.scopeLease })
       for (const [i, g] of guests.entries()) await ctx.db.table('_streams').update(`notes|${g.scope}`, { doubts: true, lastPulledAt: 100 - i, checkpoint: i })
-      const calls: PullRequest[] = []
+      const calls: Omit<PullRequest, 'v' | 'app'>[] = []
       ctx.transport = {
         pull: async (req) => {
           calls.push(req)
@@ -396,7 +396,7 @@ describe('runRound', () => {
       await claimStreams(ctx.db, [...orphans, s2], 'other', { now: T, lease: ctx.scopeLease })
       for (const o of orphans) await ctx.db.table('_streams').update(`tasks|${o.scope}`, { doubts: true, lastPulledAt: 1 })
       await ctx.db.table('_streams').update('notes|s2', { doubts: true, lastPulledAt: 2 })
-      const calls: PullRequest[] = []
+      const calls: Omit<PullRequest, 'v' | 'app'>[] = []
       ctx.transport = {
         pull: async (req) => {
           calls.push(req)

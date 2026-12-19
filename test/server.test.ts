@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
-import { createSyncServer, SyncError as ServerSyncError, type Source } from '../src/server/index'
+import { createSyncServer as rawServer, SyncError as ServerSyncError, type Source } from '../src/server/index'
+import { memoryJournal } from '../src/server/index'
+import { createSyncServer } from './support/server'
 import { memorySource } from '../src/server/memory-source'
-import { SyncError, type StreamResponse } from '../src/protocol'
+import { PROTOCOL, SyncError, type StreamResponse } from '../src/protocol'
 import { digestIds } from '../src/digest'
 import { inProcessTransport } from './support/in-process-transport'
 
@@ -18,6 +20,51 @@ const identify = (ctx: Ctx) => ctx.user
 const u1: Ctx = { user: 'u1' }
 
 describe('createSyncServer', () => {
+  const stream = { collection: 'notes', scope: null, checkpoint: null }
+  const pullBody = { clientId: 'c', limit: 10, streams: [stream] }
+  const pushBody = { clientId: 'c', seq: 1, name: 'x', args: {} }
+  const digestBody = { collection: 'notes', scope: null, want: 'total' } as const
+
+  it('a request without v is answered upgrade_required', async () => {
+    const source = notes(1)
+    const spy = vi.spyOn(source, 'pull')
+    const identifyAll = vi.fn(identify)
+    const server = rawServer<Ctx>({ identify: identifyAll, sources: { notes: source }, mutations: { x: async () => {} }, journal: memoryJournal() })
+    const old = (req: object) => req as never
+    for (const v of [undefined, 1, 0, '2', NaN]) {
+      await expect(server.pull(u1, old({ ...pullBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })
+      await expect(server.push(u1, old({ ...pushBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })
+      await expect(server.digest(u1, old({ ...digestBody, v }))).rejects.toMatchObject({ code: 'upgrade_required' })
+    }
+    await expect(server.pull(u1, old(pullBody))).rejects.toBeInstanceOf(SyncError)
+    // No work was done for the outdated client: not even the identity check.
+    expect(identifyAll).not.toHaveBeenCalled()
+    expect(spy).not.toHaveBeenCalled()
+    await expect(server.pull(u1, { ...pullBody, v: PROTOCOL })).resolves.toBeDefined()
+  })
+
+  it('minApp false is answered upgrade_required for pull, push and digest', async () => {
+    const source = notes(1)
+    const spy = vi.spyOn(source, 'pull')
+    const identifyAll = vi.fn(identify)
+    const minApp = vi.fn((app: string | undefined) => app !== undefined && app >= '1.2.0')
+    const server = rawServer<Ctx>({ identify: identifyAll, sources: { notes: source }, mutations: { x: async () => {} }, journal: memoryJournal(), minApp })
+    const hello = { v: PROTOCOL, app: '1.1.0' }
+    await expect(server.pull(u1, { ...pullBody, ...hello })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(server.push(u1, { ...pushBody, ...hello })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(server.digest(u1, { ...digestBody, ...hello })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(server.pull(u1, { ...pullBody, v: PROTOCOL })).rejects.toMatchObject({ code: 'upgrade_required' })
+    expect(minApp.mock.calls.map(([app]) => app)).toEqual(['1.1.0', '1.1.0', '1.1.0', undefined])
+    expect(identifyAll).not.toHaveBeenCalled()
+    expect(spy).not.toHaveBeenCalled()
+    const ok = { v: PROTOCOL, app: '1.2.0' }
+    await expect(server.pull(u1, { ...pullBody, ...ok })).resolves.toBeDefined()
+    await expect(server.push(u1, { ...pushBody, ...ok })).resolves.toEqual({ ok: true })
+    await expect(server.digest(u1, { ...digestBody, ...ok })).resolves.toBeDefined()
+    // A version newer than this server's own is accepted.
+    await expect(server.pull(u1, { ...pullBody, ...ok, v: PROTOCOL + 1 })).resolves.toBeDefined()
+  })
+
   it('re-exports SyncError from the server entry', () => {
     expect(ServerSyncError).toBe(SyncError)
   })
@@ -224,7 +271,8 @@ describe('createSyncServer', () => {
       identify,
       sources: { notes: source, bare: { pull: source.pull } },
     })
-    const all = Array.from({ length: 40 }, (_, i) => `n${String(i).padStart(3, '0')}`)
+    // The memory source lists each id with its version, the `_n` a pull delivers: here the i-th put, i + 1.
+    const all = Array.from({ length: 40 }, (_, i) => ({ id: `n${String(i).padStart(3, '0')}`, n: i + 1 }))
     const expected = digestIds(all)
     const key = { collection: 'notes', scope: null }
     expect(await server.digest(u1, { ...key, want: 'total' })).toEqual({ total: expected.total })

@@ -1,6 +1,6 @@
 export { mongoRemovals } from './removals'
 export type { Removals } from './removals'
-export { tracked } from './tracked'
+export { settleAll, tracked } from './tracked'
 export { trackedCollection } from './tracked-collection'
 export type {
   Tracked,
@@ -23,6 +23,8 @@ export type { RemovalCursor } from './removals'
 export { mongoJournal } from './mongo-journal'
 export type { MongoJournalOptions } from './mongo-journal'
 export { writeHooks } from './write-hooks'
-export type { WriteHooks } from './write-hooks'
+export type { WriteHooks, WriteTicket } from './write-hooks'
+export { mongoNumbers } from './numbers'
+export type { Liveness, MongoNumbersOptions, Numbers } from './numbers'
 export { mongoSyncServer } from './mongo-sync-server'
 export type { MongoSyncServer, MongoSyncServerOptions, PublishRules, Published } from './mongo-sync-server'

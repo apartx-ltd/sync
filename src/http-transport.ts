@@ -33,6 +33,7 @@ const CODES: ReadonlySet<string> = new Set<SyncErrorCode>([
   'busy',
   'result_too_large',
   'internal',
+  'upgrade_required',
 ])
 
 function errorFrom(status: number, text: string, op: string): SyncError | SyncRejected {

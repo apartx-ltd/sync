@@ -1,5 +1,6 @@
 import type { ClientSession, Collection, Document } from 'mongodb'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type Removals } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
@@ -19,6 +20,7 @@ const OPTIONS_AT: Record<string, number> = {
   updateOne: 2,
   findOneAndUpdate: 2,
   findOneAndReplace: 2,
+  bulkWrite: 1,
 }
 
 async function setup() {
@@ -48,14 +50,24 @@ async function setup() {
       return base.record(name, entries, o)
     },
   }
+  const numbers = steppableNumbers(db)
   const target: TrackedTarget = {
-    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, now: () => 5_000 },
+    options: {
+      collection,
+      accessField: 'owner',
+      updatedAt: 'updatedAt',
+      membershipFields: ['scope'],
+      removals,
+      numbers,
+      numberField: '_n',
+      now: () => 5_000,
+    },
   }
   const signals: string[][] = []
   const t = tracked(target, { signal: (k) => signals.push([...k].sort()) })
   const events = () => db.collection('sync-removals').find({}).toArray()
   const session = db.client.startSession()
-  return { db, t, real, calls, records, events, signals, session }
+  return { db, numbers, t, real, calls, records, events, signals, session }
 }
 
 describe('tracked writes in a session', () => {
@@ -115,7 +127,8 @@ describe('tracked writes in a session', () => {
     } finally {
       await session.endSession()
     }
-    expect(calls.length).toBeGreaterThan(3)
+    // The cursor, three bulk deletes, the final read.
+    expect(calls.map((c) => c.method)).toEqual(['find', 'bulkWrite', 'bulkWrite', 'bulkWrite', 'find'])
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBe(3)
     for (const r of records) expect(r.session).toBe(session)
@@ -144,7 +157,7 @@ describe('tracked writes in a session', () => {
       await session.endSession()
     }
     expect(new Set(calls.map((c) => c.method))).toEqual(
-      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'updateMany', 'findOneAndDelete']),
+      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete']),
     )
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBeGreaterThan(0)
@@ -205,5 +218,67 @@ describe('tracked writes in a session', () => {
     expect(await t.deleteMany({ tag: 'red' }, { collation: { locale: 'en', strength: 2 } })).toBe(2)
     expect((await real.find({}).toArray()).map((d) => d._id)).toEqual(['n3'])
     expect((await events()).map((e) => e.id).sort()).toEqual(['n1', 'n2'])
+  })
+
+  it('a number taken inside a transaction stays in flight until the session ends', async () => {
+    const { t, real, numbers, session } = await setup()
+    session.startTransaction()
+    await t.insertOne({ _id: 'a', owner: 'u1' }, { session })
+    await session.commitTransaction()
+    const n = (await real.findOne({ _id: 'a' as any }))!._n as number
+    expect(await numbers.safe('notes')).toBeLessThan(n)
+    await session.endSession()
+    // The release on `ended` runs in the background.
+    await vi.waitFor(async () => expect(await numbers.safe('notes')).toBe(n))
+  })
+
+  it('an aborted transaction leaves no doc, no trace, and releases its number', async () => {
+    const { t, real, numbers, events, session } = await setup()
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a' })
+    session.startTransaction()
+    await t.deleteOne({ _id: 'n1' as any }, { session })
+    await t.insertOne({ _id: 'a', owner: 'u1' }, { session })
+    await session.abortTransaction()
+    // Not yet released: a number taken and released after it does not move `safe` past it.
+    const later = await numbers.take('notes')
+    await numbers.release('notes', later)
+    expect(await numbers.safe('notes')).toBeLessThan(later - 1)
+    await session.endSession()
+    expect(await real.findOne({ _id: 'a' as any })).toBeNull()
+    expect(await real.findOne({ _id: 'n1' as any })).not.toBeNull()
+    expect(await events()).toEqual([])
+    const probe = await numbers.take('notes')
+    await numbers.release('notes', probe)
+    await vi.waitFor(async () => expect(await numbers.safe('notes')).toBe(probe))
+  })
+
+  it('a number re-taken inside a transaction releases the superseded one at once', async () => {
+    const { t, real, numbers, session } = await setup()
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', _n: 50 })
+    session.startTransaction()
+    await t.updateOne({ _id: 'n1' as any }, { $set: { title: 'x' } }, { session })
+    await session.commitTransaction()
+    const n = (await real.findOne({ _id: 'n1' as any }))!._n as number
+    expect(n).toBeGreaterThan(50)
+    // Only the final number is held: the superseded one was released at once.
+    expect(await numbers.safe('notes')).toBe(n - 1)
+    await session.endSession()
+    // The release on `ended` runs in the background.
+    await vi.waitFor(async () => expect(await numbers.safe('notes')).toBe(n))
+  })
+
+  it('two transactions on one collection do not conflict on the service record', async () => {
+    const { t, real, numbers, db } = await setup()
+    const s1 = db.client.startSession()
+    const s2 = db.client.startSession()
+    s1.startTransaction()
+    s2.startTransaction()
+    await Promise.all([t.insertOne({ _id: 'a', owner: 'u1' }, { session: s1 }), t.insertOne({ _id: 'b', owner: 'u1' }, { session: s2 })])
+    await Promise.all([s1.commitTransaction(), s2.commitTransaction()])
+    await s1.endSession()
+    await s2.endSession()
+    expect((await real.find({}).toArray()).map((d) => d._id).sort()).toEqual(['a', 'b'])
+    const top = Math.max(...(await real.find({}).toArray()).map((d) => d._n))
+    await vi.waitFor(async () => expect(await numbers.safe('notes')).toBe(top))
   })
 })

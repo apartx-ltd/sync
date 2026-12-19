@@ -24,17 +24,18 @@ describe('sync simulator on MongoDB', () => {
   for (const worker of [false, true]) {
     const mode = worker ? 'worker' : 'one thread'
 
+    // The seeds of the self-checks were picked again when the writes became gated tasks (plan 3a, task 13).
     it(`self-check: an effect shown twice in the table fails the table check (${mode})`, async () => {
-      // Seed 2: at seed 1 a bulk removal makes Q1 fire before the table check (one thread).
-      await expect(runSim({ ...base, seed: worker ? 1 : 2, steps: 200, faults: faulty, breakage: 'under-ack', worker })).rejects.toThrow(/Table .* already has the effect/)
+      await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'under-ack', worker })).rejects.toThrow(/Table .* already has the effect/)
     }, timeout)
 
     it(`self-check: a removal log that ignores the scope leaks ids and fails L1 (${mode})`, async () => {
-      await expect(runSim({ ...base, seed: worker ? 1 : 4, steps: 200, faults: faulty, breakage: 'leak-removals', worker })).rejects.toThrow(/L1 .* never showed this client there/)
+      await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'leak-removals', worker })).rejects.toThrow(/L1 .* never showed this client there/)
     }, timeout)
 
     it(`self-check: a scope move that skips the re-read is caught (${mode})`, async () => {
-      await expect(runSim({ ...base, seed: worker ? 3 : 1, steps: 200, faults: faulty, breakage: 'skip-move-read', worker })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
+      // Seed 2: at seed 1 (one thread) I3m meets the defect before G1 does.
+      await expect(runSim({ ...base, seed: 2, steps: 200, faults: faulty, breakage: 'skip-move-read', worker })).rejects.toThrow(/G1 .* gone from the server before it, is still in the table/)
     }, timeout)
 
     it(`is deterministic for a seed (${mode})`, async () => {
@@ -73,9 +74,10 @@ describe('sync simulator on MongoDB', () => {
   // Runs after the seeds above (tests in a file run in order): each case happened at least once.
   it('coverage floors across the faulty seeds', (ctx) => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
-    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove', 'replaceWrite', 'upsertWrite', 'findAndUpdateWrite', 'bulkWrite', 'skippedRead']
-    // A drain capped by an earlier volatile read: about one in twenty seeds, so only the large run has a floor.
-    if (scale > 0) floors.push('ackCapped')
+    const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove', 'replaceWrite', 'upsertWrite', 'findAndUpdateWrite', 'bulkWrite', 'skippedRead', 'lateWrite', 'pullParked', 'handlerParked']
+    // A drain capped by an earlier volatile read needs a pull above the safe mark: a write parked between its doc
+    // write and its release while a pull runs. Too rare for the few default seeds.
+    if (scale > 0) floors.push('ackCapped', 'writerCrash', 'reaped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })

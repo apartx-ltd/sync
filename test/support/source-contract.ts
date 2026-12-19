@@ -7,6 +7,7 @@ export type Harness = {
   source: Source<{ user: string }>
   put(doc: TestDoc): Promise<void>
   remove(id: string): Promise<void>
+  /** Called after writes, before the pulls that must see them; every write has finished by then. */
   settle(): Promise<void>
   close?(): Promise<void>
 }
@@ -173,6 +174,13 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       for (const cp of [-1, 'x', [], { t: 'x' }]) expect(await pull('s1', cp)).toEqual(reset)
     })
 
+    it('answers a checkpoint of the time-ordered 0.8 format with a reset', async () => {
+      await h.put(doc('d1'))
+      await h.settle()
+      const old = { t: 1_767_225_600_000, id: 'd1', r: { at: 1_767_225_600_000, id: 'ffffffffffffffffffffffff' }, a: '' }
+      expect(await pull('s1', old)).toEqual({ changes: [], checkpoint: null, hasMore: true, reset: true })
+    })
+
     it('ids() lists exactly the docs visible now', async () => {
       await h.put(doc('a'))
       await h.put(doc('b'))
@@ -180,9 +188,25 @@ export function describeSourceContract(name: string, make: () => Promise<Harness
       await h.put(doc('x', 0, 's1', 'u2'))
       await h.remove('b')
       await h.settle()
-      const ids: string[] = []
+      const ids: unknown[] = []
       for await (const id of h.source.ids!(ctx, { scope: 's1' })) ids.push(id)
-      expect(ids.sort()).toEqual(['a'])
+      expect(ids).toEqual([{ id: 'a', n: expect.any(Number) }])
+    })
+
+    it('ids() carries the number the doc is delivered with', async () => {
+      await h.put(doc('a'))
+      await h.put(doc('b'))
+      await h.put(doc('a', 1))
+      await h.settle()
+      const { changes } = await drain('s1')
+      const delivered = new Map(changes.flatMap((c) => ('doc' in c ? [[c.id, c.doc._n]] : [])))
+      const listed = new Map<string, unknown>()
+      for await (const item of h.source.ids!(ctx, { scope: 's1' })) {
+        if (typeof item === 'string') throw new Error(`ids() listed ${item} without a number`)
+        listed.set(item.id, item.n)
+      }
+      expect(listed).toEqual(delivered)
+      expect([...listed.values()].every((n) => typeof n === 'number')).toBe(true)
     })
   })
 }

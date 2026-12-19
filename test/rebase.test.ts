@@ -236,7 +236,7 @@ describe('rebase in a round', () => {
     deps: WriteDeps,
     pages: PullResponse[],
     keys: StreamKey[] = [s1],
-    seen?: (req: PullRequest) => Promise<void>,
+    seen?: (req: Omit<PullRequest, 'v' | 'app'>) => Promise<void>,
   ) {
     const ctx: RoundContext = {
       db: deps.db,
@@ -335,14 +335,14 @@ describe('rebase in a round', () => {
     deps.db.close()
   })
 
-  /** Doc a (n = 1) in s1 and in s2, which another tab keeps live and has not drained since the ack. */
-  async function sharedDoc(deps: WriteDeps): Promise<void> {
+  /** Doc a (n = 1, plus `extra`) in s1 and in s2, which another tab keeps live and has not drained since the ack. */
+  async function sharedDoc(deps: WriteDeps, extra: Record<string, unknown> = {}): Promise<void> {
     await claimStreams(deps.db, [s2], 'other', clock)
     await applyResponse(
       deps.db,
       [
-        { key: s1, gen: 0, response: resp([doc('a', { n: 1 })]) },
-        { key: s2, gen: 0, response: resp([doc('a', { n: 1 })]) },
+        { key: s1, gen: 0, response: resp([doc('a', { ...extra, n: 1 })]) },
+        { key: s2, gen: 0, response: resp([doc('a', { ...extra, n: 1 })]) },
       ],
       defs,
       { ...clock, ackedThrough: 0 },
@@ -361,6 +361,57 @@ describe('rebase in a round', () => {
     await round(deps, [{ ackedThrough: 1, streams: [resp([])] }], [s2])
     expect(await queued(deps.db)).toEqual([])
     expect(await notes(deps.db)).toEqual([{ _id: 'a', n: 2 }])
+    deps.db.close()
+  })
+
+  it("a doc leaving the stream that delivered it keeps that delivery's ack: a sent bump is not replayed again", async () => {
+    const deps = await setup()
+    await sharedDoc(deps, { _n: 1 })
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await round(deps, [{ ackedThrough: 1, streams: [resp([doc('a', { _n: 2, n: 2 })])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 2, n: 2 }])
+    // a leaves s1; s2 (live, not drained) still holds the version s1 delivered
+    await round(deps, [{ ackedThrough: 1, streams: [resp([gone('a')])] }], [s1])
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 2, n: 2 }])
+    expect(await queued(deps.db)).toEqual([1])
+    deps.db.close()
+  })
+
+  it("a late page with an older version and a lower ack does not lower the membership's ack: a sent bump is not replayed again", async () => {
+    const deps = await setup()
+    await sharedDoc(deps, { _n: 1 })
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    // a page of s1 with more to come: s1 is not drained, only the membership's ack proves the bump is in
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 2, n: 2 })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 1 }, deps)
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 2, n: 2 }])
+    // another tab's page of s1, read before the bump, applies late: its version is refused as older
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 1, n: 1 })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 2, n: 2 }])
+    expect(await queued(deps.db)).toEqual([1])
+    deps.db.close()
+  })
+
+  it('a late page with the same version and a lower ack keeps the higher ack', async () => {
+    const deps = await setup()
+    await sharedDoc(deps, { _n: 1 })
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 2, n: 2 })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 1 }, deps)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 2, n: 2 })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 2, n: 2 }])
+    deps.db.close()
+  })
+
+  it('a newer version on a page with a lower ack keeps the higher ack: the newer number holds the older version', async () => {
+    const deps = await setup()
+    await sharedDoc(deps, { _n: 1 })
+    await enqueue(deps, 'bump', { id: 'a' })
+    await markSent(deps.db, 1)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 2, n: 2 })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 1 }, deps)
+    await applyResponse(deps.db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 3, n: 2, title: 'x' })], { hasMore: true }) }], defs, { ...clock, ackedThrough: 0 }, deps)
+    expect(await notes(deps.db)).toEqual([{ _id: 'a', _n: 3, n: 2, title: 'x' }])
     deps.db.close()
   })
 

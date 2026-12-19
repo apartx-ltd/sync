@@ -402,3 +402,85 @@ describe('store', () => {
     expect((await readStreams(db, [s1]))[0].checkpoint).toBe(2)
   })
 })
+
+describe('store: rows apply by change number', () => {
+  const row = (db: Dexie, id: string) => db.table('notes').get(id)
+
+  it('a late page does not overwrite a newer row', async () => {
+    const db = await open()
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 12, v: 'new' })]) }], defs, clock)
+    await applyResponse(db, [{ key: s2, gen: 0, response: resp([doc('a', { _n: 10, v: 'old' })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: 12, v: 'new' })
+    expect(await memberIds(db, s2)).toEqual(['a'])
+    expect(await memberIds(db, s1)).toEqual(['a'])
+  })
+
+  it('an equal or greater number replaces the row', async () => {
+    const db = await open()
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 5, v: 1 })]) }], defs, clock)
+    await applyResponse(db, [{ key: s2, gen: 0, response: resp([doc('a', { _n: 5, v: 2 })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: 5, v: 2 })
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 6, v: 3 })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: 6, v: 3 })
+  })
+
+  it('a doc without a numeric number on either side applies as before', async () => {
+    const db = await open()
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 9, v: 1 })]) }], defs, clock)
+    await applyResponse(db, [{ key: s2, gen: 0, response: resp([doc('a', { v: 2 })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', v: 2 })
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: 1, v: 3 })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: 1, v: 3 })
+    await applyResponse(db, [{ key: s1, gen: 0, response: resp([doc('a', { _n: '99', v: 4 })]) }], defs, clock)
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: '99', v: 4 })
+  })
+
+  it('the same doc twice in one call keeps the higher number', async () => {
+    const db = await open()
+    await applyResponse(
+      db,
+      [
+        { key: s1, gen: 0, response: resp([doc('a', { _n: 8 })]) },
+        { key: s2, gen: 0, response: resp([doc('a', { _n: 3 })]) },
+      ],
+      defs,
+      clock,
+    )
+    expect(await row(db, 'a')).toEqual({ _id: 'a', _n: 8 })
+    expect(await memberIds(db, s2)).toEqual(['a'])
+  })
+
+  it('a row never goes back between two applied pages', async () => {
+    // Two streams deliver versions of the same docs, each in its own increasing order, interleaved at random:
+    // the row holds the highest number delivered so far, after every page.
+    let seed = 7
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      return seed / 0x80000000
+    }
+    const docIds = ['a', 'b', 'c']
+    for (let run = 0; run < 200; run++) {
+      const db = await open()
+      const next = [new Map<string, number>(), new Map<string, number>()]
+      const best = new Map<string, number>()
+      for (let step = 0; step < 12; step++) {
+        const k = rand() < 0.5 ? 0 : 1
+        const changes = docIds
+          .filter(() => rand() < 0.6)
+          .map((id) => {
+            // A stream reads forward: each delivery of a doc is newer than its last one in that stream.
+            const n = (next[k].get(id) ?? 0) + 1 + Math.floor(rand() * 4)
+            next[k].set(id, n)
+            return doc(id, { _n: n, by: k })
+          })
+        await applyResponse(db, [{ key: k === 0 ? s1 : s2, gen: 0, response: resp(changes) }], defs, clock)
+        for (const c of changes) best.set(c.id, Math.max(best.get(c.id) ?? 0, (c.doc as Record<string, unknown>)._n as number))
+        for (const [id, n] of best) {
+          const stored = await row(db, id)
+          if (stored?._n !== n) throw new Error(`run ${run} step ${step}: ${id} holds ${String(stored?._n)}, the highest delivered is ${n}`)
+        }
+      }
+      db.close()
+    }
+  })
+})

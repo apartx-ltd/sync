@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MongoServerError } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
-import { createSyncServer, memoryJournal } from '../src/server/index'
+import { memoryJournal } from '../src/server/index'
+import { createSyncServer, type Bare } from './support/server'
 import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
@@ -36,6 +38,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     scope: (s) => (s === 's1' || s === 's2' ? { scope: s } : throwInvalidScope()),
     membershipFields: ['scope'],
     removals,
+    numbers: steppableNumbers(db),
     now: () => clock.now,
     writes: { allow },
     ...over,
@@ -64,7 +67,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
 }
 
 let seq = 0
-const push = (name: string, args: unknown, clientId = 'direct'): PushRequest => ({ clientId, seq: ++seq, name, args })
+const push = (name: string, args: unknown, clientId = 'direct'): Bare<PushRequest> => ({ clientId, seq: ++seq, name, args })
 const u1 = { user: 'u1' }
 const u2 = { user: 'u2' }
 
@@ -88,7 +91,7 @@ describe('mongoSource CRUD', () => {
     await sync.push()
     expect(await sync.rejected.list()).toEqual([])
     const stored = await collection.find({}).toArray()
-    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now) }])
+    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number) }])
     expect(signals).toContainEqual({ collection: 'notes', keys: ['u1'] })
     settle()
     await sync.pull()
@@ -190,7 +193,7 @@ describe('mongoSource CRUD', () => {
 
     await writer.collections.notes.removeAsync('a')
     await writer.push()
-    const logged = await removals.read('notes', ['u1'], { after: null, untilMs: clock.now, limit: 10 })
+    const logged = await removals.read('notes', ['u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual(['a'])
     settle()
     await reader.pull()

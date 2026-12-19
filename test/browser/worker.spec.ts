@@ -48,7 +48,7 @@ test('a mutation with apply shows its effect at once and stays right after the s
   expect(await page.evaluate(() => window.app.pull())).toBeNull()
 
   const bumped = await page.evaluate(() => window.app.bump('n00000'))
-  expect(bumped.docs).toEqual([{ _id: 'n00000', title: 'note 0', n: 1 }]) // the local effect, before any push
+  expect(bumped.docs).toMatchObject([{ _id: 'n00000', title: 'note 0', n: 1 }]) // the local effect, before any push (rows also carry the server's `_n`)
   expect(await page.evaluate(() => window.app.outbox())).toBe(1)
 
   // The server changes the doc and refuses the bump for now: the round brings the new version, and the worker
@@ -56,13 +56,13 @@ test('a mutation with apply shows its effect at once and stays right after the s
   await request.post(`/fail/${space}?on=1`)
   await request.post(`/put/${space}`, { data: { _id: 'n00000', title: 'server', n: 0 } })
   expect(await page.evaluate(() => window.app.pull())).not.toBeNull() // the queue is stuck; the round ran
-  expect(await page.evaluate(() => window.app.find())).toEqual([{ _id: 'n00000', title: 'server', n: 1 }])
+  expect(await page.evaluate(() => window.app.find())).toMatchObject([{ _id: 'n00000', title: 'server', n: 1 }])
   expect(await page.evaluate(() => window.app.outbox())).toBe(1)
 
   // The server runs the bump on its version; the next round brings it and the queue empties: counted once.
   await request.post(`/fail/${space}?on=0`)
   expect(await page.evaluate(() => window.app.pull())).toBeNull()
-  expect(await page.evaluate(() => window.app.find())).toEqual([{ _id: 'n00000', title: 'server', n: 1 }])
+  expect(await page.evaluate(() => window.app.find())).toMatchObject([{ _id: 'n00000', title: 'server', n: 1 }])
   expect(await page.evaluate(() => window.app.outbox())).toBe(0)
   await page.evaluate(() => window.app.close())
 })
