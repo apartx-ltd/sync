@@ -39,6 +39,12 @@ export interface Numbers {
    */
   lost(mark: Liveness): boolean
   /**
+   * One heartbeat now, shared with a heartbeat tick or a first `take` running meanwhile. For a writer that found
+   * itself not alive enough (`assertAlive` threw `retry`, as after a pause) and must not wait for the next tick;
+   * throws when the beat cannot land.
+   */
+  beat(): Promise<void>
+  /**
    * Registers how to read the highest number the docs of `collection` carry. When the collection has no numbers
    * record (it was never written, or the record was lost), the first `take` of this instance and `ensureIndexes`
    * create it with `seq` at least that number, so no new number falls below one devices may have read past.
@@ -214,14 +220,17 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
 
   async function beatNow(): Promise<void> {
     const next = beat + 1
+    const sent = monotonic()
     const r = await processes.updateOne({ _id: by }, { $set: { beat: next, at: new Date(now()) } }, { upsert: true, ...MAJORITY })
     const at = monotonic()
-    // Measured once the beat landed: a pause during the beat itself counts too. A record re-created means the
-    // reaper judged this process dead, its numbers in flight included.
+    // The gap since the previous beat is measured to this one's acknowledgement: a pause during the beat itself
+    // counts too. A record re-created means the reaper judged this process dead, its numbers in flight included.
     if (beaten && (at - lastBeatAt > deadAfterMs / 2 || r.upsertedCount > 0)) epoch++
     beat = next
     beaten = true
-    lastBeatAt = at
+    // Liveness counts from the send: the reaper sees the new beat value no earlier than it was sent, so counting
+    // from there never overstates how long this process stays alive (the acknowledgement may come much later).
+    lastBeatAt = sent
   }
 
   async function reap(): Promise<void> {
@@ -350,6 +359,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     },
     liveness: () => ({ epoch, at: monotonic() }),
     lost: (mark) => mark.epoch !== epoch || monotonic() - mark.at > deadAfterMs / 2,
+    beat: beatOnce,
     register(collection, top) {
       tops.set(collection, top)
       seeds.delete(collection)

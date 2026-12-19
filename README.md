@@ -1274,6 +1274,9 @@ the 0.8 library stored on the device is then answered `reset` (the device loads 
   `numberField` (default `'_n'`). `mongoSyncServer` and the Meteor package create it for you (`numbers` option,
   `start()` / `stop()`, `Sync.stop()`); with the lower-level pieces call `numbers.ensureIndexes()` and
   `numbers.start()` yourself. Run `ensureIndexes()` again: the indexes now lead with the change number.
+- **A custom `Numbers`** (one not made by `mongoNumbers`, which does all of it) must provide, besides `take`,
+  `release`, `safe`, `start`, `stop`, `ensureIndexes` and `writeTimeoutMs`, the liveness members `epoch`,
+  `assertAlive(epoch?)`, `liveness`, `lost` and `beat`, and `register`.
 - **Run `backfill()` once** on every existing collection before serving, or its first loads fail with `internal`.
 - **`writeHooks` has a new contract**: `begin()` returns a ticket, `insert`, `update` and `replace` take it, and
   `leaving` logs a departure before the doc write. `updated` and `removed` only signal now (they no longer log

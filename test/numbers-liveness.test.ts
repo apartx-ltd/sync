@@ -26,28 +26,51 @@ function intercepted(real: Collection<any>, hooks: Hooks): Collection<any> {
 
 const DEAD = 1_000
 
+/** `db` whose `sync-processes` collection (the heartbeat's) has `updateOne` decided by `beat(args, call)`. */
+function beatsVia(db: Db, beat: (args: unknown[], call: () => Promise<unknown>) => Promise<unknown>): Db {
+  return new Proxy(db, {
+    get(d, key) {
+      if (key !== 'collection') {
+        const v = Reflect.get(d, key)
+        return typeof v === 'function' ? v.bind(d) : v
+      }
+      return (name: string) => {
+        const c = d.collection(name)
+        return name === 'sync-processes' ? intercepted(c, { updateOne: beat }) : c
+      }
+    },
+  })
+}
+
 /**
  * A writer process and a reaper process on one database, each on its own monotonic clock. `stall()` is the writer
  * process pausing past the liveness window: the reaper (which saw its beat before) removes its numbers and its
- * process record; then, on `resume()`, the writer's heartbeat fires before anything else it awaited.
+ * process record; then, on resume, the writer's heartbeat fires before anything else it awaited — or, with
+ * `{ tick: false }`, what it awaited returns first and its heartbeat has not fired yet. `beat` decides the writer's
+ * heartbeat writes.
  */
-async function setup(o: { collection?(real: Collection<any>, s: { stall(): Promise<void> }): Collection<any> } = {}) {
+async function setup(
+  o: {
+    collection?(real: Collection<any>, s: { stall(x?: { tick?: boolean }): Promise<void> }): Collection<any>
+    beat?(args: unknown[], call: () => Promise<unknown>): Promise<unknown>
+  } = {},
+) {
   const db = freshDb()
   const real = db.collection('notes')
   await db.createCollection('notes')
   const removals = mongoRemovals(db, { now: () => 1_000 })
   await removals.ensureIndexes()
   const clock = { writer: 0, reaper: 0 }
-  const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
+  const writer = steppableNumbers(o.beat ? beatsVia(db, o.beat) : db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
   const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
-  const stall = async () => {
+  const stall = async (x: { tick?: boolean } = {}) => {
     // The reaper's first pass saw the writer's beat; past the window on its own clock, the next removes it.
     await reaper.tick()
     clock.reaper += DEAD + 1
     clock.writer += DEAD + 1
     await reaper.tick()
     // The writer resumes: its heartbeat timer fires first, and its beat lands.
-    await writer.tick()
+    if (x.tick !== false) await writer.tick()
   }
   const target = (collection: Collection<any> = real): TrackedTarget => ({
     options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: writer, numberField: '_n', now: () => 5_000 },
@@ -127,6 +150,77 @@ describe('liveness of a writer that was reaped and resumed', () => {
     expect(events.some((e) => e.id === 'a' && e.n === after._n)).toBe(true)
     expect((await s.record())!.pending).toEqual([])
     expect(await safeOf(s.writer)).toBeGreaterThanOrEqual(after._n)
+  })
+
+  it('a late write that returns before the next heartbeat tick is still stamped again', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      let s!: Awaited<ReturnType<typeof setup>>
+      let old: number | undefined
+      s = await setup({
+        collection: (c, { stall }) =>
+          intercepted(c, {
+            async findOneAndUpdate(args, call) {
+              old ??= ((args[1] as { $set: { _n: number } }).$set._n)
+              await stall({ tick: false }) // the write lands after the reap, and returns before the writer beats
+              return call()
+            },
+          }),
+      })
+      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+      await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
+      const after = (await s.doc('a'))!
+      expect(after.scope).toBe('s2')
+      expect(after._n).toBeGreaterThan(old!)
+      expect((await s.events()).some((e) => e.id === 'a' && e.n === after._n)).toBe(true)
+      expect((await s.record())!.pending).toEqual([])
+      expect(await safeOf(s.reaper)).toBeGreaterThanOrEqual(after._n)
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a beat that cannot land during repair is reported, numbers released', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      let s!: Awaited<ReturnType<typeof setup>>
+      let down = false
+      s = await setup({
+        beat: (_, call) => (down ? Promise.reject(new Error('processes unreachable')) : call()),
+        collection: (c, { stall }) =>
+          intercepted(c, {
+            async findOneAndUpdate(_, call) {
+              await stall({ tick: false })
+              down = true
+              return call()
+            },
+          }),
+      })
+      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+      await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
+      expect(errors).toHaveBeenCalledTimes(1)
+      expect(String(errors.mock.calls[0][0])).toMatch(/could not beat to stamp them again \(processes unreachable\)/)
+      expect((await s.record())!.pending).toEqual([])
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('liveness counts from when a beat was sent, not from when it was acknowledged', async () => {
+    const db = freshDb()
+    const clock = { mono: 0 }
+    const writer = steppableNumbers(
+      beatsVia(db, async (_, call) => {
+        const r = await call()
+        clock.mono += DEAD / 2 - 100 // a slow acknowledgement
+        return r
+      }),
+      { deadAfterMs: DEAD, monotonic: () => clock.mono },
+    )
+    await writer.tick() // sent at 0, acknowledged at DEAD/2 - 100
+    clock.mono = DEAD / 2 + 1
+    expect(() => writer.assertAlive()).toThrowError(expect.objectContaining({ code: 'retry' }))
   })
 
   it('a write that lands in time is not stamped again', async () => {

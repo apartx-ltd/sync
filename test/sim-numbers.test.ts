@@ -268,7 +268,7 @@ describe('numbered writes in the simulator', () => {
 
   it('coverage floors of the stalling runs', (ctx) => {
     if (stallRuns < seeds) ctx.skip()
-    for (const key of ['stalled', 'resumed', 'restamped']) expect(stalls[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+    for (const key of ['stalled', 'resumed', 'resumedWritersFirst', 'restamped']) expect(stalls[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 
   it('coverage floors across the seeds', (ctx) => {

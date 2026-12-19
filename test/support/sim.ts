@@ -814,6 +814,8 @@ class Simulation {
   profile: SimProfile = DEFAULT_PROFILE
   /** Draws at the gates (whether to park, the order streams are read in), apart from the main stream. */
   gateRand: () => number
+  /** Draws the order a stalled process resumes in, apart from the main stream (it keeps the seeds' runs as they were). */
+  resumeRand: () => number
   /** Off: no call parks (setup, quiescence). */
   gatesOn = true
   /** Calls parked at a gate, oldest first. */
@@ -848,6 +850,7 @@ class Simulation {
     this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
     this.writeRand = mulberry32(o.seed ^ 0x2545f491)
     this.gateRand = mulberry32(o.seed ^ 0x7f4a7c15)
+    this.resumeRand = mulberry32(o.seed ^ 0x1b873593)
     this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     this.view = {
       db: null as unknown as Db,
@@ -919,6 +922,10 @@ class Simulation {
       epoch: () => inner.epoch(),
       liveness: () => inner.liveness(),
       lost: (mark) => inner.lost(mark),
+      beat: async () => {
+        if (proc.dead) throw new Crashed()
+        await inner.beat()
+      },
       register: (collection, top) => inner.register(collection, top),
       start: () => inner.start(),
       stop: () => inner.stop(),
@@ -2676,18 +2683,23 @@ class Simulation {
   }
 
   /**
-   * A stalled process resumes: its heartbeat timer fires first and its beat lands, then each of its parked writers
-   * goes on and runs to its end in this step (no step runs between a late write and what follows it in the writer).
+   * A stalled process resumes, in an order drawn from `resumeRand`: its heartbeat timer fires first and its beat
+   * lands, then each of its parked writers goes on; or its writers go on first (what they awaited returns before
+   * the timer fires) and the tick runs after them. Each writer runs to its end in this step (no step runs between
+   * a late write and what follows it in the writer).
    */
   async resumeProc(proc: Proc): Promise<void> {
     proc.stalled = false
-    this.note(`process p${proc.id} resumes`)
+    const tickFirst = this.resumeRand() < 0.5
+    this.note(`process p${proc.id} resumes${tickFirst ? '' : ', its writers before its heartbeat'}`)
     this.count('resumed')
-    await proc.real.tick()
+    if (!tickFirst) this.count('resumedWritersFirst')
+    if (tickFirst) await proc.real.tick()
     for (const p of this.parks.filter((q) => q.task.proc === proc)) {
       p.task.steady = true
       await this.openPark(p, 'resume')
     }
+    if (!tickFirst) await proc.real.tick()
   }
 
   /**

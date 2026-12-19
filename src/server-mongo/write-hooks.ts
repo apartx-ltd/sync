@@ -163,7 +163,9 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
    * Lets go of a number: first, while this process may have been declared dead since the first `assertAlive` under
    * it (a reader may have read past it before its writes landed), the docs written under it that still carry it
    * are stamped with a fresh number and its departures logged again under that one; then every number goes. A
-   * stamp that lands late again is repaired the same way, up to REPAIRS times. Never throws.
+   * round that finds this process not alive enough to stamp (`assertAlive` throws `retry`, as when the late write
+   * returned right after a pause, before the next heartbeat tick) waits for a beat before the next round. A stamp
+   * that lands late again is repaired the same way, up to REPAIRS rounds. Never throws.
    */
   const settle = async (h: Held): Promise<void> => {
     const taken = [h.n]
@@ -195,10 +197,18 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
             await collection.updateMany({ _id: { $in: ids }, [numberField]: cur.n }, { $set: { [numberField]: next.n } }, { maxTimeMS: numbers.writeTimeoutMs })
           }
         } catch (e) {
-          // Not alive enough to stamp yet: try again from the same number with another fresh one.
-          if (e instanceof SyncError && e.code === 'retry') continue
-          console.error(`@apartx/sync: stamping again ${what} failed (${message(e)}); they stay below the safe mark until written again`)
-          return
+          if (!(e instanceof SyncError && e.code === 'retry')) {
+            console.error(`@apartx/sync: stamping again ${what} failed (${message(e)}); they stay below the safe mark until written again`)
+            return
+          }
+          // Not alive enough to stamp yet: a beat now, then again from the same number with another fresh one.
+          try {
+            await numbers.beat()
+          } catch (b) {
+            console.error(`@apartx/sync: ${what} may have landed after this process could be declared dead, and it could not beat to stamp them again (${message(b)}); they stay below the safe mark until written again`)
+            return
+          }
+          continue
         }
         cur = next
       }
