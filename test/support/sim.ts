@@ -2700,8 +2700,9 @@ class Simulation {
   /**
    * A stalled process resumes, in an order drawn from `resumeRand`: its heartbeat timer fires first and its beat
    * lands, then each of its parked writers goes on; or its writers go on first (what they awaited returns before
-   * the timer fires) and the tick runs after them. Each writer runs to its end in this step (no step runs between
-   * a late write and what follows it in the writer).
+   * the timer fires) and the tick runs after them. Each writer runs to its end in this step, except at the repair
+   * beat of a late write (the `beat` gate parks even a steady writer): other steps may run between the late write
+   * and its repair.
    */
   async resumeProc(proc: Proc): Promise<void> {
     proc.stalled = false
