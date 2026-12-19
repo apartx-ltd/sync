@@ -21,14 +21,19 @@ export interface Numbers {
   safe(collection: string, o?: { session?: ClientSession }): Promise<number>
   /**
    * The liveness epoch of this process. It grows with each beat after which this process may have been declared
-   * dead meanwhile: a beat landing more than half of `deadAfterMs` after the one before, or one that re-created
-   * the process record (the reaper had removed it). A number taken under one epoch must not be written under
-   * another: read it before `take` and pass it to `assertAlive`.
+   * dead meanwhile: a beat acknowledged more than half of `deadAfterMs` after the one before was sent, or one that
+   * re-created the process record (the reaper had removed it). A number taken under one epoch must not be written
+   * under another: read it before `take` and pass it to `assertAlive`.
+   *
+   * Every beat's age, here and in `assertAlive` and `beat`, is counted from when the beat was sent, not from when
+   * it was acknowledged: the reaper cannot see a beat before it was sent, and until it sees it judges this process
+   * by the one before, so counting from the acknowledgement would overstate how long this process stays alive.
    */
   epoch(): number
   /**
-   * Throws SyncError('retry') when this process may already have been declared dead: its last beat is older than
-   * half of `deadAfterMs`, or, with `epoch`, the epoch moved on since that value was read.
+   * Throws SyncError('retry') when this process may already have been declared dead: its last beat (counted from
+   * when it was sent) is older than half of `deadAfterMs`, or, with `epoch`, the epoch moved on since that value
+   * was read.
    */
   assertAlive(epoch?: number): void
   /** The epoch and the monotonic time now, for `lost`. */
@@ -41,7 +46,8 @@ export interface Numbers {
   /**
    * One heartbeat now, shared with a heartbeat tick or a first `take` running meanwhile. For a writer that found
    * itself not alive enough (`assertAlive` threw `retry`, as after a pause) and must not wait for the next tick;
-   * throws when the beat cannot land.
+   * throws when the beat cannot land. Once it lands, this process counts as alive from when it was sent, not
+   * from the acknowledgement.
    */
   beat(): Promise<void>
   /**
