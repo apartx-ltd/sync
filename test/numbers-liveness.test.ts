@@ -181,6 +181,28 @@ describe('liveness of a writer that was reaped and resumed', () => {
     }
   })
 
+  it('a repair round that retries logs no departure under the number it abandons', async () => {
+    let s!: Awaited<ReturnType<typeof setup>>
+    let old: number | undefined
+    s = await setup({
+      collection: (c, { stall }) =>
+        intercepted(c, {
+          async findOneAndUpdate(args, call) {
+            old ??= ((args[1] as { $set: { _n: number } }).$set._n)
+            await stall({ tick: false }) // writers first: the first repair round finds itself not alive and retries
+            return call()
+          },
+        }),
+    })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
+    const after = (await s.doc('a'))!
+    expect(after._n).toBeGreaterThan(old!)
+    const ns = (await s.events()).filter((e) => e.id === 'a').map((e) => e.n)
+    // The departure from s1: once under the original number, once under the fresh one, under no other.
+    expect(ns).toEqual([old, after._n])
+  })
+
   it('a beat that cannot land during repair is reported, numbers released', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {

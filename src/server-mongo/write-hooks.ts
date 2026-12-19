@@ -189,6 +189,9 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         next.entries = cur.entries
         taken.push(next.n)
         try {
+          // Alive before logging, so a round that retries leaves no departure under the number it abandons; again
+          // after, since the log's own write may outlast the liveness window.
+          numbers.assertAlive(next.epoch)
           if (removals && cur.entries.length > 0) await removals.record(name, cur.entries, { n: next.n })
           numbers.assertAlive(next.epoch)
           next.checked = numbers.liveness()
