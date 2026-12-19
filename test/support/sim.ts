@@ -141,6 +141,13 @@ export type SimProfile = {
    * process's heartbeat. Default 0.
    */
   repairFault: number
+  /** Where `repairFault` applies; default all three. */
+  repairFaultAt: ('take' | 'beat' | 'stamp')[]
+  /**
+   * The chance that the stamp of a queued repair's attempt (run by its process's heartbeat) fails before it
+   * lands: the repair waits for the next tick, its numbers held meanwhile. Default 0.
+   */
+  deferredFault: number
 }
 
 const DEFAULT_PROFILE: SimProfile = {
@@ -155,6 +162,8 @@ const DEFAULT_PROFILE: SimProfile = {
   hot: 0,
   lostTake: 0,
   repairFault: 0,
+  repairFaultAt: ['take', 'beat', 'stamp'],
+  deferredFault: 0,
 }
 
 /** A driver error of a failover the simulator injects (`SimProfile.lostTake`, `repairFault`): a server write may end in it. */
@@ -717,6 +726,8 @@ class Crashed extends Error {
 
 /** The task each call runs in (unset outside the simulator's tasks: setup, checks, quiescence probes). */
 const tasks = new AsyncLocalStorage<Task>()
+/** Set inside an attempt of a queued repair (run by a process's heartbeat, outside any task). */
+const deferredRuns = new AsyncLocalStorage<true>()
 
 /** The numbers' liveness window on the simulator's monotonic clock. */
 const DEAD_AFTER = 30_000
@@ -954,6 +965,11 @@ class Simulation {
     return true
   }
 
+  /** The chance of a repair fault at `point` (`SimProfile.repairFault`, `repairFaultAt`). */
+  repairFault(point: 'take' | 'beat' | 'stamp'): number {
+    return this.profile.repairFaultAt.includes(point) ? this.profile.repairFault : 0
+  }
+
   /** `db` whose numbers record's `findOneAndUpdate` (a take) may commit and lose its reply (`SimProfile.lostTake`). */
   lossyTakes(db: Db): Db {
     const sim = this
@@ -1000,7 +1016,7 @@ class Simulation {
       beat: async () => {
         this.count('repairBeat')
         await this.gate('beat', proc)
-        if (this.fault('repairBeatFailed', this.profile.repairFault)) throw new SimTransient('a repair beat')
+        if (this.fault('repairBeatFailed', this.repairFault('beat'))) throw new SimTransient('a repair beat')
         await inner.beat()
       },
       register: (collection, top) => inner.register(collection, top),
@@ -1010,7 +1026,7 @@ class Simulation {
           what: job.what,
           abandon: () => job.abandon?.() ?? Promise.resolve(),
           run: async () => {
-            const done = await job.run()
+            const done = await deferredRuns.run(true, () => job.run())
             if (done) this.count('repairDeferredDone')
             return done
           },
@@ -1022,7 +1038,7 @@ class Simulation {
       take: async (collection, o) => {
         if (proc.dead) throw new Crashed()
         const writer = tasks.getStore()
-        if (writer?.landedN !== undefined && !writer.bulk && this.fault('repairTakeFailed', this.profile.repairFault)) throw new SimTransient('a repair take')
+        if (writer?.landedN !== undefined && !writer.bulk && this.fault('repairTakeFailed', this.repairFault('take'))) throw new SimTransient('a repair take')
         const n = await inner.take(collection, o)
         const task = tasks.getStore()
         if (task) task.n = n
@@ -1071,9 +1087,13 @@ class Simulation {
           if (restamp) sim.count('restamped')
           const task = tasks.getStore()
           // A repair's stamp failing in a failover: before it landed, or after, its reply lost.
-          const failed = restamp && sim.fault('restampFailed', sim.profile.repairFault)
+          const failed = restamp && sim.fault('restampFailed', sim.repairFault('stamp'))
           const afterLanding = failed && sim.faultRand() < 0.5
           if (failed && !afterLanding) throw new SimTransient('a repair stamp')
+          if (restamp && deferredRuns.getStore() && sim.profile.deferredFault > 0 && sim.faultRand() < sim.profile.deferredFault) {
+            sim.count('deferredStampFailed')
+            throw new SimTransient('a queued repair stamp')
+          }
           try {
             return await value.apply(target, args)
           } finally {

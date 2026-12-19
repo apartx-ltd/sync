@@ -27,9 +27,26 @@ const base = { clients: 3, tabsPerClient: 2, backend: 'mongo' as const, mongo: f
 
 /**
  * Stalling processes in a failing-over database: a take's reply lost now and then, and the repairs of late writes
- * failing at their take, beat or stamp; the repair beat never parks (it would let the heartbeat beat first).
+ * failing at their take, beat or stamp, then now and then at the stamp of an attempt on a heartbeat tick (the
+ * repair holds its numbers meanwhile; 0.35^12 makes a repair that outlasts its holds unlikely); the repair beat never
+ * parks (it would let the heartbeat beat first).
  */
-const failover: SimOptions['profile'] = { stall: 8, lostTake: 0.05, repairFault: 0.6, park: { ...contention!.park, beat: 0 } }
+const failover: SimOptions['profile'] = { stall: 8, lostTake: 0.05, repairFault: 0.6, deferredFault: 0.35, park: { ...contention!.park, beat: 0 } }
+
+/**
+ * For the variants of a queued repair's hold: every in-process repair fails at its stamp (so it hands over holding a
+ * number), queued attempts fail often, few releases park (they would keep the safe mark back anyway), and no process
+ * crashes (a repair that dies with its process is the documented limit, not what these variants break). The fixed
+ * library passes seeds 1–100 with it.
+ */
+const holdProfile: SimOptions['profile'] = {
+  ...failover,
+  repairFault: 1,
+  repairFaultAt: ['stamp'],
+  deferredFault: 0.6,
+  crash: 0,
+  park: { ...contention!.park, release: 0.1, beat: 0 },
+}
 
 /** `SIM_SEEDS` scales the runs (`npm run test:sim`); the default keeps `npm test` short. */
 const scale = Number(process.env.SIM_SEEDS ?? 0)
@@ -87,6 +104,7 @@ function unconditional(filter: Document): Document {
   }
   return filter
 }
+
 
 const variants: Variant[] = [
   {
@@ -218,24 +236,6 @@ const variants: Variant[] = [
     profile: { stall: 3 },
   },
   {
-    // The repair of a late write does not beat before its next round: a writer resumed before its heartbeat finds
-    // itself not alive enough round after round, gives up, and leaves its docs under the reaped number, below what
-    // devices read past. (Since the heartbeat takes over a repair that could not finish, giving up is part of the
-    // defect: the substitute drops what is handed over.)
-    name: 'the repair retries without beating',
-    seed: 26,
-    expect: / I3m /,
-    make: () => ({
-      numbers: (real: Numbers): Numbers => ({
-        ...real,
-        beat: async () => {},
-        defer: (job) => void job.abandon?.(),
-      }),
-    }),
-    // The repair's beat never parks: parked, it lets the process's heartbeat tick run first, which beats for it.
-    profile: { stall: 3, park: { ...contention!.park, beat: 0 } },
-  },
-  {
     // 0.9.0 before fix 4: a repair of a late write whose take, beat or stamp fails once (a failover) gives up and
     // releases its numbers; the docs stay under the reaped number, below what devices read past.
     name: 'the repair gives up on a transient error',
@@ -249,6 +249,15 @@ const variants: Variant[] = [
     }),
     // Every step of a repair fails once (the fixed library converges on the same seeds: its heartbeat finishes it).
     profile: { stall: 3, repairFault: 1, park: { ...contention!.park, beat: 0 } },
+  },
+  {
+    // fb56554 before review: a queued repair keeps no number in flight while it waits. Readers pass writes that
+    // finished after the late one landed, and devices ack them without its docs.
+    name: 'a queued repair holds no number',
+    seed: 59,
+    expect: / I3m /,
+    make: holdsNoNumber,
+    profile: holdProfile,
   },
   {
     // A take that committed and lost its reply is not removed from the numbers in flight: nobody releases it, and
@@ -282,6 +291,29 @@ const variants: Variant[] = [
     profile: { park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, pull: 0.9 }, serverWrites: 20, hot: 2, chase: 0.8 },
   },
 ]
+
+/** A queued repair keeps no number in flight: what it holds goes at once, and again after each attempt. */
+function holdsNoNumber(): NonNullable<SimOptions['substitute']> {
+  return {
+    numbers: (real: Numbers): Numbers => ({
+      ...real,
+      defer(job) {
+        void job.abandon?.()
+        real.defer({
+          what: job.what,
+          run: async () => {
+            try {
+              return await job.run()
+            } finally {
+              await job.abandon?.()
+            }
+          },
+          abandon: () => job.abandon?.() ?? Promise.resolve(),
+        })
+      },
+    }),
+  }
+}
 
 const blindStore: Middleware<DBCore> = {
   stack: 'dbcore',
@@ -340,7 +372,7 @@ describe('numbered writes in the simulator', () => {
     if (failoverRuns < seeds) ctx.skip()
     const floors = ['lostTake', 'repairQueued', 'repairDeferredDone']
     // Each kind of repair failure: too rare apart for the few default seeds.
-    if (scale > 0) floors.push('repairTakeFailed', 'repairBeatFailed', 'restampFailed')
+    if (scale > 0) floors.push('repairTakeFailed', 'repairBeatFailed', 'restampFailed', 'deferredStampFailed')
     for (const key of floors) expect(failovers[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 
