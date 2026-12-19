@@ -3,7 +3,7 @@ import type { Collection, Document } from 'mongodb'
 import { describe, expect, it } from 'vitest'
 import type { Numbers } from '../src/server-mongo/numbers'
 import type { Removals } from '../src/server-mongo/removals'
-import { runSim, type SimOptions, type SimView } from './support/sim'
+import { runSim, SimTransient, type SimOptions, type SimView } from './support/sim'
 import { useMongo } from './support/mongo'
 
 const freshDb = useMongo()
@@ -24,6 +24,12 @@ const contention: SimOptions['profile'] = {
 }
 
 const base = { clients: 3, tabsPerClient: 2, backend: 'mongo' as const, mongo: freshDb, steps: 200, faults: faulty, profile: contention }
+
+/**
+ * Stalling processes in a failing-over database: a take's reply lost now and then, and the repairs of late writes
+ * failing at their take, beat or stamp; the repair beat never parks (it would let the heartbeat beat first).
+ */
+const failover: SimOptions['profile'] = { stall: 8, lostTake: 0.05, repairFault: 0.6, park: { ...contention!.park, beat: 0 } }
 
 /** `SIM_SEEDS` scales the runs (`npm run test:sim`); the default keeps `npm test` short. */
 const scale = Number(process.env.SIM_SEEDS ?? 0)
@@ -214,7 +220,8 @@ const variants: Variant[] = [
   {
     // The repair of a late write does not beat before its next round: a writer resumed before its heartbeat finds
     // itself not alive enough round after round, gives up, and leaves its docs under the reaped number, below what
-    // devices read past.
+    // devices read past. (Since the heartbeat takes over a repair that could not finish, giving up is part of the
+    // defect: the substitute drops what is handed over.)
     name: 'the repair retries without beating',
     seed: 26,
     expect: / I3m /,
@@ -222,10 +229,46 @@ const variants: Variant[] = [
       numbers: (real: Numbers): Numbers => ({
         ...real,
         beat: async () => {},
+        defer: (job) => void job.abandon?.(),
       }),
     }),
     // The repair's beat never parks: parked, it lets the process's heartbeat tick run first, which beats for it.
     profile: { stall: 3, park: { ...contention!.park, beat: 0 } },
+  },
+  {
+    // 0.9.0 before fix 4: a repair of a late write whose take, beat or stamp fails once (a failover) gives up and
+    // releases its numbers; the docs stay under the reaped number, below what devices read past.
+    name: 'the repair gives up on a transient error',
+    seed: 26,
+    expect: / I3m /,
+    make: () => ({
+      numbers: (real: Numbers): Numbers => ({
+        ...real,
+        defer: (job) => void job.abandon?.(),
+      }),
+    }),
+    // Every step of a repair fails once (the fixed library converges on the same seeds: its heartbeat finishes it).
+    profile: { stall: 3, repairFault: 1, park: { ...contention!.park, beat: 0 } },
+  },
+  {
+    // A take that committed and lost its reply is not removed from the numbers in flight: nobody releases it, and
+    // the live process keeps beating, so the reaper never does either. The safe mark stays below it for good.
+    name: 'a lost take reply is never cleaned',
+    seed: 1,
+    expect: / quiescence: numbers .* stay in flight /,
+    make: () => {
+      let takes = 0
+      return {
+        numbers: (real: Numbers, sim: SimView): Numbers => ({
+          ...real,
+          async take(collection, o) {
+            const n = await real.take(collection, o)
+            if (sim.writer()?.kind === 'server' && ++takes % 9 === 0) throw new SimTransient('the reply of a take')
+            return n
+          },
+        }),
+      }
+    },
   },
   {
     // Applying a response, the store reads no stored row: every delivered doc replaces the row, older or not.
@@ -281,6 +324,25 @@ describe('numbered writes in the simulator', () => {
       stallRuns++
     }, timeout)
   }
+
+  /** Stats of the failover runs, summed over the seeds. */
+  const failovers: Record<string, number> = {}
+  let failoverRuns = 0
+  for (let seed = 1; seed <= seeds; seed++) {
+    it(`takes lose their replies and repairs fail in a failover: devices converge, nothing stays in flight (seed ${seed})`, async () => {
+      const { stats } = await runSim({ ...base, seed, profile: { ...contention, ...failover } })
+      for (const [k, v] of Object.entries(stats)) failovers[k] = (failovers[k] ?? 0) + v
+      failoverRuns++
+    }, timeout)
+  }
+
+  it('coverage floors of the failover runs', (ctx) => {
+    if (failoverRuns < seeds) ctx.skip()
+    const floors = ['lostTake', 'repairQueued', 'repairDeferredDone']
+    // Each kind of repair failure: too rare apart for the few default seeds.
+    if (scale > 0) floors.push('repairTakeFailed', 'repairBeatFailed', 'restampFailed')
+    for (const key of floors) expect(failovers[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+  })
 
   it('coverage floors of the stalling runs', (ctx) => {
     if (stallRuns < seeds) ctx.skip()

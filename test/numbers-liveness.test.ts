@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import type { Collection, Db } from 'mongodb'
-import { mongoNumbers, steppableNumbers, type SteppableNumbers } from '../src/server-mongo/numbers'
+import { mongoNumbers, steppableNumbers, type Numbers, type SteppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
@@ -53,6 +53,8 @@ async function setup(
   o: {
     collection?(real: Collection<any>, s: { stall(x?: { tick?: boolean }): Promise<void> }): Collection<any>
     beat?(args: unknown[], call: () => Promise<unknown>): Promise<unknown>
+    /** The writer's numbers as the write hooks see them (the heartbeat still ticks the real ones). */
+    numbers?(writer: SteppableNumbers): Numbers
   } = {},
 ) {
   const db = freshDb()
@@ -73,7 +75,7 @@ async function setup(
     if (x.tick !== false) await writer.tick()
   }
   const target = (collection: Collection<any> = real): TrackedTarget => ({
-    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: writer, numberField: '_n', now: () => 5_000 },
+    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: o.numbers ? o.numbers(writer) : writer, numberField: '_n', now: () => 5_000 },
   })
   const t = tracked(target(o.collection ? o.collection(real, { stall }) : real))
   const doc = (id: string) => real.findOne({ _id: id as any })
@@ -203,30 +205,165 @@ describe('liveness of a writer that was reaped and resumed', () => {
     expect(ns).toEqual([old, after._n])
   })
 
-  it('a beat that cannot land during repair is reported, numbers released', async () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
-    try {
+  describe('a repair that cannot finish at once is kept and tried again on every tick', () => {
+    const network = (what: string) => Object.assign(new Error(what), { name: 'MongoNetworkError' })
+
+    /**
+     * The late-landing write of doc `a` (moved from s1 to s2), the writer resuming writers first; `after()` runs
+     * once the write landed (to break what the repair needs next). Resolves once the write returned, with the number
+     * it landed under and the safe mark a reader reads right then.
+     */
+    async function lateWrite(o: { after?(): void; tick?: boolean } & Parameters<typeof setup>[0] = {}) {
       let s!: Awaited<ReturnType<typeof setup>>
-      let down = false
+      let old: number | undefined
       s = await setup({
-        beat: (_, call) => (down ? Promise.reject(new Error('processes unreachable')) : call()),
-        collection: (c, { stall }) =>
-          intercepted(c, {
-            async findOneAndUpdate(_, call) {
-              await stall({ tick: false })
-              down = true
-              return call()
+        ...o,
+        collection: (c, x) =>
+          intercepted(o.collection ? o.collection(c, x) : c, {
+            async findOneAndUpdate(args, call) {
+              old ??= (args[1] as { $set: { _n: number } }).$set._n
+              await x.stall({ tick: o.tick ?? false })
+              const r = await call()
+              o.after?.()
+              return r
             },
           }),
       })
       await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
       await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
-      expect(errors).toHaveBeenCalledTimes(1)
-      expect(String(errors.mock.calls[0][0])).toMatch(/could not beat to stamp them again \(processes unreachable\)/)
-      expect((await s.record())!.pending).toEqual([])
-    } finally {
-      errors.mockRestore()
+      return { s, old: old!, read: await safeOf(s.reaper) }
     }
+
+    /** The end state: `a` above what the reader read, its departure logged once under its number, nothing in flight. */
+    async function repaired(s: Awaited<ReturnType<typeof setup>>, old: number, read: number) {
+      const after = (await s.doc('a'))!
+      expect(after.scope).toBe('s2')
+      expect(after._n).toBeGreaterThan(old)
+      expect(after._n).toBeGreaterThan(read)
+      expect((await s.events()).filter((e) => e.id === 'a' && e.n === after._n)).toHaveLength(1)
+      expect((await s.record())!.pending).toEqual([])
+      expect(await safeOf(s.reaper)).toBeGreaterThanOrEqual(after._n)
+    }
+
+    let log: { warn: MockInstance<typeof console.warn>; error: MockInstance<typeof console.error> }
+    beforeEach(() => {
+      log = { warn: vi.spyOn(console, 'warn').mockImplementation(() => {}), error: vi.spyOn(console, 'error').mockImplementation(() => {}) }
+    })
+    afterEach(() => {
+      log.warn.mockRestore()
+      log.error.mockRestore()
+    })
+
+    it('a beat that fails during the repair: the repair is queued, and the next tick stamps the docs', async () => {
+      let down = false
+      const { s, old, read } = await lateWrite({
+        beat: (_, call) => {
+          if (!down) return call()
+          down = false
+          return Promise.reject(network('processes unreachable'))
+        },
+        after: () => (down = true),
+      })
+      // The beat failed: the docs are still under the old number, below what the reader read.
+      expect((await s.doc('a'))!._n).toBe(old)
+      expect(read).toBeGreaterThanOrEqual(old)
+      expect(log.warn).toHaveBeenCalledTimes(1)
+      expect(String(log.warn.mock.calls[0][0])).toMatch(/processes unreachable/)
+      expect(log.error).not.toHaveBeenCalled()
+      // While it waits, a fresh number taken after the late write landed stays in flight: no write that finishes
+      // meanwhile is read past.
+      const [hold] = (await s.record())!.pending
+      expect(hold.n).toBeGreaterThan(old)
+      expect(read).toBe(hold.n - 1)
+      await s.writer.tick()
+      await repaired(s, old, read)
+      // Done: a later tick changes nothing.
+      const n = (await s.doc('a'))!._n
+      await s.writer.tick()
+      expect((await s.doc('a'))!._n).toBe(n)
+      expect(log.warn).toHaveBeenCalledTimes(1)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+
+    it('a take that fails during the repair: the repair is queued, and the next tick stamps the docs', async () => {
+      let failTake = false
+      const { s, old, read } = await lateWrite({
+        tick: true,
+        numbers: (w) => ({
+          ...w,
+          take(collection, o) {
+            if (!failTake) return w.take(collection, o)
+            failTake = false
+            return Promise.reject(network('connection reset'))
+          },
+        }),
+        after: () => (failTake = true),
+      })
+      expect((await s.doc('a'))!._n).toBe(old)
+      expect(log.warn).toHaveBeenCalledTimes(1)
+      await s.writer.tick()
+      await repaired(s, old, read)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+
+    it('a restamp that fails during the repair: the repair is queued, and the next tick stamps the docs', async () => {
+      let failStamp = false
+      const { s, old, read } = await lateWrite({
+        tick: true,
+        collection: (c) =>
+          intercepted(c, {
+            async updateMany(_, call) {
+              if (!failStamp) return call()
+              failStamp = false
+              throw network('connection reset')
+            },
+          }),
+        after: () => (failStamp = true),
+      })
+      expect((await s.doc('a'))!._n).toBe(old)
+      expect(log.warn).toHaveBeenCalledTimes(1)
+      await s.writer.tick()
+      await repaired(s, old, read)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+
+    it('a restamp that lands but whose reply is lost: the queued repair stamps the docs again', async () => {
+      let failStamp = false
+      const { s, old, read } = await lateWrite({
+        tick: true,
+        collection: (c) =>
+          intercepted(c, {
+            async updateMany(_, call) {
+              if (!failStamp) return call()
+              failStamp = false
+              await call()
+              throw network('connection reset')
+            },
+          }),
+        after: () => (failStamp = true),
+      })
+      const between = (await s.doc('a'))!._n
+      expect(between).toBeGreaterThan(old)
+      await s.writer.tick()
+      await repaired(s, old, read)
+      expect((await s.doc('a'))!._n).toBeGreaterThan(between)
+      expect(log.warn).toHaveBeenCalledTimes(1)
+    })
+
+    it('stop() with a repair still queued logs one error, and leaves no number in flight', async () => {
+      let down = false
+      const { s, old } = await lateWrite({
+        beat: (_, call) => (down ? Promise.reject(network('processes unreachable')) : call()),
+        after: () => (down = true),
+      })
+      expect(log.warn).toHaveBeenCalledTimes(1)
+      await s.writer.tick().catch(() => {}) // the beat fails again: the repair stays queued
+      await s.writer.stop()
+      expect(log.error).toHaveBeenCalledTimes(1)
+      expect(String(log.error.mock.calls[0][0])).toMatch(/reconcil/)
+      expect((await s.doc('a'))!._n).toBe(old)
+      expect((await s.record())!.pending).toEqual([])
+    })
   })
 
   it('liveness counts from when a beat was sent, not from when it was acknowledged', async () => {

@@ -130,6 +130,17 @@ export type SimProfile = {
   stall: number
   /** Server writes pick among the first `hot` docs of an owner (0: any of them), for writers on the same docs. */
   hot: number
+  /**
+   * The chance that a server write's take commits and its reply is lost (a failover): the driver throws
+   * (`SimTransient`), and the number is in flight with nobody holding it. Default 0.
+   */
+  lostTake: number
+  /**
+   * The chance that each step of a server write's repair of a late write (its fresh take, its beat, its stamp)
+   * fails as in a failover (`SimTransient`); a stamp fails before or after it landed. The repair then waits for its
+   * process's heartbeat. Default 0.
+   */
+  repairFault: number
 }
 
 const DEFAULT_PROFILE: SimProfile = {
@@ -142,14 +153,27 @@ const DEFAULT_PROFILE: SimProfile = {
   reaper: 1,
   stall: 0,
   hot: 0,
+  lostTake: 0,
+  repairFault: 0,
+}
+
+/** A driver error of a failover the simulator injects (`SimProfile.lostTake`, `repairFault`): a server write may end in it. */
+export class SimTransient extends Error {
+  override name = 'MongoNetworkError'
+  constructor(what: string) {
+    super(`sim: ${what} (connection lost)`)
+  }
 }
 
 /** What a substitute (`SimOptions.substitute`) may look at. */
 export type SimView = {
   /** The database of the run. */
   db: Db
-  /** The writer the current call belongs to (one object per writer): `n` is the change number it holds now. */
-  writer(): { readonly n?: number } | undefined
+  /**
+   * The writer the current call belongs to (one object per writer): `n` is the change number it holds now, `kind`
+   * `server` for a server write (one a process may end in an error).
+   */
+  writer(): { readonly n?: number; readonly kind: string } | undefined
   /** The numbers held by parked writers whose doc write has not landed under them yet. */
   unwritten(): number[]
 }
@@ -824,6 +848,8 @@ class Simulation {
   resumeRand: () => number
   /** Draws whether a writer's own beat parks, apart from `gateRand` (it keeps the seeds' runs as they were). */
   beatRand: () => number
+  /** Draws the failover faults (`SimProfile.lostTake`, `repairFault`), apart from the others; never with both at 0. */
+  faultRand: () => number
   /** Off: no call parks (setup, quiescence). */
   gatesOn = true
   /** Calls parked at a gate, oldest first. */
@@ -860,6 +886,7 @@ class Simulation {
     this.gateRand = mulberry32(o.seed ^ 0x7f4a7c15)
     this.resumeRand = mulberry32(o.seed ^ 0x1b873593)
     this.beatRand = mulberry32(o.seed ^ 0x85ebca6b)
+    this.faultRand = mulberry32(o.seed ^ 0xc2b2ae35)
     this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     this.view = {
       db: null as unknown as Db,
@@ -907,7 +934,8 @@ class Simulation {
 
   /** A process with its own numbers, and its parts (as substituted, see `SimOptions.substitute`) gated. */
   makeProc(crashable: boolean): Proc {
-    const real = steppableNumbers(this.db!, { monotonic: () => this.mono.t, deadAfterMs: DEAD_AFTER, heartbeatMs: HEARTBEAT, now: () => this.serverClock.t })
+    const db = this.profile.lostTake > 0 ? this.lossyTakes(this.db!) : this.db!
+    const real = steppableNumbers(db, { monotonic: () => this.mono.t, deadAfterMs: DEAD_AFTER, heartbeatMs: HEARTBEAT, now: () => this.serverClock.t })
     const sub = this.o.substitute
     const proc = { id: this.procs.length, real, dead: false, crashable, reaped: false, stalled: false } as Proc
     proc.parts = {
@@ -919,9 +947,44 @@ class Simulation {
     return proc
   }
 
+  /** Inside a server write, with chance `p` (`faultRand`): a failover fault of kind `what` happens now (counted). */
+  fault(what: string, p: number): boolean {
+    if (p <= 0 || tasks.getStore()?.kind !== 'server' || this.faultRand() >= p) return false
+    this.count(what)
+    return true
+  }
+
+  /** `db` whose numbers record's `findOneAndUpdate` (a take) may commit and lose its reply (`SimProfile.lostTake`). */
+  lossyTakes(db: Db): Db {
+    const sim = this
+    return new Proxy(db, {
+      get(d, key) {
+        const v = Reflect.get(d, key)
+        if (key !== 'collection') return typeof v === 'function' ? v.bind(d) : v
+        return (name: string, ...rest: unknown[]) => {
+          const c = d.collection(name, ...(rest as []))
+          if (name !== 'sync-numbers') return c
+          return new Proxy(c, {
+            get(cc, k) {
+              const f = Reflect.get(cc, k)
+              if (typeof f !== 'function') return f
+              if (k !== 'findOneAndUpdate') return f.bind(cc)
+              return async (...args: unknown[]) => {
+                const r = await (f as (...a: unknown[]) => Promise<unknown>).apply(cc, args)
+                if (sim.fault('lostTake', sim.profile.lostTake)) throw new SimTransient('the reply of a take')
+                return r
+              }
+            },
+          })
+        }
+      },
+    })
+  }
+
   /**
    * `take` parks after the number is taken; `release` before the number goes (a dead process never releases);
    * `beat` (a writer's own, repairing a late write) before it is sent, and fails if the process died meanwhile.
+   * With `SimProfile.repairFault`, the repair's take (one after the writer's doc landed) and its beat may fail.
    */
   gatedNumbers(proc: Proc, inner: Numbers): Numbers {
     return {
@@ -937,14 +1000,29 @@ class Simulation {
       beat: async () => {
         this.count('repairBeat')
         await this.gate('beat', proc)
+        if (this.fault('repairBeatFailed', this.profile.repairFault)) throw new SimTransient('a repair beat')
         await inner.beat()
       },
       register: (collection, top) => inner.register(collection, top),
+      defer: (job) => {
+        this.count('repairQueued')
+        inner.defer({
+          what: job.what,
+          abandon: () => job.abandon?.() ?? Promise.resolve(),
+          run: async () => {
+            const done = await job.run()
+            if (done) this.count('repairDeferredDone')
+            return done
+          },
+        })
+      },
       start: () => inner.start(),
       stop: () => inner.stop(),
       ensureIndexes: () => inner.ensureIndexes(),
       take: async (collection, o) => {
         if (proc.dead) throw new Crashed()
+        const writer = tasks.getStore()
+        if (writer?.landedN !== undefined && !writer.bulk && this.fault('repairTakeFailed', this.profile.repairFault)) throw new SimTransient('a repair take')
         const n = await inner.take(collection, o)
         const task = tasks.getStore()
         if (task) task.n = n
@@ -989,12 +1067,18 @@ class Simulation {
           await sim.gate('write', proc)
           // A late write stamped again: only the number is set, on docs still carrying the late one.
           const set = (args[1] as { $set?: object } | undefined)?.$set
-          if (prop === 'updateMany' && set && Object.keys(set).join() === '_n') sim.count('restamped')
+          const restamp = prop === 'updateMany' && !!set && Object.keys(set).join() === '_n'
+          if (restamp) sim.count('restamped')
           const task = tasks.getStore()
+          // A repair's stamp failing in a failover: before it landed, or after, its reply lost.
+          const failed = restamp && sim.fault('restampFailed', sim.profile.repairFault)
+          const afterLanding = failed && sim.faultRand() < 0.5
+          if (failed && !afterLanding) throw new SimTransient('a repair stamp')
           try {
             return await value.apply(target, args)
           } finally {
             await sim.landed(task, writtenIds(prop, args))
+            if (afterLanding) throw new SimTransient('the reply of a repair stamp')
           }
         }
       },
@@ -1502,11 +1586,12 @@ class Simulation {
 
   /**
    * A server write that ended in an error a write may end in: its process died, its doc kept changing
-   * (`retry`), or an upsert met the doc another writer moved (a duplicate `_id`). Anything else is a defect.
+   * (`retry`), an upsert met the doc another writer moved (a duplicate `_id`), or a failover fault the simulator
+   * injected (`SimTransient`). Anything else is a defect.
    */
   serverWriteFailed(label: string, e: unknown): void {
     if (e instanceof Crashed) return
-    if (e instanceof SyncError || (e as { code?: unknown }).code === 11000) {
+    if (e instanceof SyncError || e instanceof SimTransient || (e as { code?: unknown }).code === 11000) {
       this.count('failedServerWrite')
       this.note(`${label} failed: ${errText(e)}`)
       return
@@ -2893,6 +2978,9 @@ class Simulation {
       await this.checkStep()
       for (let i = 0; i < 3; i++) await this.reap(DEAD_AFTER + 1)
       if (this.procs.some((p) => p.dead && p.by !== undefined && !p.reaped)) throw new Violation('quiescence: a dead process keeps numbers in flight past the reaper')
+      // Progress: every write ended and every repair a live process kept was done on its ticks: nothing in flight.
+      const left = (await this.db!.collection<{ _id: string; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' }))?.pending ?? []
+      if (left.length > 0) throw new Violation(`quiescence: numbers ${left.map((p) => p.n).join(', ')} stay in flight after every write ended`)
       await this.checkStep()
     }
     await this.ghostProbe()

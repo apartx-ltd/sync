@@ -2,14 +2,17 @@ import type { ClientSession, Db } from 'mongodb'
 import { SyncError } from '../protocol'
 
 /**
- * Change numbers of a collection: a per-collection service record `{ _id: collection, seq, pending: [{ n, by }] }`
- * holds the last number given out and the list of numbers whose writes have not finished ("in flight").
+ * Change numbers of a collection: a per-collection service record `{ _id: collection, seq, pending: [{ n, by, t }] }`
+ * holds the last number given out and the list of numbers whose writes have not finished ("in flight"): each
+ * with the process that took it (`by`) and the take's own token (`t`, unique within the process).
  */
 export interface Numbers {
   /**
    * A new number for `collection`, listed as in flight. Never inside the caller's session. With `above`, the number is also greater than `above`: `seq` becomes `max(seq, above) + 1` in the same atomic
    * operation (for a writer whose doc already carries a number at or past `seq`). Throws unless `start()` was
    * called and `stop()` was not since: without the heartbeat every write would fail `assertAlive` soon after.
+   * A take that throws after its update may have committed (the reply was lost) leaves no number in flight: the
+   * entry is removed by its token at once, or on a later tick should that fail too.
    */
   take(collection: string, o?: { above?: number }): Promise<number>
   /** Drops `n` from the in-flight list. Idempotent. */
@@ -57,9 +60,19 @@ export interface Numbers {
    * `mongoSource` registers its collection; idempotent, the last registration wins.
    */
   register(collection: string, top: () => Promise<number>): void
+  /**
+   * Keeps `job` and runs it on every heartbeat tick, after the beat, until `run` resolves `true` (`false` or a throw
+   * keeps it; one run at a time). For work this process must not abandon while it lives: `writeHooks` hands over
+   * the stamping again of a late write that could not finish at once. `stop()` calls `abandon` of every job still
+   * kept, drops them and logs them (by `what`) at error.
+   */
+  defer(job: DeferredJob): void
   /** Starts the heartbeat and the reaper; idempotent. `take` throws until it is called. */
   start(): void
-  /** Stops the heartbeat and the reaper and makes a last attempt at the releases that failed; `take` throws after it. */
+  /**
+   * Stops the heartbeat and the reaper and makes a last attempt at the releases and the cleanups of lost takes
+   * that failed; `take` throws after it. Repairs still kept (see `defer`) are logged at error.
+   */
   stop(): Promise<void>
   /** Creates the collections and the index of the numbers, and the records of the registered collections that have none. */
   ensureIndexes(): Promise<void>
@@ -68,6 +81,16 @@ export interface Numbers {
    * after which `assertAlive` throws, so a write that started alive ends before its number can be reaped.
    */
   readonly writeTimeoutMs: number
+}
+
+/** Work handed to the heartbeat (see `Numbers.defer`). */
+export interface DeferredJob {
+  /** Names the job in the error `stop()` logs while it is still kept. */
+  readonly what: string
+  /** One attempt; `true` when done. */
+  run(): Promise<boolean>
+  /** Called by `stop()` while the job is still kept, before it is dropped: lets go of what it holds. */
+  abandon?(): Promise<void>
 }
 
 /** A point of this process's liveness: its epoch and its monotonic time (see `Numbers.lost`). */
@@ -98,7 +121,7 @@ export interface MongoNumbersOptions {
 interface NumbersDoc {
   _id: string
   seq: number
-  pending: { n: number; by: string }[]
+  pending: { n: number; by: string; t?: number }[]
 }
 
 interface ProcessDoc {
@@ -215,6 +238,43 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     }
   }
 
+  /** Takes that threw (their reply may have been lost after the update committed), as `collection\0t`. */
+  const untaken = new Map<string, { collection: string; t: number }>()
+  /** The token of the next take: with `by`, it names its in-flight entry. */
+  let takes = 0
+
+  /** Removes the in-flight entry of a take that threw; a take that never committed removes nothing. */
+  async function untake(collection: string, t: number): Promise<void> {
+    await records.updateOne({ _id: collection }, { $pull: { pending: { by, t } } }, MAJORITY)
+    untaken.delete(`${collection}\0${t}`)
+  }
+
+  /** Tries every failed cleanup of a lost take again; a failure stays in the set and is reported. */
+  async function retryUntakes(): Promise<void> {
+    for (const { collection, t } of [...untaken.values()]) {
+      await untake(collection, t).catch((e: unknown) => {
+        console.warn(`@apartx/sync: removing a lost take of "${collection}" from the numbers in flight failed again: ${e instanceof Error ? e.message : String(e)}`)
+      })
+    }
+  }
+
+  /** Repairs handed over by `defer`, run on every tick until they report done. */
+  const deferred = new Map<DeferredJob, { busy: boolean }>()
+
+  async function runDeferred(): Promise<void> {
+    for (const [job, state] of [...deferred]) {
+      if (state.busy) continue
+      state.busy = true
+      try {
+        if (await job.run()) deferred.delete(job)
+      } catch {
+        // Kept: tried again on the next tick.
+      } finally {
+        state.busy = false
+      }
+    }
+  }
+
   /** One beat at a time: a first `take` and the first tick share it, so neither counts the other's as a re-creation. */
   let beating: Promise<void> | undefined
   function beatOnce(): Promise<void> {
@@ -268,15 +328,20 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     reapedAt = monotonic()
   }
 
-  /** One beat and one reaper pass; the reaper runs even when the beat failed, and the first failure is rethrown. */
+  /**
+   * One beat, the deferred repairs and one reaper pass; the repairs and the reaper run even when the beat failed,
+   * and the first failure is rethrown. Failed releases and cleanups of lost takes are tried again first.
+   */
   async function tick(): Promise<void> {
     let failure: unknown
     await retryReleases()
+    await retryUntakes()
     try {
       await beatOnce()
     } catch (e) {
       failure = e
     }
+    await runDeferred()
     try {
       await reap()
     } catch (e) {
@@ -311,9 +376,10 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     await seeded(collection)
     // A process that has not beaten yet is unknown to the reaper: its numbers would never be reaped.
     if (!beaten) await beatOnce()
+    const t = ++takes
     const update = [
       { $set: { seq: { $add: [{ $max: [{ $ifNull: ['$seq', 0] }, Math.floor(above)] }, 1] } } },
-      { $set: { pending: { $concatArrays: [{ $ifNull: ['$pending', []] }, [{ n: '$seq', by }]] } } },
+      { $set: { pending: { $concatArrays: [{ $ifNull: ['$pending', []] }, [{ n: '$seq', by, t }]] } } },
     ]
     for (;;) {
       try {
@@ -327,6 +393,13 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       } catch (e) {
         // Two first takes of a collection race to insert the record: the loser repeats as an update.
         if ((e as { code?: number }).code === DUPLICATE_KEY) continue
+        // The update may have committed with its reply lost (a failover): nobody would ever release that number,
+        // and this live process keeps beating, so the reaper would not either. Its entry goes by its token, now
+        // or on a later tick.
+        untaken.set(`${collection}\0${t}`, { collection, t })
+        await untake(collection, t).catch((u: unknown) => {
+          console.warn(`@apartx/sync: a take of "${collection}" failed and removing it from the numbers in flight failed too, will retry: ${u instanceof Error ? u.message : String(u)}`)
+        })
         throw e
       }
     }
@@ -370,6 +443,9 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       tops.set(collection, top)
       seeds.delete(collection)
     },
+    defer(job) {
+      deferred.set(job, { busy: false })
+    },
     start() {
       if (started) return
       started = true
@@ -380,7 +456,15 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       if (timer) clearTimeout(timer)
       timer = undefined
       await running
+      const left = [...deferred.keys()]
+      deferred.clear()
+      for (const job of left) await job.abandon?.().catch(() => {})
       await retryReleases()
+      await retryUntakes()
+      if (left.length > 0) {
+        const whats = left.map((j) => j.what).join('; ')
+        console.error(`@apartx/sync: change numbers stopped with ${left.length} repair(s) of late writes not done (${whats}): those docs stay below what devices may have read past until the daily reconciliation or a new write of them`)
+      }
     },
     async ensureIndexes() {
       for (const name of [records.collectionName, processes.collectionName]) {

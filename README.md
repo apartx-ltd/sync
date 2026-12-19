@@ -412,9 +412,12 @@ causes, and signals the access values it touched. The writes go in the order of
   (no driver time limit covers all of these). So when a write's number goes, and this process may have been
   declared dead since the write's liveness check, its docs that still carry the number are stamped again under a
   fresh one and its departures logged again under it, before the number is released (for a transaction, when the
-  session ends). Such a doc is missing from a device that read past its old number until that stamp lands; if
-  this process is really dead and cannot take a number, the docs stay as they are (logged at error) until written
-  again or reconciled.
+  session ends). Such a doc is missing from a device that read past its old number until that stamp lands. A
+  repair that cannot finish at once (a take, a log entry, a stamp or a beat failed, as in a failover) is logged
+  at warn and tried again on every heartbeat while the process lives, a fresh number kept in flight meanwhile; a
+  process that stops or dies first leaves the docs as they are (`stop()` logs them at error) until written again
+  or reconciled. A take whose reply is lost after it committed leaves no number in flight: it is removed at
+  once, or on a later heartbeat.
 
 **When the re-read is skipped.** To notice that an update moved a doc to another access value or scope, an
 update reads the doc before and after the write. That is only needed when the modifier touches the access field
@@ -1276,7 +1279,9 @@ the 0.8 library stored on the device is then answered `reset` (the device loads 
   `numbers.start()` yourself. Run `ensureIndexes()` again: the indexes now lead with the change number.
 - **A custom `Numbers`** (one not made by `mongoNumbers`, which does all of it) must provide, besides `take`,
   `release`, `safe`, `start`, `stop`, `ensureIndexes` and `writeTimeoutMs`, the liveness members `epoch`,
-  `assertAlive(epoch?)`, `liveness`, `lost` and `beat`, and `register`.
+  `assertAlive(epoch?)`, `liveness`, `lost` and `beat`, `register`, and `defer(job)`: keep a `DeferredJob` and
+  call its `run()` on every heartbeat tick until it resolves `true`, and its `abandon()` on `stop()` (the write
+  hooks hand over the repair of a late write that could not finish at once).
 - **Run `backfill()` once** on every existing collection before serving, or its first loads fail with `internal`.
 - **`writeHooks` has a new contract**: `begin()` returns a ticket, `insert`, `update` and `replace` take it, and
   `leaving` logs a departure before the doc write. `updated` and `removed` only signal now (they no longer log

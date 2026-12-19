@@ -218,6 +218,78 @@ describe('mongoNumbers', () => {
     }
   })
 
+  describe('a take whose reply is lost (it committed, the driver threw)', () => {
+    /** `d` whose numbers record's `findOneAndUpdate` commits and then throws while `lost`, and `updateOne` fails while `down`. */
+    function lossy(d: Db) {
+      const state = { lost: false, down: false }
+      const handle = new Proxy(d, {
+        get(t, key) {
+          const v = Reflect.get(t, key)
+          if (key !== 'collection') return typeof v === 'function' ? v.bind(t) : v
+          return (name: string) => {
+            const c = t.collection(name)
+            if (name !== 'sync-numbers') return c
+            return new Proxy(c, {
+              get(cc, k) {
+                const f = Reflect.get(cc, k)
+                if (typeof f !== 'function') return f
+                if (k === 'findOneAndUpdate') {
+                  return async (...args: unknown[]) => {
+                    const r = await (f as any).apply(cc, args)
+                    if (!state.lost) return r
+                    state.lost = false
+                    throw Object.assign(new Error('connection reset'), { name: 'MongoNetworkError' })
+                  }
+                }
+                if (k === 'updateOne') {
+                  return (...args: unknown[]) => (state.down ? Promise.reject(new Error('step-down')) : (f as any).apply(cc, args))
+                }
+                return f.bind(cc)
+              },
+            })
+          }
+        },
+      }) as Db
+      return { handle, state }
+    }
+
+    it('its number leaves the in-flight list at once', async () => {
+      const d = db()
+      const { handle, state } = lossy(d)
+      const numbers = steppableNumbers(handle)
+      const kept = await numbers.take('c')
+      await numbers.release('c', kept)
+      state.lost = true
+      await expect(numbers.take('c')).rejects.toThrow('connection reset')
+      const rec = await d.collection<{ _id: string; seq: number; pending: unknown[] }>('sync-numbers').findOne({ _id: 'c' })
+      expect(rec?.seq).toBe(2)
+      expect(rec?.pending).toEqual([])
+      expect(await numbers.safe('c')).toBe(2)
+    })
+
+    it('when the cleanup fails too, the next tick removes it; a live number of the process stays', async () => {
+      const d = db()
+      const { handle, state } = lossy(d)
+      const numbers = steppableNumbers(handle)
+      const live = await numbers.take('c')
+      state.lost = true
+      state.down = true
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        await expect(numbers.take('c')).rejects.toThrow('connection reset')
+        expect(await numbers.safe('c')).toBe(live - 1)
+        state.down = false
+        await numbers.tick()
+        const rec = await d.collection<{ _id: string; seq: number; pending: { n: number }[] }>('sync-numbers').findOne({ _id: 'c' })
+        expect(rec?.pending.map((p) => p.n)).toEqual([live])
+        await numbers.release('c', live)
+        expect(await numbers.safe('c')).toBe(2)
+      } finally {
+        warn.mockRestore()
+      }
+    })
+  })
+
   it('take on an instance that was never started throws; after start() it gives numbers', async () => {
     const numbers = mongoNumbers(db())
     await expect(numbers.take('c')).rejects.toThrowError(
