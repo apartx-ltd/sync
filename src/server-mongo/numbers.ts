@@ -64,7 +64,8 @@ export interface Numbers {
    * Keeps `job` and runs it on every heartbeat tick, after the beat, until `run` resolves `true` (`false` or a throw
    * keeps it; one run at a time). For work this process must not abandon while it lives: `writeHooks` hands over
    * the stamping again of a late write that could not finish at once. `stop()` calls `abandon` of every job still
-   * kept, drops them and logs them (by `what`) at error.
+   * kept, drops them and logs them (by `what`) at error; a job deferred after `stop()` (and before a new `start()`)
+   * is abandoned and logged the same way at once.
    */
   defer(job: DeferredJob): void
   /** Starts the heartbeat and the reaper; idempotent. `take` throws until it is called. */
@@ -133,6 +134,8 @@ interface ProcessDoc {
 const MAJORITY = { writeConcern: { w: 'majority' as const } }
 const DUPLICATE_KEY = 11000
 const NAMESPACE_EXISTS = 48
+/** Ticks on which the entry of a lost take is pulled (see `untaken`). */
+const UNTAKE_PULLS = 3
 
 /** `Numbers` plus `tick()`: one beat and one reaper pass, without timers. For tests. */
 export interface SteppableNumbers extends Numbers {
@@ -184,6 +187,9 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
   let timer: ReturnType<typeof setTimeout> | undefined
   let running: Promise<void> | undefined
   let started = false
+  /** `stop()` ran and no `start()` since: a repair deferred now is never run. */
+  let stopped = false
+  const writeTimeoutMs = Math.max(1, Math.floor(deadAfterMs / 4))
   /** Grows with each `start()`: a tick of an earlier start never schedules the next one. */
   let generation = 0
   /** For each other process: its last seen `beat` and our monotonic time at which that value first showed up. */
@@ -238,18 +244,24 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     }
   }
 
-  /** Takes that threw (their reply may have been lost after the update committed), as `collection\0t`. */
-  const untaken = new Map<string, { collection: string; t: number }>()
+  /**
+   * Takes that threw (their reply may have been lost after the update committed), as `collection\0t`, with the
+   * cleanups that succeeded so far: each is pulled on UNTAKE_PULLS ticks, so a take the server was still running
+   * when the first cleanup came (its `maxTimeMS` bounds that) is removed too.
+   */
+  const untaken = new Map<string, { collection: string; t: number; pulled: number }>()
   /** The token of the next take: with `by`, it names its in-flight entry. */
   let takes = 0
 
   /** Removes the in-flight entry of a take that threw; a take that never committed removes nothing. */
   async function untake(collection: string, t: number): Promise<void> {
     await records.updateOne({ _id: collection }, { $pull: { pending: { by, t } } }, MAJORITY)
-    untaken.delete(`${collection}\0${t}`)
+    const key = `${collection}\0${t}`
+    const entry = untaken.get(key)
+    if (entry && ++entry.pulled >= UNTAKE_PULLS) untaken.delete(key)
   }
 
-  /** Tries every failed cleanup of a lost take again; a failure stays in the set and is reported. */
+  /** Cleans every lost take again (see `untaken`); a failure is reported. */
   async function retryUntakes(): Promise<void> {
     for (const { collection, t } of [...untaken.values()]) {
       await untake(collection, t).catch((e: unknown) => {
@@ -383,9 +395,11 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     ]
     for (;;) {
       try {
+        // Bounded, so a take whose reply was lost cannot still be running once its entry was pulled a few times.
         const doc = await records.findOneAndUpdate({ _id: collection }, update, {
           upsert: true,
           returnDocument: 'after',
+          maxTimeMS: writeTimeoutMs,
           ...MAJORITY,
         })
         if (!doc) throw new SyncError('retry', `no number record for "${collection}"`)
@@ -396,7 +410,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
         // The update may have committed with its reply lost (a failover): nobody would ever release that number,
         // and this live process keeps beating, so the reaper would not either. Its entry goes by its token, now
         // or on a later tick.
-        untaken.set(`${collection}\0${t}`, { collection, t })
+        untaken.set(`${collection}\0${t}`, { collection, t, pulled: 0 })
         await untake(collection, t).catch((u: unknown) => {
           console.warn(`@apartx/sync: a take of "${collection}" failed and removing it from the numbers in flight failed too, will retry: ${u instanceof Error ? u.message : String(u)}`)
         })
@@ -406,7 +420,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
   }
 
   return {
-    writeTimeoutMs: Math.max(1, Math.floor(deadAfterMs / 4)),
+    writeTimeoutMs,
     take,
     async release(collection, n) {
       try {
@@ -444,15 +458,23 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       seeds.delete(collection)
     },
     defer(job) {
+      if (stopped) {
+        // No tick will run it: the write finished during the shutdown.
+        void job.abandon?.().catch(() => {})
+        console.error(`@apartx/sync: a repair of a late write came after change numbers stopped (${job.what}): those docs stay below what devices may have read past until the daily reconciliation or a new write of them`)
+        return
+      }
       deferred.set(job, { busy: false })
     },
     start() {
       if (started) return
       started = true
+      stopped = false
       background(++generation)
     },
     async stop() {
       started = false
+      stopped = true
       if (timer) clearTimeout(timer)
       timer = undefined
       await running

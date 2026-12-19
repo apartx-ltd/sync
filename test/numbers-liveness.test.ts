@@ -350,6 +350,58 @@ describe('liveness of a writer that was reaped and resumed', () => {
       expect(log.warn).toHaveBeenCalledTimes(1)
     })
 
+    /** The late write, its repair's stamps failing before they land until `stamps.ok`. */
+    async function stampsFailing() {
+      const stamps = { failing: false, ok: false }
+      const late = await lateWrite({
+        tick: true,
+        collection: (c) =>
+          intercepted(c, {
+            async updateMany(_, call) {
+              if (!stamps.failing || stamps.ok) return call()
+              throw network('connection reset')
+            },
+          }),
+        after: () => (stamps.failing = true),
+      })
+      return { ...late, stamps }
+    }
+
+    it('a queued repair keeps its oldest number in flight: a write that finished between two failed attempts is not read past', async () => {
+      const { s, old, read, stamps } = await stampsFailing()
+      const [first] = (await s.record())!.pending
+      // Another write finishes while the repair waits.
+      await tracked(s.target()).insertOne({ _id: 'b', owner: 'u1', scope: 's1' })
+      const m = (await s.doc('b'))!._n
+      expect(m).toBeGreaterThan(first.n)
+      await s.writer.tick() // the attempt takes a number past m, and its stamp fails again
+      expect((await s.record())!.pending.map((p) => p.n)).toEqual([first.n])
+      expect(await safeOf(s.reaper)).toBeLessThan(m)
+      stamps.ok = true
+      await s.writer.tick()
+      await repaired(s, old, read)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+
+    it('a repair that keeps failing stops holding the feed after a bounded number of attempts, and goes on', async () => {
+      const { s, old, read, stamps } = await stampsFailing()
+      for (let i = 1; i < 12; i++) await s.writer.tick()
+      expect((await s.record())!.pending).toHaveLength(1)
+      expect(log.error).not.toHaveBeenCalled()
+      await s.writer.tick()
+      expect((await s.record())!.pending).toEqual([])
+      expect(log.error).toHaveBeenCalledTimes(1)
+      expect(String(log.error.mock.calls[0][0])).toMatch(/no longer waits/)
+      expect((await s.doc('a'))!._n).toBe(old)
+      // Still tried on every tick, without holding: done once a stamp lands.
+      await s.writer.tick()
+      expect((await s.record())!.pending).toEqual([])
+      stamps.ok = true
+      await s.writer.tick()
+      await repaired(s, old, read)
+      expect(log.error).toHaveBeenCalledTimes(1)
+    })
+
     it('stop() with a repair still queued logs one error, and leaves no number in flight', async () => {
       let down = false
       const { s, old } = await lateWrite({

@@ -414,7 +414,8 @@ causes, and signals the access values it touched. The writes go in the order of
   fresh one and its departures logged again under it, before the number is released (for a transaction, when the
   session ends). Such a doc is missing from a device that read past its old number until that stamp lands. A
   repair that cannot finish at once (a take, a log entry, a stamp or a beat failed, as in a failover) is logged
-  at warn and tried again on every heartbeat while the process lives, a fresh number kept in flight meanwhile; a
+  at warn and tried again on every heartbeat while the process lives, its oldest fresh number kept in flight
+  meanwhile (for at most 12 attempts, then logged at error: a repair that keeps failing must not freeze the feed); a
   process that stops or dies first leaves the docs as they are (`stop()` logs them at error) until written again
   or reconciled. A take whose reply is lost after it committed leaves no number in flight: it is removed at
   once, or on a later heartbeat.

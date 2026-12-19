@@ -10,6 +10,15 @@ import type { TrackedTarget } from './tracked'
 const REPAIRS = 5
 
 /**
+ * Attempts of a queued repair (one per heartbeat) during which it keeps numbers in flight; after them the collection's
+ * feed no longer waits for it.
+ */
+const HOLD_ATTEMPTS = 12
+
+/** The most numbers a repair's stamp matches the docs by (see `Repair.olds`). */
+const OLDS = 32
+
+/**
  * The change number of one write, taken from the collection's numbers by `WriteHooks.begin`. It stays in flight
  * (readers do not move past it) until `release`, which must run whatever happens: call it in `finally`.
  */
@@ -165,68 +174,113 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
   /**
-   * The docs of a late write to stamp again: their `_id`s, the numbers they may carry from it (the late one, and
-   * each fresh one a stamp was sent under), and its departures.
+   * The docs of a late write to stamp again: the number it landed under, the numbers they may carry from it (`olds`:
+   * the late one, then each fresh one whose stamp failed after it was sent, its reply lost and the stamp landed),
+   * their `_id`s and its departures.
    */
-  type Repair = { olds: number[]; ids: unknown[]; entries: Entry[] }
+  type Repair = { late: number; olds: number[]; ids: unknown[]; entries: Entry[] }
 
   /**
-   * One attempt at a repair: a fresh number (pushed to `taken`, for the caller to release), this process alive under
-   * it, the departures logged again under it, and the docs still carrying one of `olds` stamped with it. Returns the
-   * fresh number with `checked` set before the stamp: whether that stamp itself may have landed late. Throws as its
-   * steps do; once the stamp was sent the fresh number is in `olds` too (its reply may be lost, the stamp landed).
-   * Any fresh number is above every safe mark read before it was taken, so devices that read past the late one
-   * get the docs once a stamp lands.
+   * One attempt at a repair: a fresh number (pushed to `fresh`, for the caller to hold or release), this process
+   * alive under it, the departures logged again under it, and the docs still carrying one of `olds` stamped with it.
+   * Returns the fresh number with `checked` set before the stamp: whether that stamp itself may have landed late.
+   * Throws as its steps do. Any fresh number is above every safe mark read before it was taken, so devices that read
+   * past the late one get the docs once a stamp lands.
    */
-  const restamp = async (r: Repair, taken: number[]): Promise<Held> => {
+  const restamp = async (r: Repair, fresh: Held[]): Promise<Held> => {
     const next = await takeHeld()
-    taken.push(next.n)
+    fresh.push(next)
     // Alive before logging, so an attempt that retries leaves no departure under the number it abandons; again
     // after, since the log's own write may outlast the liveness window.
     numbers.assertAlive(next.epoch)
     if (removals && r.entries.length > 0) await removals.record(name, r.entries, { n: next.n })
     numbers.assertAlive(next.epoch)
     next.checked = numbers.liveness()
-    if (r.ids.length > 0) {
-      // Only docs still carrying a number of this write: one a newer write changed meanwhile carries a higher one.
-      const filter = { _id: { $in: r.ids }, [numberField]: { $in: [...r.olds] } }
-      r.olds.push(next.n)
+    if (r.ids.length === 0) return next
+    // Only docs still carrying a number of this write: one a newer write changed meanwhile carries a higher one.
+    const filter = { _id: { $in: r.ids }, [numberField]: { $in: [...new Set(r.olds)] } }
+    try {
       await collection.updateMany(filter, { $set: { [numberField]: next.n } }, { maxTimeMS: numbers.writeTimeoutMs })
+    } catch (e) {
+      // The stamp may have landed with its reply lost: its number may be on the docs too. Kept: the late number and
+      // the latest OLDS - 1 (a doc carries the number of the last stamp that landed; an older one stays on it only
+      // if every later stamp failed before reaching it).
+      r.olds.push(next.n)
+      if (r.olds.length > OLDS) r.olds.splice(1, r.olds.length - OLDS)
+      throw e
     }
+    // Landed: every matched doc now carries this number.
+    r.olds = [next.n]
     return next
+  }
+
+  /** Whether a number taken under `epoch` may have been reaped by now: this process is not alive enough under it. */
+  const mayBeGone = (epoch: number) => {
+    try {
+      numbers.assertAlive(epoch)
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * Moves into `holds` the fresh numbers worth keeping in flight while a repair waits, and returns the others, to
+   * release. The oldest is kept: a newer one would let readers pass writes that finished between the two. A later
+   * one joins only when the last kept may have been reaped (this process was not alive enough under its epoch) and
+   * it was taken under another epoch.
+   */
+  const keepHolds = (holds: Held[], fresh: Held[]): Held[] => {
+    const rest: Held[] = []
+    for (const f of fresh) {
+      const last = holds.at(-1)
+      if (!last || (f.epoch !== last.epoch && mayBeGone(last.epoch))) holds.push(f)
+      else rest.push(f)
+    }
+    return rest
   }
 
   /**
    * Hands a repair that could not finish over to the numbers' heartbeat: an attempt on every tick while this
-   * process lives, until a stamp lands in time. `hold`, a fresh number taken after the late write landed, stays in
-   * flight meanwhile (then the latest one an attempt took, in its place): a device cannot read past a write that
-   * finished after the late one while it waits. It goes when the repair is done, or at the numbers' `stop()`.
+   * process lives, until a stamp lands in time. `holds`, fresh numbers taken after the late write landed (see
+   * `keepHolds`), stay in flight meanwhile: a device cannot read past a write that finished after the late one while
+   * it waits. When no fresh number could be taken before the hand-over (its first take failed), nothing is held
+   * until an attempt takes one. The holds go when the repair is done, at the numbers' `stop()`, or after
+   * HOLD_ATTEMPTS attempts (a repair that keeps failing, e.g. on a validator, must not freeze the collection's
+   * feed): then logged at error, and the attempts go on without holding.
    */
-  const queue = (r: Repair, why: string, hold: number | undefined) => {
-    const what = `${name}: the docs ${r.ids.map(String).join(', ') || '(none)'} written under number ${r.olds[0]}`
+  const queue = (r: Repair, why: string, holds: Held[]) => {
+    const what = `${name}: the docs ${r.ids.map(String).join(', ') || '(none)'} written under number ${r.late}`
     console.warn(`@apartx/sync: ${what} may have landed after this process could be declared dead, and stamping them again did not finish (${why}); it is tried again on every heartbeat while this process lives`)
-    let held = hold
+    let attempts = 0
+    let holding = true
     numbers.defer({
       what,
       async run() {
-        const taken: number[] = []
+        const fresh: Held[] = []
         let done = false
+        let failure: unknown
         try {
-          const next = await restamp(r, taken)
+          const next = await restamp(r, fresh)
           done = !numbers.lost(next.checked!)
           return done
+        } catch (e) {
+          failure = e
+          throw e
         } finally {
-          const keep = done ? undefined : taken.pop()
-          if ((done || keep !== undefined) && held !== undefined) taken.push(held)
-          if (done || keep !== undefined) held = keep
-          for (const n of taken) await numbers.release(name, n)
+          attempts++
+          let drop = fresh
+          if (done) drop = [...fresh, ...holds.splice(0)]
+          else if (holding && attempts >= HOLD_ATTEMPTS) {
+            holding = false
+            drop = [...fresh, ...holds.splice(0)]
+            console.error(`@apartx/sync: ${what}: stamping them again failed ${attempts} times (last: ${failure === undefined ? 'it kept landing late' : message(failure)}); the feed of "${name}" no longer waits for it, devices may pass them until a stamp lands`)
+          } else if (holding) drop = keepHolds(holds, fresh)
+          for (const x of drop) await numbers.release(name, x.n)
         }
       },
       async abandon() {
-        if (held === undefined) return
-        const n = held
-        held = undefined
-        await numbers.release(name, n)
+        for (const x of holds.splice(0)) await numbers.release(name, x.n)
       },
     })
   }
@@ -239,18 +293,19 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
    * returned right after a pause, before the next heartbeat tick) waits for a beat before the next round. A stamp
    * that lands late again is repaired the same way. After REPAIRS rounds, or at once on any other failure (a take,
    * a log entry, a stamp or a beat that failed), the repair goes to the numbers' heartbeat (`Numbers.defer`), which
-   * tries it again on every tick while this process lives, the latest fresh number kept in flight meanwhile (see
-   * `queue`). Never throws.
+   * tries it again on every tick while this process lives, the oldest fresh number kept in flight meanwhile (see
+   * `keepHolds`, `queue`). Never throws.
    */
   const settle = async (h: Held): Promise<void> => {
-    const taken = [h.n]
+    const fresh: Held[] = []
+    const holds: Held[] = []
     try {
       if (!h.checked || !numbers.lost(h.checked)) return
-      const r: Repair = { olds: [h.n], ids: [...h.ids.values()], entries: [...h.entries] }
+      const r: Repair = { late: h.n, olds: [h.n], ids: [...h.ids.values()], entries: [...h.entries] }
       let why = 'it kept landing late'
       for (let round = 0; round < REPAIRS; round++) {
         try {
-          const next = await restamp(r, taken)
+          const next = await restamp(r, fresh)
           if (!numbers.lost(next.checked!)) return
           why = 'it kept landing late'
           continue
@@ -266,18 +321,15 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
           break
         }
       }
-      // The latest fresh number stays in flight while the repair waits (see `queue`).
-      const hold = taken.length > 1 ? taken.pop() : undefined
-      try {
-        queue(r, why, hold)
-      } catch (e) {
-        if (hold !== undefined) taken.push(hold)
-        throw e
-      }
+      // Fresh numbers stay in flight while the repair waits (see `keepHolds`, `queue`).
+      const kept: Held[] = []
+      keepHolds(kept, fresh)
+      queue(r, why, kept)
+      holds.push(...kept)
     } catch (e) {
       console.error(`@apartx/sync: ${name}: the repair of a late write under number ${h.n} failed: ${message(e)}`)
     } finally {
-      for (const n of taken) await numbers.release(name, n)
+      for (const x of [h, ...fresh]) if (!holds.includes(x)) await numbers.release(name, x.n)
     }
   }
 

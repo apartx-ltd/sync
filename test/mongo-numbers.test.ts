@@ -290,6 +290,62 @@ describe('mongoNumbers', () => {
     })
   })
 
+  it('a take whose update commits after its first cleanup ran is removed on a later tick', async () => {
+    const d = db()
+    let commit: (() => Promise<unknown>) | undefined
+    let late = false
+    const handle = new Proxy(d, {
+      get(t, key) {
+        const v = Reflect.get(t, key)
+        if (key !== 'collection') return typeof v === 'function' ? v.bind(t) : v
+        return (name: string) => {
+          const c = t.collection(name)
+          if (name !== 'sync-numbers') return c
+          return new Proxy(c, {
+            get(cc, k) {
+              const f = Reflect.get(cc, k)
+              if (typeof f !== 'function') return f
+              if (k !== 'findOneAndUpdate') return f.bind(cc)
+              return async (...args: unknown[]) => {
+                if (!late) return (f as any).apply(cc, args)
+                late = false
+                // The server still runs it: it commits after the driver gave up.
+                commit = () => (f as any).apply(cc, args)
+                throw Object.assign(new Error('socket timeout'), { name: 'MongoNetworkError' })
+              }
+            },
+          })
+        }
+      },
+    }) as Db
+    const numbers = steppableNumbers(handle)
+    expect(await numbers.take('c')).toBe(1)
+    await numbers.release('c', 1)
+    late = true
+    await expect(numbers.take('c')).rejects.toThrow('socket timeout')
+    await commit!()
+    expect(await numbers.safe('c')).toBe(1)
+    await numbers.tick()
+    expect(await numbers.safe('c')).toBe(2)
+  })
+
+  it('a repair deferred after stop() is abandoned and logged at once, never run', async () => {
+    const numbers = steppableNumbers(db())
+    await numbers.stop()
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const job = { what: 'notes: the docs a', run: vi.fn(async () => true), abandon: vi.fn(async () => {}) }
+      numbers.defer(job)
+      expect(job.abandon).toHaveBeenCalledTimes(1)
+      expect(error).toHaveBeenCalledTimes(1)
+      expect(String(error.mock.calls[0][0])).toMatch(/notes: the docs a.*reconciliation/)
+      await numbers.tick()
+      expect(job.run).not.toHaveBeenCalled()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
   it('take on an instance that was never started throws; after start() it gives numbers', async () => {
     const numbers = mongoNumbers(db())
     await expect(numbers.take('c')).rejects.toThrowError(
