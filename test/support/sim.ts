@@ -85,8 +85,8 @@ export type SimOptions = {
     | 'skip-guest-pull'
     | 'leak-removals'
     | 'skip-move-read'
-  /** MongoDB: the mix of the gated writes (`SimProfile`); unset fields keep their defaults. */
-  profile?: Partial<SimProfile>
+  /** MongoDB: the mix of the gated writes (`SimProfile`); unset fields, and gate points of `park`, keep their defaults. */
+  profile?: Partial<Omit<SimProfile, 'park'>> & { park?: Partial<SimProfile['park']> }
   /**
    * MongoDB: parts of the write path and of the device store replaced for one run, to prove a broken variant is
    * caught. Each factory gets the real part (per process for the numbers, removals and collection) and returns
@@ -101,12 +101,18 @@ export type SimOptions = {
   }
 }
 
-/** Where a gated call can park: after a number is taken or a departure recorded, before a doc write or a release, before a stream is read. */
-export type GatePoint = 'take' | 'record' | 'write' | 'release' | 'pull'
+/**
+ * Where a gated call can park: after a number is taken or a departure recorded, before a doc write, a release or
+ * a writer's own beat (the repair of a late write), before a stream is read.
+ */
+export type GatePoint = 'take' | 'record' | 'write' | 'release' | 'beat' | 'pull'
 
 /** MongoDB: how the gated writes are mixed into a run. */
 export type SimProfile = {
-  /** The chance that a call parks at each gate point. */
+  /**
+   * The chance that a call parks at each gate point. `beat` parks a resumed writer too (its other gates pass so
+   * that it runs to its end in the resume step): the process may stall again, or die, in the middle of a repair.
+   */
   park: Record<GatePoint, number>
   /** Step weights: a push, a new server write, opening a parked call, a process crash, the reaper's clock moving. */
   push: number
@@ -127,7 +133,7 @@ export type SimProfile = {
 }
 
 const DEFAULT_PROFILE: SimProfile = {
-  park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, pull: 0.15 },
+  park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, beat: 0.5, pull: 0.15 },
   push: 10,
   serverWrites: 8,
   chase: 0,
@@ -816,6 +822,8 @@ class Simulation {
   gateRand: () => number
   /** Draws the order a stalled process resumes in, apart from the main stream (it keeps the seeds' runs as they were). */
   resumeRand: () => number
+  /** Draws whether a writer's own beat parks, apart from `gateRand` (it keeps the seeds' runs as they were). */
+  beatRand: () => number
   /** Off: no call parks (setup, quiescence). */
   gatesOn = true
   /** Calls parked at a gate, oldest first. */
@@ -851,6 +859,7 @@ class Simulation {
     this.writeRand = mulberry32(o.seed ^ 0x2545f491)
     this.gateRand = mulberry32(o.seed ^ 0x7f4a7c15)
     this.resumeRand = mulberry32(o.seed ^ 0x1b873593)
+    this.beatRand = mulberry32(o.seed ^ 0x85ebca6b)
     this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     this.view = {
       db: null as unknown as Db,
@@ -910,7 +919,10 @@ class Simulation {
     return proc
   }
 
-  /** `take` parks after the number is taken; `release` before the number goes (a dead process never releases). */
+  /**
+   * `take` parks after the number is taken; `release` before the number goes (a dead process never releases);
+   * `beat` (a writer's own, repairing a late write) before it is sent, and fails if the process died meanwhile.
+   */
   gatedNumbers(proc: Proc, inner: Numbers): Numbers {
     return {
       writeTimeoutMs: inner.writeTimeoutMs,
@@ -923,7 +935,8 @@ class Simulation {
       liveness: () => inner.liveness(),
       lost: (mark) => inner.lost(mark),
       beat: async () => {
-        if (proc.dead) throw new Crashed()
+        this.count('repairBeat')
+        await this.gate('beat', proc)
         await inner.beat()
       },
       register: (collection, top) => inner.register(collection, top),
@@ -990,16 +1003,18 @@ class Simulation {
 
   /**
    * A gate inside the current task: with the profile's chance it parks until a step opens it (`openPark`) or its
-   * process dies (`Crashed`). Outside a task, or with the gates off, it passes.
+   * process dies (`Crashed`). Outside a task, or with the gates off, it passes; in a steady task too, but for
+   * `beat` (see `SimProfile.park`).
    */
   async gate(point: GatePoint, proc: Proc | null): Promise<void> {
     if (proc?.dead) throw new Crashed()
     const task = tasks.getStore()
-    if (!task || !this.gatesOn || task.steady) return
-    if (this.gateRand() >= this.profile.park[point]) return
+    if (!task || !this.gatesOn || (task.steady && point !== 'beat')) return
+    if ((point === 'beat' ? this.beatRand() : this.gateRand()) >= this.profile.park[point]) return
     await new Promise<void>((open, fail) => {
       this.parks.push({ task, point, stamp: ++this.stamp, step: this.stepIndex, open, fail })
       if (point === 'pull') this.count('pullParked')
+      if (point === 'beat') this.count('beatParked')
       if (task.kind === 'handler') this.count('handlerParked')
       const wake = task.wake
       task.wake = null

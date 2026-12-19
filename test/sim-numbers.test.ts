@@ -212,6 +212,22 @@ const variants: Variant[] = [
     profile: { stall: 3 },
   },
   {
+    // The repair of a late write does not beat before its next round: a writer resumed before its heartbeat finds
+    // itself not alive enough round after round, gives up, and leaves its docs under the reaped number, below what
+    // devices read past.
+    name: 'the repair retries without beating',
+    seed: 26,
+    expect: / I3m /,
+    make: () => ({
+      numbers: (real: Numbers): Numbers => ({
+        ...real,
+        beat: async () => {},
+      }),
+    }),
+    // The repair's beat never parks: parked, it lets the process's heartbeat tick run first, which beats for it.
+    profile: { stall: 3, park: { ...contention!.park, beat: 0 } },
+  },
+  {
     // Applying a response, the store reads no stored row: every delivered doc replaces the row, older or not.
     name: 'the device applies a doc without comparing numbers',
     seed: 25,
@@ -268,7 +284,11 @@ describe('numbered writes in the simulator', () => {
 
   it('coverage floors of the stalling runs', (ctx) => {
     if (stallRuns < seeds) ctx.skip()
-    for (const key of ['stalled', 'resumed', 'resumedWritersFirst', 'restamped']) expect(stalls[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
+    const floors = ['stalled', 'resumed', 'resumedWritersFirst', 'restamped']
+    // A repair's own beat parked (the process may stall again or die in the middle of a repair): too rare for the
+    // few default seeds.
+    if (scale > 0) floors.push('repairBeat', 'beatParked')
+    for (const key of floors) expect(stalls[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 
   it('coverage floors across the seeds', (ctx) => {
