@@ -78,8 +78,10 @@ describe('sync simulator on MongoDB', () => {
     if (faultyRuns < faultySeeds) ctx.skip() // a filtered run: the floors do not apply
     const floors = ['repeatAfterLostResponse', 'handlerCrashes', 'streamReset', 'serverReset', 'snapshotPage', 'rawWrite', 'removalDelivered', 'finishGated', 'busyPull', 'skewedHandler', 'hookedWrite', 'tabCrash', 'guestPull', 'mergedChunks', 'narrowedRemoval', 'mixedKinds', 'bulkRemove', 'replaceWrite', 'upsertWrite', 'findAndUpdateWrite', 'bulkWrite', 'skippedRead', 'lateWrite', 'pullParked', 'handlerParked']
     // A drain capped by an earlier volatile read needs a pull above the safe mark: a write parked between its doc
-    // write and its release while a pull runs. Too rare for the few default seeds.
-    if (scale > 0) floors.push('ackCapped', 'writerCrash', 'reaped')
+    // write and its release while a pull runs. Too rare for the few default seeds, and for CI's 50 (no seed in 1..50
+    // meets it here): the full run's 200 does. The numbers sim pins the case at any scale.
+    if (scale > 0) floors.push('writerCrash', 'reaped')
+    if (scale >= 200) floors.push('ackCapped')
     for (const key of floors) expect(totals[key] ?? 0, `coverage of ${key}`).toBeGreaterThan(0)
   })
 })
