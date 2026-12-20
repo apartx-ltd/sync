@@ -20,7 +20,7 @@ import { createSyncServer, memoryJournal, type Journal, type MutationHandler, ty
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
-import { steppableNumbers, type Numbers, type SteppableNumbers } from '../../src/server-mongo/numbers'
+import { steppableNumbers, type Liveness, type Numbers, type SteppableNumbers } from '../../src/server-mongo/numbers'
 import type { TrackedTarget } from '../../src/server-mongo/tracked'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
@@ -564,14 +564,14 @@ function mongoBackend(
             const before = await coll.findOne(byId(_id), { projection: hooks.projection })
             if (!before) {
               const stamped = hooks.insert(doc, ticket)
-              ticket.assertAlive()
+              ticket.assertAlive([_id])
               await coll.insertOne(stamped as StoredNote)
               hooks.inserted(stamped)
               return
             }
             await ticket.ahead([before as Note])
             if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
-            ticket.assertAlive()
+            ticket.assertAlive([_id])
             const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
               projection: hooks.projection,
               returnDocument: 'after',
@@ -640,7 +640,7 @@ function mongoBackend(
             if (!before) return
             await ticket.ahead([before as Note])
             await hooks.leaving([before as Note], ticket)
-            ticket.assertAlive()
+            ticket.assertAlive([id])
             if ((await coll.deleteOne({ ...byId(id), ...hooks.unchanged(before as Note) })).deletedCount === 0) continue
             hooks.removed([before as Note])
             return
@@ -684,6 +684,10 @@ type Task = {
   /** The change number its writer holds now, and the one its last doc write landed under. */
   n?: number
   landedN?: number
+  /** The history position of its first landing. */
+  firstLanding?: number
+  /** The numbers it took since a repair of its late write started (round), with the liveness at each take. */
+  repairTakes?: { n: number; live: Liveness }[]
   /** The docs it writes: a server write's target, a handler's mutation's docs. No server write lands on a handler's docs while it runs. */
   ids: string[]
   /** A server bulk removal: its docs are found as it goes. */
@@ -873,6 +877,12 @@ class Simulation {
   handlerTasks = new Set<Task>()
   /** The highest number a doc write landed under, for `lateWrite`. */
   maxLanded = 0
+  /**
+   * Queued repairs of late writes (`Numbers.defer`). `h`: the last fresh number the repair took in its last round
+   * before it was queued (none: every take failed); `from`..`to`: the history positions of the landing and
+   * of the repair done (open while queued); `checking`: whether H still holds it (see `checkHolds`).
+   */
+  repairs: { proc: Proc; ids: string[]; h?: number; from: number; to: number; attempts: number; checking: boolean }[] = []
   /** S1: the highest `_n` each server doc had. */
   serverN = new Map<string, number>()
   /** A failure inside a task that is no broken invariant, thrown by the next `checkStep`. */
@@ -1012,7 +1022,13 @@ class Simulation {
       },
       epoch: () => inner.epoch(),
       liveness: () => inner.liveness(),
-      lost: (mark) => inner.lost(mark),
+      lost: (mark) => {
+        const lost = inner.lost(mark)
+        // A repair starts (or goes another round): the writer's takes from here are its fresh numbers.
+        const task = tasks.getStore()
+        if (lost && task && !deferredRuns.getStore()) task.repairTakes = []
+        return lost
+      },
       beat: async () => {
         this.count('repairBeat')
         await this.gate('beat', proc)
@@ -1022,12 +1038,37 @@ class Simulation {
       register: (collection, top) => inner.register(collection, top),
       defer: (job) => {
         this.count('repairQueued')
+        // The docs of the late write, as its task found them (a bulk removal's as it went).
+        const task = tasks.getStore()
+        const last = task?.repairTakes?.at(-1)
+        // A number taken before this process may have been declared dead may be reaped already (the documented limit).
+        const checking = !!last && !inner.lost(last.live) && !proc.dead
+        const repair = { proc, ids: task?.ids ?? [], h: last?.n, from: task?.firstLanding ?? this.order, to: Infinity, attempts: 0, checking }
+        this.repairs.push(repair)
+        // Handed over by a writer its process's crash woke: it dies with it (see `crashProc`).
+        if (proc.dead) {
+          for (const id of repair.ids) this.rawIds.add(id)
+          this.count('repairDiedWithProcess')
+        }
+        if (task) task.repairTakes = undefined
         inner.defer({
           what: job.what,
-          abandon: () => job.abandon?.() ?? Promise.resolve(),
+          // Only a substitute abandons a job before the run ends: the repair is dropped, its docs left as they are.
+          abandon: () => {
+            if (repair.to === Infinity) repair.to = this.order
+            repair.checking = false
+            return job.abandon?.() ?? Promise.resolve()
+          },
           run: async () => {
+            repair.attempts++
             const done = await deferredRuns.run(true, () => job.run())
-            if (done) this.count('repairDeferredDone')
+            // The library's bound (HOLD_ATTEMPTS in write-hooks.ts): after it the repair holds no number.
+            if (repair.attempts >= 12) repair.checking = false
+            if (done) {
+              this.count('repairDeferredDone')
+              repair.to = this.order
+              repair.checking = false
+            }
             return done
           },
         })
@@ -1042,6 +1083,7 @@ class Simulation {
         const n = await inner.take(collection, o)
         const task = tasks.getStore()
         if (task) task.n = n
+        if (task?.repairTakes && !deferredRuns.getStore()) task.repairTakes.push({ n, live: inner.liveness() })
         await this.gate('take', proc)
         return n
       },
@@ -1203,6 +1245,7 @@ class Simulation {
       if (task.n < this.maxLanded) this.count('lateWrite')
       this.maxLanded = Math.max(this.maxLanded, task.n)
       task.landedN = task.n
+      task.firstLanding ??= this.order
     }
     if (task.kind === 'handler' && !task.slotted) {
       task.slotted = true
@@ -1296,6 +1339,13 @@ class Simulation {
     const held = new Set(victims.map((p) => p.task.n).filter((n) => n !== undefined))
     const record = await this.db!.collection<{ _id: string; pending?: { n: number; by: string }[] }>('sync-numbers').findOne({ _id: 'notes' })
     proc.by = record?.pending?.find((p) => held.has(p.n))?.by
+    // A queued repair dies with its process (the documented limit): its late docs wait for reconciliation.
+    for (const r of this.repairs) {
+      if (r.proc !== proc || r.to !== Infinity) continue
+      for (const id of r.ids) this.rawIds.add(id)
+      r.checking = false
+      this.count('repairDiedWithProcess')
+    }
     for (const p of victims) {
       this.parks.splice(this.parks.indexOf(p), 1)
       const ready = this.untilParked(p.task)
@@ -1975,6 +2025,7 @@ class Simulation {
     if (this.pendingError) throw this.pendingError
     const server = await this.serverDocs()
     if (this.mongo) this.checkS1(server)
+    if (this.mongo) await this.checkHolds()
     for (const client of this.clients) {
       const before = client.last
       const s = await this.snapshot(client)
@@ -2199,13 +2250,33 @@ class Simulation {
    * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
    * are skipped.
    */
+  /**
+   * H: while a late write's repair is queued, the safe mark stays below the last number its writer took after the
+   * doc landed: no reader passes a write that began after the landing before the repair lands. Not past the
+   * library's bound on attempts, nor once the process stalled (the reaper takes its numbers) or died.
+   */
+  async checkHolds(): Promise<void> {
+    const active = this.repairs.filter((r) => r.checking)
+    if (active.length === 0) return
+    const record = await this.db!.collection<{ _id: string; seq: number; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' })
+    if (!record) return
+    const pending = (record.pending ?? []).map((p) => p.n)
+    const mark = pending.length > 0 ? Math.min(...pending) - 1 : record.seq
+    for (const r of active) {
+      if (mark >= r.h!) throw new Violation(`H a repair of ${r.ids.join(',')} is queued (attempts ${r.attempts}), but the safe mark ${mark} passed its number ${r.h}`)
+    }
+  }
+
   checkI3m(client: Client, s: Snapshot): void {
     const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
-    const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id)
     for (const r of s.streams) {
       if (!r.acked || r.sweepPending || r.dirty || r.collection !== 'notes') continue
       const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
       if (!finish) continue // I3 already failed
+      // A late doc under a queued repair: readers may already be past its number, and writers that held numbers
+      // below the repair's finish after it; it reaches them once the repair lands (H checks what the hold keeps).
+      const repairing = new Set(this.repairs.filter((q) => q.from <= finish.order && finish.order < q.to).flatMap((q) => q.ids))
+      const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id) || repairing.has(id)
       const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
       for (const [id, versions] of this.history) {
         if (skip(id)) continue
@@ -2794,6 +2865,8 @@ class Simulation {
     const held = this.parks.filter((q) => q.task.proc === proc)
     this.note(`process p${proc.id} stalls (${held.map((p) => `${p.task.label} at ${p.point}`).join(', ')})`)
     this.count('stalled')
+    // Its numbers, a queued repair's hold included, are reaped: H no longer holds them (the documented limit).
+    for (const r of this.repairs) if (r.proc === proc) r.checking = false
     await this.reap(DEAD_AFTER + 2 * HEARTBEAT)
   }
 

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { DBCore, DBCoreGetManyRequest, Middleware } from 'dexie'
 import type { Collection, Document } from 'mongodb'
 import { describe, expect, it } from 'vitest'
@@ -34,10 +35,9 @@ const base = { clients: 3, tabsPerClient: 2, backend: 'mongo' as const, mongo: f
 const failover: SimOptions['profile'] = { stall: 8, lostTake: 0.05, repairFault: 0.6, deferredFault: 0.35, park: { ...contention!.park, beat: 0 } }
 
 /**
- * For the variants of a queued repair's hold: every in-process repair fails at its stamp (so it hands over holding a
- * number), queued attempts fail often, few releases park (they would keep the safe mark back anyway), and no process
- * crashes (a repair that dies with its process is the documented limit, not what these variants break). The fixed
- * library passes seeds 1–100 with it.
+ * For the variants of a queued repair's hold (invariant H): every in-process repair fails at its stamp (so it hands
+ * over holding a number), queued attempts fail often, few releases park (they would keep the safe mark back anyway),
+ * and no process crashes (a repair that dies with its process is the documented limit).
  */
 const holdProfile: SimOptions['profile'] = {
   ...failover,
@@ -251,12 +251,21 @@ const variants: Variant[] = [
     profile: { stall: 3, repairFault: 1, park: { ...contention!.park, beat: 0 } },
   },
   {
-    // fb56554 before review: a queued repair keeps no number in flight while it waits. Readers pass writes that
-    // finished after the late one landed, and devices ack them without its docs.
+    // A queued repair keeps no number in flight while it waits: readers pass writes that began after the late one
+    // landed, before its docs reach them.
     name: 'a queued repair holds no number',
-    seed: 59,
-    expect: / I3m /,
+    seed: 4,
+    expect: / H /,
     make: holdsNoNumber,
+    profile: holdProfile,
+  },
+  {
+    // fb56554: each failed attempt of a queued repair keeps its own fresh number in flight in place of the one held
+    // before: readers pass a write that took a number between the two.
+    name: 'the repair swaps its hold',
+    seed: 5,
+    expect: / H /,
+    make: swapsHold,
     profile: holdProfile,
   },
   {
@@ -292,26 +301,135 @@ const variants: Variant[] = [
   },
 ]
 
-/** A queued repair keeps no number in flight: what it holds goes at once, and again after each attempt. */
+/**
+ * The numbers a writer took since a repair of its late write started (a round: `lost` answered true outside a queued
+ * attempt), not yet released: what the repair is handed over with. Takes and releases inside a queued attempt are
+ * the variant's own (`inRun`).
+ */
+function repairLedger(real: Numbers, sim: SimView, inRun: AsyncLocalStorage<unknown>) {
+  const taken = new WeakMap<object, Set<number>>()
+  /** Every number released outside a queued attempt. */
+  const released = new Set<number>()
+  const numbers: Numbers = {
+    ...real,
+    lost(mark) {
+      const lost = real.lost(mark)
+      const w = sim.writer()
+      if (lost && w && !inRun.getStore()) taken.set(w, new Set())
+      return lost
+    },
+    async take(collection, o) {
+      const n = await real.take(collection, o)
+      const w = sim.writer()
+      if (w && !inRun.getStore()) taken.get(w)?.add(n)
+      return n
+    },
+    async release(collection, n) {
+      const w = sim.writer()
+      if (!inRun.getStore()) {
+        if (w) taken.get(w)?.delete(n)
+        released.add(n)
+      }
+      await real.release(collection, n)
+    },
+  }
+  /** The writer's numbers of its repair now, forgotten here. */
+  const handOver = (): number[] => {
+    const w = sim.writer()
+    const list = [...(w ? (taken.get(w) ?? []) : [])]
+    if (w) taken.delete(w)
+    return list
+  }
+  return { numbers, handOver, released }
+}
+
+/** A queued repair keeps no number in flight: what it is handed over with goes at once. */
 function holdsNoNumber(): NonNullable<SimOptions['substitute']> {
+  const inRun = new AsyncLocalStorage<true>()
   return {
-    numbers: (real: Numbers): Numbers => ({
-      ...real,
-      defer(job) {
-        void job.abandon?.()
-        real.defer({
-          what: job.what,
-          run: async () => {
-            try {
-              return await job.run()
-            } finally {
-              await job.abandon?.()
-            }
-          },
-          abandon: () => job.abandon?.() ?? Promise.resolve(),
-        })
-      },
-    }),
+    numbers: (real: Numbers, sim: SimView): Numbers => {
+      const { numbers, handOver } = repairLedger(real, sim, inRun)
+      return {
+        ...numbers,
+        defer(job) {
+          for (const n of handOver()) void real.release('notes', n)
+          real.defer({ ...job, run: () => inRun.run(true, () => job.run()) })
+        },
+      }
+    },
+  }
+}
+
+/**
+ * The hold of a queued repair as fb56554 kept it: each failed attempt's fresh number stays in flight in place of the
+ * one held before. Built around the library's repair by a ledger of the job's numbers in flight: inside an attempt
+ * the library's releases are held back; after a failed attempt only its newest fresh number stays, the rest goes;
+ * once the attempt is done, or the library lets go of its hold (its bound on attempts), everything goes and the
+ * variant steps aside.
+ */
+function swapsHold(): NonNullable<SimOptions['substitute']> {
+  const inRun = new AsyncLocalStorage<{ taken: number[]; withheld: number[] }>()
+  return {
+    numbers: (real: Numbers, sim: SimView): Numbers => {
+      const { numbers, handOver, released } = repairLedger(real, sim, inRun)
+      const release = (n: number) => real.release('notes', n)
+      return {
+        ...numbers,
+        async take(collection, o) {
+          const n = await numbers.take(collection, o)
+          inRun.getStore()?.taken.push(n)
+          return n
+        },
+        async release(collection, n) {
+          const run = inRun.getStore()
+          if (!run) return numbers.release(collection, n)
+          run.withheld.push(n)
+        },
+        defer(job) {
+          const handed = handOver()
+          /** The job's numbers in flight: read at its first attempt, once the hand-over released what it does not hold. */
+          let inflight: Set<number> | undefined
+          let aside = false
+          const letGo = async (more: number[]) => {
+            for (const n of new Set([...(inflight ?? []), ...more])) await release(n)
+            inflight = new Set()
+            aside = true
+          }
+          real.defer({
+            what: job.what,
+            run: async () => {
+              if (aside) return job.run()
+              // What the hand-over kept of its numbers (it released the others after handing over).
+              inflight ??= new Set(handed.filter((n) => !released.has(n)))
+              const ctx = { taken: [] as number[], withheld: [] as number[] }
+              let done = false
+              try {
+                done = await inRun.run(ctx, () => job.run())
+                return done
+              } finally {
+                for (const n of ctx.taken) inflight.add(n)
+                // Done, or the library let go of its hold (a number released that this attempt did not take).
+                if (done || ctx.withheld.some((n) => !ctx.taken.includes(n))) await letGo(ctx.withheld)
+                else {
+                  const newest = ctx.taken.at(-1)
+                  for (const n of [...inflight]) {
+                    if (newest === undefined || n === newest) continue
+                    inflight.delete(n)
+                    await release(n)
+                  }
+                }
+              }
+            },
+            abandon: async () => {
+              if (aside) return job.abandon?.()
+              const ctx = { taken: [] as number[], withheld: [] as number[] }
+              await inRun.run(ctx, () => job.abandon?.() ?? Promise.resolve())
+              await letGo(ctx.withheld)
+            },
+          })
+        },
+      }
+    },
   }
 }
 

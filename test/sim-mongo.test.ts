@@ -26,7 +26,9 @@ describe('sync simulator on MongoDB', () => {
 
     // The seeds of the self-checks were picked again when the writes became gated tasks (plan 3a, task 13).
     it(`self-check: an effect shown twice in the table fails the table check (${mode})`, async () => {
-      await expect(runSim({ ...base, seed: 1, steps: 200, faults: faulty, breakage: 'under-ack', worker })).rejects.toThrow(/Table .* already has the effect/)
+      // Seed 4 in a worker: at seed 1 Q1 meets the defect first since the sim's own write layer names its docs to
+      // `assertAlive` (fix round 1 of plan 3a's failover fixes).
+      await expect(runSim({ ...base, seed: worker ? 4 : 1, steps: 200, faults: faulty, breakage: 'under-ack', worker })).rejects.toThrow(/Table .* already has the effect/)
     }, timeout)
 
     it(`self-check: a removal log that ignores the scope leaks ids and fails L1 (${mode})`, async () => {
