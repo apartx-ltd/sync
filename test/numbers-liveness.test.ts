@@ -352,13 +352,14 @@ describe('liveness of a writer that was reaped and resumed', () => {
 
     /** The late write, its repair's stamps failing before they land until `stamps.ok`. */
     async function stampsFailing() {
-      const stamps = { failing: false, ok: false }
+      const stamps = { failing: false, ok: false, tries: 0 }
       const late = await lateWrite({
         tick: true,
         collection: (c) =>
           intercepted(c, {
             async updateMany(_, call) {
               if (!stamps.failing || stamps.ok) return call()
+              stamps.tries++
               throw network('connection reset')
             },
           }),
@@ -393,13 +394,46 @@ describe('liveness of a writer that was reaped and resumed', () => {
       expect(log.error).toHaveBeenCalledTimes(1)
       expect(String(log.error.mock.calls[0][0])).toMatch(/no longer waits/)
       expect((await s.doc('a'))!._n).toBe(old)
-      // Still tried on every tick, without holding: done once a stamp lands.
+      // Still tried, without holding (backing off, see below): done once a stamp lands.
+      s.clock.writer += 10_000
       await s.writer.tick()
       expect((await s.record())!.pending).toEqual([])
       stamps.ok = true
+      s.clock.writer += 20_000
       await s.writer.tick()
       await repaired(s, old, read)
       expect(log.error).toHaveBeenCalledTimes(1)
+    })
+
+    it('past the bound, a repair that keeps failing backs off: the interval doubles up to 10 minutes, so the removal log stops growing on every beat', async () => {
+      const { s, old, read, stamps } = await stampsFailing()
+      for (let i = 0; i < 12; i++) await s.writer.tick()
+      const tries = stamps.tries
+      const departures = async () => (await s.events()).filter((e) => e.id === 'a').length
+      const logged = await departures()
+      // Beats at the same moment: no attempt, nothing logged again.
+      for (let i = 0; i < 3; i++) await s.writer.tick()
+      expect(stamps.tries).toBe(tries)
+      expect(await departures()).toBe(logged)
+      // The waits: 10 s, 20 s, 40 s … each attempt comes once its wait is over, not before.
+      let wait = 10_000
+      for (let k = 1; k <= 8; k++) {
+        s.clock.writer += wait - 1
+        await s.writer.tick()
+        expect(stamps.tries).toBe(tries + k - 1)
+        s.clock.writer += 1
+        await s.writer.tick()
+        expect(stamps.tries).toBe(tries + k)
+        wait = Math.min(wait * 2, 600_000)
+      }
+      expect(wait).toBe(600_000) // the cap is reached
+      s.clock.writer += 600_000 - 1
+      await s.writer.tick()
+      expect(stamps.tries).toBe(tries + 8)
+      stamps.ok = true
+      s.clock.writer += 1
+      await s.writer.tick()
+      await repaired(s, old, read)
     })
 
     it('stop() with a repair still queued logs one error, and leaves no number in flight', async () => {

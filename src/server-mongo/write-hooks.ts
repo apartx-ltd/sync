@@ -11,9 +11,19 @@ const REPAIRS = 5
 
 /**
  * Attempts of a queued repair (one per heartbeat) during which it keeps numbers in flight; after them the collection's
- * feed no longer waits for it.
+ * feed no longer waits for it, and its attempts back off (`BACKOFF_FIRST_MS` … `BACKOFF_MAX_MS`).
+ *
+ * @internal Exported for the simulator; may change without notice.
  */
-const HOLD_ATTEMPTS = 12
+export const HOLD_ATTEMPTS = 12
+
+/**
+ * After HOLD_ATTEMPTS, the wait (on the numbers' monotonic clock) before the next attempt: doubled after each failed
+ * one, up to the cap. Each attempt logs the departures again under a fresh number, so a repair that keeps failing
+ * must not do it on every heartbeat.
+ */
+const BACKOFF_FIRST_MS = 10_000
+const BACKOFF_MAX_MS = 600_000
 
 /** The most numbers a repair's stamp matches the docs by (see `Repair.olds`). */
 const OLDS = 32
@@ -55,10 +65,10 @@ type Stamp = Pick<WriteTicket, 'n'>
 /**
  * The rules of `tracked()` as steps an application's own write layer calls around its driver calls. A write of
  * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its access
- * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive()` → the write
- * filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers' `writeTimeoutMs` →
- * nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert goes `begin` →
- * `insert` → `assertAlive` → the driver insert → `release`. Pass the `_id`s each write may change to
+ * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive([doc._id])` →
+ * the write filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers'
+ * `writeTimeoutMs` → nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert
+ * goes `begin` → `insert` → `ticket.assertAlive([stamped._id])` → the driver insert → `release`. Pass the `_id`s each write may change to
  * `assertAlive`: they are what `release` stamps again when the write landed too late.
  */
 export interface WriteHooks {
@@ -214,27 +224,18 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return next
   }
 
-  /** Whether a number taken under `epoch` may have been reaped by now: this process is not alive enough under it. */
-  const mayBeGone = (epoch: number) => {
-    try {
-      numbers.assertAlive(epoch)
-      return false
-    } catch {
-      return true
-    }
-  }
-
   /**
    * Moves into `holds` the fresh numbers worth keeping in flight while a repair waits, and returns the others, to
    * release. The oldest is kept: a newer one would let readers pass writes that finished between the two. A later
-   * one joins only when the last kept may have been reaped (this process was not alive enough under its epoch) and
-   * it was taken under another epoch.
+   * one joins only when it was taken under a later epoch than the last kept: the epoch moved on after that one was
+   * taken, so this process may have been declared dead since and the reaper may have taken it (`assertAlive` under
+   * its epoch would throw).
    */
   const keepHolds = (holds: Held[], fresh: Held[]): Held[] => {
     const rest: Held[] = []
     for (const f of fresh) {
       const last = holds.at(-1)
-      if (!last || (f.epoch !== last.epoch && mayBeGone(last.epoch))) holds.push(f)
+      if (!last || f.epoch !== last.epoch) holds.push(f)
       else rest.push(f)
     }
     return rest
@@ -247,16 +248,21 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
    * it waits. When no fresh number could be taken before the hand-over (its first take failed), nothing is held
    * until an attempt takes one. The holds go when the repair is done, at the numbers' `stop()`, or after
    * HOLD_ATTEMPTS attempts (a repair that keeps failing, e.g. on a validator, must not freeze the collection's
-   * feed): then logged at error, and the attempts go on without holding.
+   * feed): then logged at error, and the attempts go on without holding, backing off (each logs the departures
+   * again, see `BACKOFF_FIRST_MS`).
    */
   const queue = (r: Repair, why: string, holds: Held[]) => {
     const what = `${name}: the docs ${r.ids.map(String).join(', ') || '(none)'} written under number ${r.late}`
     console.warn(`@apartx/sync: ${what} may have landed after this process could be declared dead, and stamping them again did not finish (${why}); it is tried again on every heartbeat while this process lives`)
     let attempts = 0
     let holding = true
+    /** Past HOLD_ATTEMPTS: the wait before the next attempt, and the monotonic time it ends. */
+    let backoff = 0
+    let due = 0
     numbers.defer({
       what,
       async run() {
+        if (!holding && numbers.liveness().at < due) return false
         const fresh: Held[] = []
         let done = false
         let failure: unknown
@@ -276,6 +282,10 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
             drop = [...fresh, ...holds.splice(0)]
             console.error(`@apartx/sync: ${what}: stamping them again failed ${attempts} times (last: ${failure === undefined ? 'it kept landing late' : message(failure)}); the feed of "${name}" no longer waits for it, devices may pass them until a stamp lands`)
           } else if (holding) drop = keepHolds(holds, fresh)
+          if (!done && !holding) {
+            backoff = Math.min(backoff === 0 ? BACKOFF_FIRST_MS : backoff * 2, BACKOFF_MAX_MS)
+            due = numbers.liveness().at + backoff
+          }
           for (const x of drop) await numbers.release(name, x.n)
         }
       },

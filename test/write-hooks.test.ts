@@ -26,7 +26,7 @@ function hooked(raw: Collection<any>, hooks: WriteHooks) {
         if (!before) return null
         await ticket.ahead([before])
         if (leaves) await hooks.leaving([before], ticket)
-        ticket.assertAlive()
+        ticket.assertAlive([id])
         if (await write({ _id: id, ...hooks.unchanged(before) }, ticket)) return before
       }
     } finally {
@@ -38,7 +38,7 @@ function hooked(raw: Collection<any>, hooks: WriteHooks) {
       const ticket = await hooks.begin()
       try {
         const stamped = hooks.insert(doc, ticket)
-        ticket.assertAlive()
+        ticket.assertAlive([stamped._id])
         await raw.insertOne(stamped)
         hooks.inserted(stamped)
       } finally {

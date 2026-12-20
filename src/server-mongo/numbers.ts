@@ -340,11 +340,16 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     reapedAt = monotonic()
   }
 
+  /** The deferred repairs started by a background tick and still running: one run at a time, `stop()` waits for it. */
+  let jobs: Promise<void> | undefined
+
   /**
    * One beat, the deferred repairs and one reaper pass; the repairs and the reaper run even when the beat failed,
-   * and the first failure is rethrown. Failed releases and cleanups of lost takes are tried again first.
+   * and the first failure is rethrown. Failed releases and cleanups of lost takes are tried again first. With
+   * `detach` (the background heartbeat) the repairs run on without holding back this tick, so a slow one never
+   * delays the next beat; a stepped `tick()` awaits them.
    */
-  async function tick(): Promise<void> {
+  async function tick(o: { detach?: boolean } = {}): Promise<void> {
     let failure: unknown
     await retryReleases()
     await retryUntakes()
@@ -353,7 +358,11 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     } catch (e) {
       failure = e
     }
-    await runDeferred()
+    if (o.detach) {
+      jobs ??= runDeferred().finally(() => {
+        jobs = undefined
+      })
+    } else await runDeferred()
     try {
       await reap()
     } catch (e) {
@@ -364,7 +373,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
 
   /** A background tick: a failure is reported, `assertAlive` handles a beat that stays behind. */
   function background(gen: number): void {
-    const p: Promise<void> = tick()
+    const p: Promise<void> = tick({ detach: true })
       .catch((e: unknown) => {
         const message = e instanceof Error ? e.message : String(e)
         console.warn(`@apartx/sync: change numbers heartbeat or reaper failed: ${message}`)
@@ -478,6 +487,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       if (timer) clearTimeout(timer)
       timer = undefined
       await running
+      await jobs
       const left = [...deferred.keys()]
       deferred.clear()
       for (const job of left) await job.abandon?.().catch(() => {})
@@ -497,7 +507,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
       await records.createIndex({ 'pending.by': 1 })
       for (const collection of tops.keys()) await seeded(collection)
     },
-    tick,
+    tick: () => tick(),
     running: () => started,
   }
 }

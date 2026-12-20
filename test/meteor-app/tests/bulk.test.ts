@@ -104,9 +104,9 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     hooks.begin = async (...args: any[]) => {
       const ticket = await begin.apply(hooks, args)
       return Object.assign(Object.create(ticket), {
-        assertAlive() {
+        assertAlive(ids?: unknown[]) {
           if (++checks >= 3) throw new SyncError('retry', 'reaped')
-          ticket.assertAlive()
+          ticket.assertAlive(ids)
         },
       })
     }

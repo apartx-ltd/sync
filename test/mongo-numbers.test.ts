@@ -346,6 +346,40 @@ describe('mongoNumbers', () => {
     }
   })
 
+  it('a slow repair does not hold back the heartbeat: the beats go on while it runs, and stop() waits for it', async () => {
+    const d = db()
+    const numbers = mongoNumbers(d, { heartbeatMs: 10 })
+    const beat = async () => ((await d.collection<{ _id: string; beat: number }>('sync-processes').findOne({}))?.beat ?? 0)
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let runs = 0
+    let ended = false
+    numbers.start()
+    try {
+      numbers.defer({
+        what: 'notes: the docs a',
+        run: async () => {
+          runs++
+          await gate
+          ended = true
+          return true
+        },
+      })
+      await vi.waitFor(() => expect(runs).toBe(1))
+      const at = await beat()
+      // The job is still running: the beats go on (and it is not started a second time).
+      await vi.waitFor(async () => expect(await beat()).toBeGreaterThan(at + 3), { timeout: 3000 })
+      expect(runs).toBe(1)
+      const stopping = numbers.stop()
+      release()
+      await stopping
+      expect(ended).toBe(true)
+    } finally {
+      release()
+      await numbers.stop()
+    }
+  })
+
   it('take on an instance that was never started throws; after start() it gives numbers', async () => {
     const numbers = mongoNumbers(db())
     await expect(numbers.take('c')).rejects.toThrowError(
