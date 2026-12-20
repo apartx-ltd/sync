@@ -24,7 +24,14 @@ function intercepted(real: Collection<any>, hooks: Hooks): Collection<any> {
   })
 }
 
-const DEAD = 1_000
+/**
+ * The clocks are stepped, so this is only a scale; but a quarter of it is the real `maxTimeMS` of every take and doc
+ * write, which a loaded machine must stay well within. Under 20 s: the 10 s steps of the backoff tests still lose
+ * the writer's liveness (half of it).
+ */
+const DEAD = 16_000
+/** The default heartbeat is 5 s against a 30 s deadAfterMs; at this scale a reaper's step of DEAD + 1 must not be blind time (over 2 × heartbeatMs). */
+const TIMING = { deadAfterMs: DEAD, heartbeatMs: 5 * DEAD }
 
 /** `db` whose `sync-processes` collection (the heartbeat's) has `updateOne` decided by `beat(args, call)`. */
 function beatsVia(db: Db, beat: (args: unknown[], call: () => Promise<unknown>) => Promise<unknown>): Db {
@@ -63,8 +70,8 @@ async function setup(
   const removals = mongoRemovals(db, { now: () => 1_000 })
   await removals.ensureIndexes()
   const clock = { writer: 0, reaper: 0 }
-  const writer = steppableNumbers(o.beat ? beatsVia(db, o.beat) : db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
-  const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+  const writer = steppableNumbers(o.beat ? beatsVia(db, o.beat) : db, { ...TIMING, monotonic: () => clock.writer })
+  const reaper = steppableNumbers(db, { ...TIMING, monotonic: () => clock.reaper })
   const stall = async (x: { tick?: boolean } = {}) => {
     // The reaper's first pass saw the writer's beat; past the window on its own clock, the next removes it.
     await reaper.tick()
@@ -112,8 +119,8 @@ describe('liveness of a writer that was reaped and resumed', () => {
   it("a beat that re-creates its own process record (the reaper removed it) ends the ticket's epoch, without a gap", async () => {
     const db = freshDb()
     const clock = { reaper: 0 }
-    const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => 0 })
-    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+    const writer = steppableNumbers(db, { ...TIMING, monotonic: () => 0 })
+    const reaper = steppableNumbers(db, { ...TIMING, monotonic: () => clock.reaper })
     const epoch = writer.epoch()
     await writer.take('notes')
     const taken = writer.epoch()
@@ -461,7 +468,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
         clock.mono += DEAD / 2 - 100 // a slow acknowledgement
         return r
       }),
-      { deadAfterMs: DEAD, monotonic: () => clock.mono },
+      { ...TIMING, monotonic: () => clock.mono },
     )
     await writer.tick() // sent at 0, acknowledged at DEAD/2 - 100
     clock.mono = DEAD / 2 + 1
@@ -511,8 +518,8 @@ describe('liveness of a writer that was reaped and resumed', () => {
   it('backfill bounds its writes and stamps again a batch that landed after the reap', async () => {
     const db = freshDb()
     const clock = { writer: 0, reaper: 0 }
-    const writer = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.writer })
-    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, monotonic: () => clock.reaper })
+    const writer = steppableNumbers(db, { ...TIMING, monotonic: () => clock.writer })
+    const reaper = steppableNumbers(db, { ...TIMING, monotonic: () => clock.reaper })
     const raw = db.collection('notes')
     await raw.insertMany([{ _id: 'a' as any, owner: 'u1' }, { _id: 'b' as any, owner: 'u1' }])
     const limits: unknown[] = []
@@ -542,9 +549,9 @@ describe('the reaper', () => {
   it("does not count its own blind time: after a pass older than 2 × heartbeatMs, every process's clock starts again", async () => {
     const db = freshDb()
     const clock = { mono: 0 }
-    const victim = steppableNumbers(db, { deadAfterMs: DEAD })
+    const victim = steppableNumbers(db, TIMING)
     await victim.take('notes')
-    const reaper = steppableNumbers(db, { deadAfterMs: DEAD, heartbeatMs: 100, monotonic: () => clock.mono })
+    const reaper = steppableNumbers(db, { ...TIMING, heartbeatMs: DEAD / 10, monotonic: () => clock.mono })
     await reaper.tick()
     // The reaper itself was blind (stalled, or the database unreachable) past the window.
     clock.mono += DEAD + 1
@@ -553,7 +560,7 @@ describe('the reaper', () => {
     expect(await pending()).toHaveLength(1)
     // Seen again, the victim's beat stays still for the window: reaped.
     for (let i = 0; i < 11; i++) {
-      clock.mono += 100
+      clock.mono += DEAD / 10
       await reaper.tick()
     }
     expect(await pending()).toEqual([])

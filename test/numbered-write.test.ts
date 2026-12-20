@@ -188,12 +188,13 @@ describe('single-document writes take a number', () => {
   it('a reaped process does not complete its write', async () => {
     const clock = { mono: 0 }
     const { t, doc, real } = await setup({
-      numbers: (db) => steppableNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
+      // A quarter of deadAfterMs is the real maxTimeMS of the take and the write: kept well above a loaded machine's.
+      numbers: (db) => steppableNumbers(db, { deadAfterMs: 30_000, heartbeatMs: 150_000, monotonic: () => clock.mono }),
       collection: (c) =>
         intercepted(c, {
           async findOne(_, call) {
             const r = await call()
-            clock.mono += 600 // the process froze between its read and its write
+            clock.mono += 18_000 // the process froze between its read and its write
             return r
           },
         }),
@@ -475,12 +476,13 @@ describe('writes of many documents', () => {
     const clock = { mono: 0 }
     let writes = 0
     const { t, real, record } = await setup({
-      numbers: (db) => steppableNumbers(db, { deadAfterMs: 1_000, monotonic: () => clock.mono }),
+      // A quarter of deadAfterMs is the real maxTimeMS of the take and the writes: kept well above a loaded machine's.
+      numbers: (db) => steppableNumbers(db, { deadAfterMs: 30_000, heartbeatMs: 150_000, monotonic: () => clock.mono }),
       collection: (c) =>
         intercepted(c, {
           findOneAndUpdate(_, call) {
             // The process freezes once the first doc write has started.
-            if (++writes === 1) clock.mono += 600
+            if (++writes === 1) clock.mono += 18_000
             return call()
           },
         }),
