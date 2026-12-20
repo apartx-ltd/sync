@@ -59,10 +59,12 @@ describe('mongoNumbers', () => {
 
   it("a process whose beat stops is reaped after deadAfterMs of the reaper's own clock", async () => {
     const d = db()
-    const deadAfterMs = 1000
+    // A quarter of it is the real maxTimeMS of the take; a step of deadAfterMs + 1 is no blind time (2 × heartbeatMs).
+    const deadAfterMs = 30_000
+    const heartbeatMs = 5 * deadAfterMs
     const clock = { mono: 0, wall: 1_000_000 }
-    const first = steppableNumbers(d, { deadAfterMs, monotonic: () => 0, now: () => 1_000_000 })
-    const second = steppableNumbers(d, { deadAfterMs, monotonic: () => clock.mono, now: () => clock.wall })
+    const first = steppableNumbers(d, { deadAfterMs, heartbeatMs, monotonic: () => 0, now: () => 1_000_000 })
+    const second = steppableNumbers(d, { deadAfterMs, heartbeatMs, monotonic: () => clock.mono, now: () => clock.wall })
     const n = await first.take('c')
     expect(await second.safe('c')).toBe(n - 1)
     await second.tick() // first sight of the other process
@@ -82,12 +84,14 @@ describe('mongoNumbers', () => {
   it('a live process is not reaped while its beat advances', async () => {
     const d = db()
     const clock = { a: 0, b: 0 }
-    const a = steppableNumbers(d, { deadAfterMs: 1000, monotonic: () => clock.a })
-    const b = steppableNumbers(d, { deadAfterMs: 1000, monotonic: () => clock.b })
+    // A quarter of deadAfterMs is the real maxTimeMS of the take: kept well above a loaded machine's.
+    const timing = { deadAfterMs: 30_000, heartbeatMs: 150_000 }
+    const a = steppableNumbers(d, { ...timing, monotonic: () => clock.a })
+    const b = steppableNumbers(d, { ...timing, monotonic: () => clock.b })
     const n = await a.take('c')
     for (let i = 0; i < 5; i++) {
-      clock.a += 600
-      clock.b += 600
+      clock.a += 18_000
+      clock.b += 18_000
       await a.tick()
       await b.tick()
     }
@@ -325,6 +329,53 @@ describe('mongoNumbers', () => {
     await expect(numbers.take('c')).rejects.toThrow('socket timeout')
     await commit!()
     expect(await numbers.safe('c')).toBe(1)
+    await numbers.tick()
+    expect(await numbers.safe('c')).toBe(2)
+  })
+
+  it('a lost take is cleaned until its time limit ran out, however many ticks come first', async () => {
+    const d = db()
+    let commit: (() => Promise<unknown>) | undefined
+    let late = false
+    const handle = new Proxy(d, {
+      get(t, key) {
+        const v = Reflect.get(t, key)
+        if (key !== 'collection') return typeof v === 'function' ? v.bind(t) : v
+        return (name: string) => {
+          const c = t.collection(name)
+          if (name !== 'sync-numbers') return c
+          return new Proxy(c, {
+            get(cc, k) {
+              const f = Reflect.get(cc, k)
+              if (typeof f !== 'function') return f
+              if (k !== 'findOneAndUpdate') return f.bind(cc)
+              return async (...args: unknown[]) => {
+                if (!late) return (f as any).apply(cc, args)
+                late = false
+                commit = () => (f as any).apply(cc, args)
+                throw Object.assign(new Error('socket timeout'), { name: 'MongoNetworkError' })
+              }
+            },
+          })
+        }
+      },
+    }) as Db
+    const clock = { mono: 0 }
+    // Beats far more often than the take's time limit (a quarter of deadAfterMs): many ticks fit in it.
+    const numbers = steppableNumbers(handle, { heartbeatMs: 100, deadAfterMs: 30_000, monotonic: () => clock.mono })
+    expect(await numbers.take('c')).toBe(1)
+    await numbers.release('c', 1)
+    late = true
+    await expect(numbers.take('c')).rejects.toThrow('socket timeout')
+    for (let i = 0; i < 5; i++) {
+      clock.mono += 100
+      await numbers.tick()
+    }
+    // The server may still run the take: it commits just before its time limit.
+    clock.mono = numbers.writeTimeoutMs - 1
+    await commit!()
+    expect(await numbers.safe('c')).toBe(1)
+    clock.mono = numbers.writeTimeoutMs + 1
     await numbers.tick()
     expect(await numbers.safe('c')).toBe(2)
   })

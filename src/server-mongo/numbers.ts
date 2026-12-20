@@ -134,8 +134,6 @@ interface ProcessDoc {
 const MAJORITY = { writeConcern: { w: 'majority' as const } }
 const DUPLICATE_KEY = 11000
 const NAMESPACE_EXISTS = 48
-/** Ticks on which the entry of a lost take is pulled (see `untaken`). */
-const UNTAKE_PULLS = 3
 
 /** `Numbers` plus `tick()`: one beat and one reaper pass, without timers. For tests. */
 export interface SteppableNumbers extends Numbers {
@@ -246,19 +244,21 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
 
   /**
    * Takes that threw (their reply may have been lost after the update committed), as `collection\0t`, with the
-   * cleanups that succeeded so far: each is pulled on UNTAKE_PULLS ticks, so a take the server was still running
-   * when the first cleanup came (its `maxTimeMS` bounds that) is removed too.
+   * monotonic time by which the server is done with the take (its `maxTimeMS` ran out). The entry is pulled on
+   * every tick until a pull starts past that time, so a take the server was still running when the earlier
+   * cleanups came is removed too, however often the heartbeat ticks.
    */
-  const untaken = new Map<string, { collection: string; t: number; pulled: number }>()
+  const untaken = new Map<string, { collection: string; t: number; until: number }>()
   /** The token of the next take: with `by`, it names its in-flight entry. */
   let takes = 0
 
   /** Removes the in-flight entry of a take that threw; a take that never committed removes nothing. */
   async function untake(collection: string, t: number): Promise<void> {
+    const at = monotonic()
     await records.updateOne({ _id: collection }, { $pull: { pending: { by, t } } }, MAJORITY)
     const key = `${collection}\0${t}`
     const entry = untaken.get(key)
-    if (entry && ++entry.pulled >= UNTAKE_PULLS) untaken.delete(key)
+    if (entry && at > entry.until) untaken.delete(key)
   }
 
   /** Cleans every lost take again (see `untaken`); a failure is reported. */
@@ -404,7 +404,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
     ]
     for (;;) {
       try {
-        // Bounded, so a take whose reply was lost cannot still be running once its entry was pulled a few times.
+        // Bounded like the doc write it serves, so a take whose reply was lost is over by the `until` of its entry.
         const doc = await records.findOneAndUpdate({ _id: collection }, update, {
           upsert: true,
           returnDocument: 'after',
@@ -419,7 +419,7 @@ function numbersOf(db: Db, o: MongoNumbersOptions): SteppableNumbers & { running
         // The update may have committed with its reply lost (a failover): nobody would ever release that number,
         // and this live process keeps beating, so the reaper would not either. Its entry goes by its token, now
         // or on a later tick.
-        untaken.set(`${collection}\0${t}`, { collection, t, pulled: 0 })
+        untaken.set(`${collection}\0${t}`, { collection, t, until: monotonic() + writeTimeoutMs })
         await untake(collection, t).catch((u: unknown) => {
           console.warn(`@apartx/sync: a take of "${collection}" failed and removing it from the numbers in flight failed too, will retry: ${u instanceof Error ? u.message : String(u)}`)
         })
