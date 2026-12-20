@@ -22,6 +22,7 @@ import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
 import { steppableNumbers, type Liveness, type Numbers, type SteppableNumbers } from '../../src/server-mongo/numbers'
 import type { TrackedTarget } from '../../src/server-mongo/tracked'
+import { HOLD_ATTEMPTS } from '../../src/server-mongo/write-hooks'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
@@ -1062,8 +1063,8 @@ class Simulation {
           run: async () => {
             repair.attempts++
             const done = await deferredRuns.run(true, () => job.run())
-            // The library's bound (HOLD_ATTEMPTS in write-hooks.ts): after it the repair holds no number.
-            if (repair.attempts >= 12) repair.checking = false
+            // The library's bound: after it the repair holds no number.
+            if (repair.attempts >= HOLD_ATTEMPTS) repair.checking = false
             if (done) {
               this.count('repairDeferredDone')
               repair.to = this.order
@@ -2244,16 +2245,11 @@ class Simulation {
   }
 
   /**
-   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data.
-   * A clean stream with `acked` N (not reset since) holds every doc at least as new as the server had it at N's
-   * finish: for each doc, its membership in the stream and its server-truth content (the `_base` copy, else the
-   * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
-   * are skipped.
-   */
-  /**
-   * H: while a late write's repair is queued, the safe mark stays below the last number its writer took after the
-   * doc landed: no reader passes a write that began after the landing before the repair lands. Not past the
-   * library's bound on attempts, nor once the process stalled (the reaper takes its numbers) or died.
+   * H: while a late write's repair is queued, the safe mark stays below the last fresh number the repair took in its
+   * last round before the hand-over: no reader passes a write that began after the landing before the repair lands.
+   * Not past the library's bound on attempts (HOLD_ATTEMPTS), nor once the process stalled (the reaper takes its
+   * numbers) or died, nor when that number was taken under a liveness already `lost()` at the hand-over. Checked
+   * after every step; the docs of a queued repair are what I3m skips (see there).
    */
   async checkHolds(): Promise<void> {
     const active = this.repairs.filter((r) => r.checking)
@@ -2267,6 +2263,14 @@ class Simulation {
     }
   }
 
+  /**
+   * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data.
+   * A clean stream with `acked` N (not reset since) holds every doc at least as new as the server had it at N's
+   * finish: for each doc, its membership in the stream and its server-truth content (the `_base` copy, else the
+   * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
+   * are skipped, and so are the docs of a queued repair for finishes between its landing and the repair done
+   * (or dropped): readers may already be past their number (H checks what the hold keeps instead).
+   */
   checkI3m(client: Client, s: Snapshot): void {
     const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
     for (const r of s.streams) {
