@@ -27,16 +27,9 @@ async function tagSets(ctx: Ctx, stopped: () => boolean): Promise<Sets | undefin
 Meteor.publish('apartx:sync/signal', async function (this: any) {
   const userId: string | null = this.userId
   if (!userId || currentConfig().methods === false) return this.ready()
-  let ctx: Ctx | null
-  try {
-    ctx = await contextFor(userId)
-  } catch (err) {
-    report(err)
-    return this.ready()
-  }
-  if (ctx === null) return this.ready()
 
-  // Subscribed before the tags are read: events of the meantime are buffered, none is lost.
+  // Subscribed before the context and the tags are read: events of the meantime (an `accessChanged` of the user
+  // included) are buffered, none is lost.
   let sets: Sets | undefined
   let names: string[] = []
   const counters = new Map<string, number>()
@@ -67,7 +60,7 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
       if (stopped || !next) return
       sets = next
       for (const name of names) wake(name)
-    })
+    }).catch(report)
   }
 
   const notify = (event: SignalEvent) => {
@@ -90,14 +83,20 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
     unsubscribe()
   })
 
-  let first: Sets | undefined
-  try {
-    first = await tagSets(ctx, () => stopped)
-  } catch (err) {
-    report(err)
+  // No context (refused or failed) or failed tags: ready and silent.
+  const silent = () => {
     stopped = true
     unsubscribe()
     return this.ready()
+  }
+  let first: Sets | undefined
+  try {
+    const ctx = await contextFor(userId)
+    if (ctx === null) return silent()
+    first = await tagSets(ctx, () => stopped)
+  } catch (err) {
+    report(err)
+    return silent()
   }
   if (stopped || !first) return
   names = [...first.keys()]

@@ -266,6 +266,21 @@ describe('signal publication', () => {
     b.stop()
   })
 
+  it('Sync.accessChanged during the first context read is applied after ready', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let reads = 0
+    await setup({ context: async (userId: string) => (++reads === 1 && (await gate), { userId }) })
+    const s = subscribe('u1')
+    await new Promise((r) => setTimeout(r, 20))
+    Sync.accessChanged(['u1'])
+    release()
+    await s.done
+    await until(() => woken(s.calls).length === 1)
+    assert.equal(reads, 2)
+    s.stop()
+  })
+
   it('Sync.accessChanged of a user without a subscription, or of no user, is a no-op', async () => {
     const events: any[] = []
     Sync._bus().subscribe((e) => events.push(e))
