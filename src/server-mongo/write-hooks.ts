@@ -1,8 +1,11 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { Liveness } from './numbers'
-import { TAGS, TAGS_VERSION } from './tags'
+import { RETAG, TAGS, TAGS_VERSION } from './tags'
 import type { TrackedTarget } from './tracked'
+
+/** Attempts at tagging a doc that still carries `RETAG` before `settleTags` gives up (the doc stays hidden). */
+const TAG_ATTEMPTS = 20
 
 /**
  * Rounds of stamping a late write again within its release (each stamp may land late itself, or find this process
@@ -96,9 +99,24 @@ export interface WriteHooks {
   insert(doc: Doc, t: Stamp): Doc
   /**
    * The modifier with `updatedAt` and the number field added to `$set` (and dropped from `$setOnInsert`, where
-   * they would conflict). Throws on a replacement or pipeline update.
+   * they would conflict). With tag rules, the doc is hidden until `settleTags` tags it: `_tags: ['~retag']` and
+   * `_tv` go to `$set` when the modifier `retags`, else to `$setOnInsert` (a doc an upsert inserts). Throws on a
+   * replacement or pipeline update.
    */
   update(modifier: Record<string, unknown>, t: Stamp): Record<string, unknown>
+  /**
+   * Whether the modifier can change a field of the tag rules (or `_tags`/`_tv` themselves), or holds an operator
+   * this library does not know: the write hides the doc, and `settleTags` must follow it. Always `false` without
+   * tag rules.
+   */
+  retags(modifier: Record<string, unknown>): boolean
+  /**
+   * The second half of a write that hid a doc (see `update`), before `t`'s number is released: reads the doc, tags
+   * it by the rules, and stamps `_tags` and `_tv` on the number read, without changing the number or `updatedAt`.
+   * A miss (a write landed between) reads again, up to 20 times, then throws `SyncError('retry')`, the doc left
+   * hidden. Answers the stamp, or `null` when the doc is gone or no longer hidden.
+   */
+  settleTags(id: unknown, t: WriteTicket, o?: { session?: ClientSession }): Promise<{ _tags: string[]; _tv: number } | null>
   /** The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. */
   replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
   /** The filter that makes the write conditional: the doc still carries the number it was read with. */
@@ -165,8 +183,23 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     return { id: String(doc._id), tags, fields, logged }
   }
 
-  const watched = new Set([...(rules?.fields ?? []), ...logged])
-  const reaches = (path: string) => watched.has(path.split('.', 1)[0])
+  // A modifier naming `_tags` or `_tv` itself is retagged too: the stamp overwrites what it set.
+  const ruled = new Set(rules ? [...rules.fields, TAGS, TAGS_VERSION] : [])
+  const watched = new Set([...ruled, ...logged])
+  /** Whether the modifier can change one of `fields` (a path reads its root; a `$rename` target counts), or holds an unknown operator. */
+  const touches = (modifier: Record<string, unknown>, fields: Set<string>) => {
+    const reaches = (path: string) => fields.has(path.split('.', 1)[0])
+    for (const [op, spec] of Object.entries(modifier)) {
+      if (!KNOWN_OPERATORS.has(op)) return true
+      if (spec === null || typeof spec !== 'object') return true
+      for (const [path, value] of Object.entries(spec)) {
+        if (reaches(path)) return true
+        if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
+      }
+    }
+    return false
+  }
+  const retags = (modifier: Record<string, unknown>) => !!rules && touches(modifier, ruled)
 
   const numberOf = (doc: Doc) => {
     const v = doc[numberField]
@@ -413,16 +446,29 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     },
 
     moves(modifier) {
-      if (!rules) return false
-      for (const [op, spec] of Object.entries(modifier)) {
-        if (!KNOWN_OPERATORS.has(op)) return true
-        if (spec === null || typeof spec !== 'object') return true
-        for (const [path, value] of Object.entries(spec)) {
-          if (reaches(path)) return true
-          if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
-        }
+      return !!rules && touches(modifier, watched)
+    },
+
+    retags,
+
+    async settleTags(id, t, opts = {}) {
+      if (!rules) return null
+      const fields = { _id: 1, [numberField]: 1, [TAGS]: 1, ...Object.fromEntries(rules.fields.map((f) => [f, 1])) }
+      const session = opts.session ? { session: opts.session } : {}
+      for (let i = 0; i < TAG_ATTEMPTS; i++) {
+        const doc = await collection.findOne({ _id: id }, { projection: fields, ...session })
+        if (!doc || !Array.isArray(doc[TAGS]) || !doc[TAGS].includes(RETAG)) return null
+        const stamp = { [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version }
+        // On the number read: a write that landed since stamps its own number, and the doc is read again. The number
+        // and `updatedAt` stay: this is the second half of the write under `t`, which is still in flight.
+        const r = await collection.updateOne(
+          { _id: id, [numberField]: doc[numberField] ?? null, [TAGS]: RETAG },
+          { $set: stamp },
+          { maxTimeMS: numbers.writeTimeoutMs, ...session },
+        )
+        if (r.matchedCount === 1) return stamp as { _tags: string[]; _tv: number }
       }
-      return false
+      throw new SyncError('retry', `${name}: the doc ${String(id)} changed under ${TAG_ATTEMPTS} attempts to tag it (number ${t.n}); it stays hidden until retag()`)
     },
 
     touched(docs) {
@@ -439,14 +485,23 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       const keys = Object.keys(modifier)
       if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
       const set = modifier.$set as Record<string, unknown> | undefined
-      const stamped: Record<string, unknown> = { ...modifier, $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n } }
+      // A write that can change the doc's tags hides it (`RETAG`) until `settleTags` tags it; an upsert hides the doc
+      // it inserts the same way. Any other update leaves the tags alone.
+      const hide = rules ? { [TAGS]: [RETAG], [TAGS_VERSION]: rules.version } : {}
+      const retag = retags(modifier)
+      const stamped: Record<string, unknown> = {
+        ...modifier,
+        $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n, ...(retag ? hide : {}) },
+      }
       // The `$set` stamp wins: the same field in `$setOnInsert` is a conflict for the server.
       const onInsert = modifier.$setOnInsert
-      if (onInsert !== null && typeof onInsert === 'object' && (updatedAt in onInsert || numberField in onInsert)) {
-        const { [updatedAt]: _, [numberField]: __, ...rest } = onInsert as Record<string, unknown>
-        if (Object.keys(rest).length > 0) stamped.$setOnInsert = rest
-        else delete stamped.$setOnInsert
-      }
+      // Not an object: left as given, for the server to refuse.
+      if (onInsert !== undefined && (onInsert === null || typeof onInsert !== 'object')) return stamped
+      const { [updatedAt]: _, [numberField]: __, [TAGS]: ___, [TAGS_VERSION]: ____, ...rest } =
+        onInsert !== null && typeof onInsert === 'object' ? (onInsert as Record<string, unknown>) : {}
+      const inserted = { ...rest, ...(retag ? {} : hide) }
+      if (Object.keys(inserted).length > 0) stamped.$setOnInsert = inserted
+      else delete stamped.$setOnInsert
       return stamped
     },
 

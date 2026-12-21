@@ -19,7 +19,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { SyncError, type Doc } from '../protocol'
 import type { Numbers } from './numbers'
 import type { Removals } from './removals'
-import { TAGS, type TagRules } from './tags'
+import { TAGS, TAGS_VERSION, type TagRules } from './tags'
 import { writeHooks, type WriteTicket } from './write-hooks'
 
 /** What `tracked()` needs from a source; `mongoSource` provides it. */
@@ -379,6 +379,10 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     }
   }
 
+  /** The doc as a write answered it, with the tags `settleTags` stamped in place of the hiding ones (fields it holds only). */
+  const withTags = (doc: Document, s: { _tags: string[]; _tv: number } | null): Document =>
+    s ? { ...doc, ...(TAGS in doc ? { [TAGS]: s._tags } : {}), ...(TAGS_VERSION in doc ? { [TAGS_VERSION]: s._tv } : {}) } : doc
+
   /** The doc a write of one doc starts from: the first match of the caller's filter, sort and read options. */
   const readOne = (filter: Filter<Document>, opts: ReadInput & { sort?: FindOptions['sort'] }, fields: Document | undefined) =>
     collection.findOne(filter, { ...filterRead(opts), ...(opts.sort ? { sort: opts.sort } : {}), projection: fields })
@@ -386,7 +390,8 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
   /**
    * An upsert that found no doc: inserts by the caller's filter plus `absent`, so it never updates a doc it did not
    * read. Answers the inserted doc (by `fields`), or `AGAIN` when a doc the filter matches was inserted meanwhile.
-   * `own` is the `_id` the upsert names besides the filter's (`$setOnInsert._id`, the replacement's `_id`).
+   * `own` is the `_id` the upsert names besides the filter's (`$setOnInsert._id`, the replacement's `_id`). `hidden`:
+   * an update inserted the doc hidden (see `WriteHooks.update`), and it is tagged before the number goes.
    */
   const insertMissing = async (
     filter: Filter<Document>,
@@ -394,13 +399,15 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     opts: ReadInput & WriteInput,
     ticket: WriteTicket,
     fields: Document | undefined,
+    hidden: boolean,
     write: (filter: Filter<Document>, options: FindOneAndUpdateOptions & FindOneAndReplaceOptions) => Promise<Document | null>,
   ): Promise<Document | typeof AGAIN> => {
     // The inserted doc's `_id`: the filter's when it names a string one, else the upsert's own (see requireUpsertId).
     ticket.assertAlive([typeof (filter as Document)._id === 'string' ? (filter as Document)._id : own])
     try {
-      const after = await write({ $and: [filter, absent] }, { ...docWrite(opts, capMs), projection: fields, returnDocument: 'after', upsert: true })
-      if (!after) return AGAIN
+      const written = await write({ $and: [filter, absent] }, { ...docWrite(opts, capMs), projection: fields, returnDocument: 'after', upsert: true })
+      if (!written) return AGAIN
+      const after = hidden ? withTags(written, await hooks.settleTags(written._id, ticket, { session: opts.session })) : written
       hooks.inserted(after as Doc)
       return after
     } catch (e) {
@@ -464,7 +471,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       const before = await readOne(filter, opts, projection)
       if (!before) {
         if (!opts.upsert) return { matched: 0 }
-        const after = await insertMissing(filter, (doc as Document)._id, opts, ticket, projection, (f, w) => collection.findOneAndReplace(f, hooks.replace(doc, ticket), w))
+        const after = await insertMissing(filter, (doc as Document)._id, opts, ticket, projection, false, (f, w) => collection.findOneAndReplace(f, hooks.replace(doc, ticket), w))
         return after === AGAIN ? AGAIN : { matched: 0, upsertedId: after._id }
       }
       await ticket.ahead([before as Doc])
@@ -485,18 +492,20 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     if (opts.upsert) requireUpsertId(filter, (u as Document).$setOnInsert?._id)
     stamp(u, probe)
     const moves = hooks.moves(u as Record<string, unknown>)
+    const retag = hooks.retags(u as Record<string, unknown>)
     return once(opts.session, async (ticket) => {
       const before = await readOne(filter, opts, projection)
       if (!before) {
         if (!opts.upsert) return { matched: 0 }
-        const after = await insertMissing(filter, (u as Document).$setOnInsert?._id, opts, ticket, projection, (f, w) => collection.findOneAndUpdate(f, stamp(u, ticket), w))
+        const after = await insertMissing(filter, (u as Document).$setOnInsert?._id, opts, ticket, projection, !!rules, (f, w) => collection.findOneAndUpdate(f, stamp(u, ticket), w))
         return after === AGAIN ? AGAIN : { matched: 0, upsertedId: after._id }
       }
       await ticket.ahead([before as Doc])
       if (moves) await hooks.leaving([before as Doc], ticket, { session: opts.session })
       ticket.assertAlive([before._id])
-      const after = await collection.findOneAndUpdate(at(filter, before), stamp(u, ticket), { ...docWrite(opts, capMs), projection, returnDocument: 'after' })
-      if (!after) return AGAIN
+      const written = await collection.findOneAndUpdate(at(filter, before), stamp(u, ticket), { ...docWrite(opts, capMs), projection, returnDocument: 'after' })
+      if (!written) return AGAIN
+      const after = retag ? withTags(written, await hooks.settleTags(before._id, ticket, { session: opts.session })) : written
       hooks.updated([before as Doc], [after as Doc])
       return { matched: 1 }
     })
@@ -579,6 +588,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       const merged = mergeProjection(trackingFields, callerProjection)
       stamp(u, probe)
       const moves = hooks.moves(u as Record<string, unknown>)
+      const retag = hooks.retags(u as Record<string, unknown>)
       const wantBefore = returnDocument === 'before'
       // One read: the doc before (with the caller's fields when they want it back); the write answers the doc after.
       // The write is conditional on the number read, so the doc read is the doc the write changed.
@@ -587,19 +597,20 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
         const before = await readOne(filter, rest, wantBefore ? merged.projection : projection)
         if (!before) {
           if (!rest.upsert) return null
-          const after = await insertMissing(filter, (u as Document).$setOnInsert?._id, rest, ticket, afterFields, (f, w) => collection.findOneAndUpdate(f, stamp(u, ticket), w))
+          const after = await insertMissing(filter, (u as Document).$setOnInsert?._id, rest, ticket, afterFields, !!rules, (f, w) => collection.findOneAndUpdate(f, stamp(u, ticket), w))
           if (after === AGAIN) return AGAIN
           return wantBefore ? null : stripPaths(after, merged.strip)
         }
         await ticket.ahead([before as Doc])
         if (moves) await hooks.leaving([before as Doc], ticket, { session })
         ticket.assertAlive([before._id])
-        const after = await collection.findOneAndUpdate(at(filter, before), stamp(u, ticket), {
+        const written = await collection.findOneAndUpdate(at(filter, before), stamp(u, ticket), {
           ...docWrite(rest, capMs),
           projection: afterFields,
           returnDocument: 'after',
         })
-        if (!after) return AGAIN
+        if (!written) return AGAIN
+        const after = retag ? withTags(written, await hooks.settleTags(before._id, ticket, { session })) : written
         hooks.updated([before as Doc], [after as Doc])
         return stripPaths(wantBefore ? before : after, merged.strip)
       })
@@ -620,6 +631,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       const { session } = opts
       stamp(u, probe)
       const moves = hooks.moves(u as Record<string, unknown>)
+      const retag = hooks.retags(u as Record<string, unknown>)
       // Read once, whole: a doc still matching after its write must not come round again in a later batch.
       const before = await collection.find(filter, { ...filterRead(opts), projection }).toArray()
       // Without a session the writes of a pass run side by side; a session takes one operation at a time.
@@ -650,6 +662,16 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
             } else if (r) missed.push(docs[k])
           }
           matched += written.length
+          // The docs written hidden are tagged before the number goes (a failure is thrown after the signal).
+          if (retag) {
+            for (const [k, d] of written.entries()) {
+              try {
+                after[k] = withTags(after[k], await hooks.settleTags(d._id, ticket, { session }))
+              } catch (e) {
+                failure ??= { status: 'rejected', reason: e }
+              }
+            }
+          }
           if (moves) hooks.updated(written as Doc[], after as Doc[])
           else hooks.touched(written as Doc[])
           if (failure) throw failure.reason

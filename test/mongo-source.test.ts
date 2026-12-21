@@ -1176,6 +1176,18 @@ describe('mongoSource by tags', () => {
     }
   })
 
+  it('a doc an upsert inserted, and one an update moved to another owner, are tagged: the version check passes and each reaches its owner', async () => {
+    const { source, collection, settle } = await setup()
+    const w = tracked(source)
+    await w.updateOne({ _id: 'a' as any }, { $set: { owner: 'u1', scope: 's1', title: 'A' } }, { upsert: true })
+    await w.insertOne(note('b'))
+    await w.updateOne({ _id: 'b' as any }, { $set: { owner: 'u2' } })
+    settle()
+    expect(await collection.countDocuments({ _tags: '~retag' })).toBe(0)
+    expect((await drain(source, { user: 'u1' }, null, 10)).pages.flat()).toEqual(['a'])
+    expect((await drain(source, { user: 'u2' }, null, 10)).pages.flat()).toEqual(['b'])
+  })
+
   it('a caller without tags gets an empty page that ends the stream, no error', async () => {
     const { source, put, settle } = await setup({ snapshotIndex: { n: 1 } })
     await put(note('a'))

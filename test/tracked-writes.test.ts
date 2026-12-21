@@ -130,12 +130,13 @@ function setupSpied() {
 }
 
 describe('tracked upsert', () => {
-  // An update does not compute tags yet (the update that touches the rules hides the doc, then tags it):
-  // these tests pin the stamping and the log, not the tags of an updated or upserted doc.
-  it('upsert inserts with a stamped updatedAt and logs nothing', async () => {
-    const { t, real, events } = setup()
+  it("upsert inserts with a stamped updatedAt, tags the doc and signals its tags, and logs nothing", async () => {
+    const { t, real, signals, events } = setup()
     expect(await t.updateOne({ _id: 'n1' as any }, { $set: { owner: 'u1', scope: 'a', title: 't' } }, { upsert: true })).toBe(1)
-    expect(await real.findOne({ _id: 'n1' as any })).toEqual({ _id: 'n1', owner: 'u1', scope: 'a', title: 't', updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(await real.findOne({ _id: 'n1' as any })).toEqual({
+      _id: 'n1', owner: 'u1', scope: 'a', title: 't', updatedAt: new Date(5_000), _n: expect.any(Number), ...tagsOf('u1'),
+    })
+    expect(signals).toEqual([['owner:u1']])
     expect(await events()).toEqual([])
   })
 
@@ -144,15 +145,18 @@ describe('tracked upsert', () => {
     await put({ _id: 'a', owner: 'u1', scope: 'a' })
     expect(await t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { upsert: true })).toBe(1)
     expect(await real.countDocuments()).toBe(1)
-    expect(await real.findOne({ _id: 'a' as any })).toMatchObject({ _id: 'a', owner: 'u2', scope: 'a', updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(await real.findOne({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u2', scope: 'a', updatedAt: new Date(5_000), _n: expect.any(Number), ...tagsOf('u2') })
     expect((await events())[0]).toMatchObject({ id: 'a', tags: ['owner:u1'] })
-    expect(signals.flat()).toContain('owner:u1')
+    expect(signals.flat().sort()).toEqual(['owner:u1', 'owner:u2'])
   })
 
   it('upsert takes the _id from $setOnInsert', async () => {
-    const { t, real } = setup()
+    const { t, real, signals } = setup()
     expect(await t.updateOne({ owner: 'u3', title: 'x' }, { $set: { scope: 'a' }, $setOnInsert: { _id: 'n2', updatedAt: new Date(1) } } as any, { upsert: true })).toBe(1)
-    expect(await real.findOne({ _id: 'n2' as any })).toEqual({ _id: 'n2', owner: 'u3', title: 'x', scope: 'a', updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(await real.findOne({ _id: 'n2' as any })).toEqual({
+      _id: 'n2', owner: 'u3', title: 'x', scope: 'a', updatedAt: new Date(5_000), _n: expect.any(Number), ...tagsOf('u3'),
+    })
+    expect(signals).toEqual([['owner:u3']])
   })
 
   it('upsert without a string _id throws before any driver call', async () => {
@@ -236,40 +240,66 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     expect(signals.flat()).toContain('owner:u1')
   })
 
-  it('findOneAndUpdate reads once: the doc before the write; the write answers the doc after', async () => {
+  it('findOneAndUpdate reads once: the doc before the write; the write answers the doc after; tagging reads once more', async () => {
     const { t, put, spy } = setupSpied()
     await put({ _id: 'a', owner: 'u1', scope: 'a', title: 't' })
     for (const opts of [{}, { returnDocument: 'after' as const }, { projection: { title: 1 } }, { projection: { title: 1 }, returnDocument: 'after' as const }]) {
-      for (const u of [{ $set: { title: 'x' } }, { $set: { owner: 'u2' } }, { $set: { owner: 'u1' } }]) {
+      for (const [u, reads] of [[{ $set: { title: 'x' } }, 1], [{ $set: { owner: 'u2' } }, 2], [{ $set: { owner: 'u1' } }, 2]] as const) {
         spy.reset()
         await t.findOneAndUpdate({ _id: 'a' as any }, u, opts)
-        expect(spy.reads()).toBe(1)
+        expect(spy.reads()).toBe(reads)
       }
     }
     spy.reset()
     await t.findOneAndUpdate({ _id: 'b' as any }, { $set: { owner: 'u5' } }, { upsert: true, returnDocument: 'after' })
-    expect(spy.reads()).toBe(1)
+    expect(spy.reads()).toBe(2)
     spy.reset()
     await t.findOneAndUpdate({ _id: 'c' as any }, { $set: { owner: 'u6' } }, { upsert: true })
-    expect(spy.reads()).toBe(1)
+    expect(spy.reads()).toBe(2)
   })
 
-  it('findOneAndUpdate with upsert inserts', async () => {
-    const { t, real } = setup()
+  it('an update that changes the field of a rule tags the doc anew and logs its departure under the old tags', async () => {
+    const { t, real, put, signals, events } = setup()
+    await put({ _id: 'a', owner: 'u1', scope: 'a', title: 't' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after' })).toMatchObject(tagsOf('u2'))
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject({ owner: 'u2', ...tagsOf('u2') })
+    expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    expect(signals).toEqual([['owner:u1', 'owner:u2']])
+    await t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u3' } })
+    await t.updateMany({ _id: 'a' as any }, { $set: { owner: 'u4' } })
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject(tagsOf('u4'))
+    expect((await events()).map((e) => e.tags)).toEqual([['owner:u1'], ['owner:u2'], ['owner:u3']])
+  })
+
+  it('an update that leaves the rules alone writes once and keeps the tags', async () => {
+    const { t, real, put, spy } = setupSpied()
+    await put({ _id: 'a', owner: 'u1', title: 't' })
+    spy.reset()
+    await t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } })
+    expect(spy.calls.findOneAndUpdate).toBe(1)
+    expect(spy.calls.updateOne).toBeUndefined()
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject(tagsOf('u1'))
+  })
+
+  it('findOneAndUpdate with upsert inserts and signals the new tags; the doc it answers carries them, not the hiding one', async () => {
+    const { t, real, signals } = setup()
     expect(await t.findOneAndUpdate({ _id: 'n' as any }, { $set: { owner: 'u7' } }, { upsert: true })).toBeNull()
     expect(await t.findOneAndUpdate({ _id: 'm' as any }, { $set: { owner: 'u8' } }, { upsert: true, returnDocument: 'after', projection: { owner: 1 } })).toEqual({ _id: 'm', owner: 'u8' })
-    expect(await real.countDocuments()).toBe(2)
+    expect(await t.findOneAndUpdate({ _id: 'k' as any }, { $set: { owner: 'u9' } }, { upsert: true, returnDocument: 'after', projection: { _tags: 1 } })).toEqual({ _id: 'k', _tags: ['owner:u9'] })
+    expect(await real.countDocuments()).toBe(3)
+    expect(signals).toEqual([['owner:u7'], ['owner:u8'], ['owner:u9']])
   })
 
-  it("findOneAndUpdate with upsert and 'after' that does not move reads once", async () => {
-    const { t, real, spy } = setupSpied()
+  it("findOneAndUpdate with upsert and 'after' that does not move tags the doc it inserts and signals its tags", async () => {
+    const { t, real, signals, spy } = setupSpied()
     spy.reset()
     expect(await t.findOneAndUpdate({ _id: 'p' as any, owner: 'u9' }, { $set: { title: 't' } }, { upsert: true, returnDocument: 'after', projection: { title: 1 } })).toEqual({
       _id: 'p',
       title: 't',
     })
-    expect(spy.reads()).toBe(1) // the read that finds no doc; the insert answers the doc
-    expect(await real.findOne({ _id: 'p' as any })).toEqual({ _id: 'p', owner: 'u9', title: 't', updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(spy.reads()).toBe(2) // the read that finds no doc, then the one that tags the doc inserted (hidden)
+    expect(await real.findOne({ _id: 'p' as any })).toEqual({ _id: 'p', owner: 'u9', title: 't', updatedAt: new Date(5_000), _n: expect.any(Number), ...tagsOf('u9') })
+    expect(signals).toEqual([['owner:u9']])
   })
 
   it('findOneAndUpdate with upsert reads nothing after the insert without tag rules', async () => {

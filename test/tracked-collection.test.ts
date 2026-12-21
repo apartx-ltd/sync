@@ -214,8 +214,7 @@ describe('trackedCollection', () => {
     })
     expect(await c.replaceOne({ _id: 'n2' }, { owner: 'u2' }, { upsert: true })).toMatchObject({ upsertedCount: 1, upsertedId: 'n2' })
     expect(await real.countDocuments()).toBe(2)
-    // The replacement tags the doc it inserts; an update does not compute tags yet.
-    expect(signals.flat().sort()).toEqual(['owner:u2'])
+    expect(signals.flat().sort()).toEqual(['owner:u1', 'owner:u2'])
   })
 
   it('reads pass straight through', async () => {

@@ -160,7 +160,8 @@ describe('tracked writes in a session', () => {
       await session.endSession()
     }
     expect(new Set(calls.map((c) => c.method))).toEqual(
-      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete']),
+      // `updateOne`: the tags stamped on a doc the write hid.
+      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete', 'updateOne']),
     )
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBeGreaterThan(0)

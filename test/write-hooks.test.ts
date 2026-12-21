@@ -179,11 +179,25 @@ describe('writeHooks', () => {
     const t = { n: 7 }
     expect(hooks.insert({ _id: 'a', _n: 1, _tags: ['x'], _tv: 9 }, t)).toEqual({ _id: 'a', _n: 7, updatedAt: new Date(START), _tags: [], _tv: 1 })
     expect(hooks.insert({ _id: 'a', owner: 'u1' }, t)).toEqual({ _id: 'a', owner: 'u1', _n: 7, updatedAt: new Date(START), _tags: ['owner:u1'], _tv: 1 })
+    // An update that cannot change the tags hides only a doc it inserts; one that can hides the doc it writes.
+    const hidden = { _tags: ['~retag'], _tv: 1 }
     expect(hooks.update({ $set: { x: 1 }, $setOnInsert: { _n: 1, updatedAt: 0, y: 2 } }, t)).toEqual({
       $set: { x: 1, updatedAt: new Date(START), _n: 7 },
+      $setOnInsert: { y: 2, ...hidden },
+    })
+    expect(hooks.update({ $inc: { x: 1 }, $setOnInsert: { updatedAt: 0 } }, t)).toEqual({
+      $inc: { x: 1 },
+      $set: { updatedAt: new Date(START), _n: 7 },
+      $setOnInsert: hidden,
+    })
+    expect(hooks.update({ $set: { owner: 'u2' }, $setOnInsert: { y: 2, _tv: 5 } }, t)).toEqual({
+      $set: { owner: 'u2', updatedAt: new Date(START), _n: 7, ...hidden },
       $setOnInsert: { y: 2 },
     })
-    expect(hooks.update({ $inc: { x: 1 }, $setOnInsert: { updatedAt: 0 } }, t)).toEqual({ $inc: { x: 1 }, $set: { updatedAt: new Date(START), _n: 7 } })
+    expect(hooks.update({ $set: { _tags: ['owner:u9'] } }, t)).toEqual({ $set: { updatedAt: new Date(START), _n: 7, ...hidden } })
+    expect([{ $set: { title: 'x' } }, { $set: { owner: 'u2' } }, { $unset: { 'owner.x': 1 } }, { $foo: {} }, { $set: { scope: 's2' } }].map((m) => hooks.retags(m))).toEqual([
+      false, true, true, true, false,
+    ])
     expect(hooks.replace({ x: 1 }, t)).toEqual({ x: 1, updatedAt: new Date(START), _n: 7, _tags: [], _tv: 1 })
     expect(hooks.unchanged({ _id: 'a', _n: 3 })).toEqual({ _n: 3 })
     expect(hooks.unchanged({ _id: 'a' })).toEqual({ _n: null })

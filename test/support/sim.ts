@@ -451,7 +451,9 @@ const MONGO_EPOCH = Date.UTC(2100, 0, 1)
  */
 const LAG = 10_000
 
-type StoredNote = Note & { updatedAt: Date }
+type StoredNote = Note & { updatedAt: Date; _tags?: string[]; _tv?: number }
+/** A doc a write hid (`~retag`) until it is tagged: no one sees it. */
+const hidden = (d: Record<string, unknown>) => Array.isArray(d._tags) && d._tags.includes('~retag')
 /** `tracked()` takes driver filters, whose default typing wants an ObjectId `_id`. */
 const byId = (id: string): Filter<any> => ({ _id: id })
 type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource<Ctx, Note> }
@@ -542,9 +544,10 @@ function mongoBackend(
     },
     async docs() {
       const docs = new Map<string, Note>()
-      // As the clients get them: without `updatedAt` (left out by `fields`), with `_n`.
+      // As the clients get them: without `updatedAt` (left out by `fields`) and the tags, with `_n`.
       for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
-        const { updatedAt: _, ...doc } = d as StoredNote
+        if (hidden(d)) continue
+        const { updatedAt: _, _tags: __, _tv: ___, ...doc } = d as StoredNote
         docs.set(doc._id, doc as Note)
       }
       return docs
@@ -577,7 +580,9 @@ function mongoBackend(
               returnDocument: 'after',
             })
             if (!after) continue
-            hooks.updated([before as Note], [after as Note])
+            // A write that can change the tags hid the doc: tagged before the number goes.
+            const tags = hooks.retags(modifier) ? await hooks.settleTags(_id, ticket) : null
+            hooks.updated([before as Note], [{ ...after, ...tags } as Note])
             return
           }
         } finally {
@@ -1122,9 +1127,13 @@ class Simulation {
         if (typeof value !== 'function') return value
         if (typeof prop !== 'string' || !WRITE_METHODS.has(prop)) return value.bind(target)
         return async (...args: unknown[]) => {
-          await sim.gate('write', proc)
-          // A late write stamped again: only the number is set, on docs still carrying the late one.
           const set = (args[1] as { $set?: object } | undefined)?.$set
+          // The tags stamped on a doc a write hid (`settleTags`) pass without a gate: a gate draws from the run's
+          // random stream, and every pinned seed's history would change. Parking between the hiding write and the
+          // tags is the overtake case, a profile of its own.
+          const tagging = prop === 'updateOne' && !!set && Object.keys(set).sort().join() === '_tags,_tv'
+          if (!tagging) await sim.gate('write', proc)
+          // A late write stamped again: only the number is set, on docs still carrying the late one.
           const restamp = prop === 'updateMany' && !!set && Object.keys(set).join() === '_n'
           if (restamp) sim.count('restamped')
           const task = tasks.getStore()
@@ -1220,8 +1229,9 @@ class Simulation {
     for (const id of [...new Set(list)].sort()) {
       const stored = await raw.findOne(byId(id))
       let doc: Note | null = null
-      if (stored) {
-        const { updatedAt: _, ...rest } = stored as StoredNote
+      // A doc a write hid until it is tagged again is visible to no one: as good as absent.
+      if (stored && !hidden(stored)) {
+        const { updatedAt: _, _tags: __, _tv: ___, ...rest } = stored as StoredNote
         doc = rest as Note
       }
       const last = this.history.get(id)?.at(-1)?.doc ?? null
@@ -1412,7 +1422,8 @@ class Simulation {
   async docsById(ids: string[]): Promise<Map<string, Note>> {
     const docs = new Map<string, Note>()
     for (const d of await this.raw!.find({ _id: { $in: ids } }).sort({ _id: 1 }).toArray()) {
-      const { updatedAt: _, ...doc } = d as StoredNote
+      if (hidden(d)) continue
+      const { updatedAt: _, _tags: __, _tv: ___, ...doc } = d as StoredNote
       docs.set(doc._id, doc as Note)
     }
     return docs

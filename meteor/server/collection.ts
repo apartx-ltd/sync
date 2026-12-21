@@ -272,6 +272,8 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket), rest)
         if (!count(result)) continue
         if (moves) {
+          // A write that can change the doc's tags hid it: it is tagged before the number goes.
+          if (!replacement && hooks.retags(modifier)) await hooks.settleTags(before._id, ticket)
           const after = await this.#after(before)
           if (after) hooks.updated([before], [after])
           return result
@@ -397,6 +399,8 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         })
         const written = docs.filter((_, k) => results[k]?.status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
         total += written.length
+        // Docs written hidden (the modifier can change their tags) are tagged before the number goes.
+        if (hooks.retags(modifier)) for (const d of written) await hooks.settleTags(d._id, ticket)
         if (written.length > 0) await this.#signalWritten(written, moves)
         const failure = results.find((r): r is PromiseRejectedResult => r?.status === 'rejected')
         if (failure) throw failure.reason
@@ -490,6 +494,8 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       if ((await this.#read(sel, { _id: 1 }, 1)).length === 0) throw e
       return AGAIN
     }
+    // An update inserts the doc hidden: it is tagged before the number goes.
+    if (!replacement) await hooks.settleTags(result.insertedId ?? id, ticket)
     const [inserted] = await this.#project({ _id: result.insertedId ?? id })
     if (inserted) hooks.inserted(inserted)
     return options._returnObject ? result : result.numberAffected
