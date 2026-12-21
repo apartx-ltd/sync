@@ -95,14 +95,14 @@ const WRITES = new Set(['updateOne', 'updateMany', 'replaceOne', 'deleteOne', 'd
 /** A write filter without the condition on the number the doc was read with (`{ _n: v }`, v a number or null). */
 function unconditional(filter: Document): Document {
   const isCondition = (v: unknown) => v === null || typeof v === 'number'
-  if (Array.isArray(filter.$and)) {
-    return { ...filter, $and: filter.$and.filter((f: Document) => !(Object.keys(f).length === 1 && '_n' in f && isCondition(f._n))) }
-  }
-  if ('_n' in filter && isCondition(filter._n)) {
-    const { _n: _, ...rest } = filter
+  // The condition on the number only: `unchanged` also conditions on the rules version (`_tv`), which stays.
+  const strip = (f: Document): Document => {
+    if (!('_n' in f && isCondition(f._n))) return f
+    const { _n: _, ...rest } = f
     return rest
   }
-  return filter
+  if (Array.isArray(filter.$and)) return { ...filter, $and: filter.$and.map(strip).filter((f: Document) => Object.keys(f).length > 0) }
+  return strip(filter)
 }
 
 

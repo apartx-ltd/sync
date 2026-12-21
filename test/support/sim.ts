@@ -601,15 +601,15 @@ function mongoBackend(
           return
         }
         await ticket.ahead([before as Note])
-        if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
+        if (hooks.moves(modifier, before as Note)) await hooks.leaving([before as Note], ticket)
         ticket.assertAlive([_id])
-        const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
+        const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket, before as Note), {
           projection: hooks.projection,
           returnDocument: 'after',
         })
         if (!after) continue
-        // A write that can change the tags hid the doc: tagged before the number goes.
-        const tags = hooks.retags(modifier) ? await hooks.settleTags(_id, ticket) : null
+        // A write that can change the tags, or met a doc tagged under other rules, hid the doc: tagged before the number goes.
+        const tags = hooks.retags(modifier, before as Note) ? await hooks.settleTags(_id, ticket) : null
         hooks.updated([before as Note], [{ ...after, ...tags } as Note])
         return
       }

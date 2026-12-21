@@ -441,6 +441,24 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual((await Profiles.untracked().findOne({ _id: rep.insertedId } as any))!._tags, [`_id:${rep.insertedId}`])
   })
 
+  it('a plain update of a doc tagged under other rules hides it and tags it under these, single and multi', async () => {
+    // Tagged under rules version 2, by a tag these rules (version 1) do not give.
+    const other = { _tags: ['ownerId:u1', 'team:t1'], _tv: 2 }
+    await Notes.untracked().insertMany([
+      { ...other, _id: 'a', ownerId: 'u1', projectId: 'p1' },
+      { ...other, _id: 'b', ownerId: 'u1', projectId: 'p1' },
+      { ...TAGGED, _id: 'c', ownerId: 'u1', projectId: 'p1' },
+    ] as any[])
+    assert.equal(await Notes.updateAsync('a', { $set: { title: 't' } }), 1)
+    assert.equal(await Notes.updateAsync({ _id: { $in: ['b', 'c'] } }, { $set: { title: 't' } }, { multi: true }), 2)
+    for (const id of ['a', 'b', 'c']) {
+      const doc = await raw(id)
+      assert.deepEqual([doc!.title, doc!._tags, doc!._tv], ['t', ['ownerId:u1'], 1])
+    }
+    // A departure with every tag it had for each doc read under other rules; none for `c`.
+    assert.deepEqual((await removals()).map((e) => [e.id, e.tags]).sort(), [['a', ['ownerId:u1', 'team:t1']], ['b', ['ownerId:u1', 'team:t1']]])
+  })
+
   it('an update whose new tags cannot be read leaves the doc hidden, signals the tags it left and throws', async () => {
     await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     await assert.rejects(() => Notes.updateAsync('a', { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)

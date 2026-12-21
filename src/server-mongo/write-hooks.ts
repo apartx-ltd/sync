@@ -68,15 +68,19 @@ type Stamp = Pick<WriteTicket, 'n'>
 
 /**
  * The rules of `tracked()` as steps an application's own write layer calls around its driver calls. A write of
- * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its access
- * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive([doc._id])` →
- * the write filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers'
+ * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its tags or
+ * scope (`moves(modifier, doc)`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive([doc._id])` →
+ * the write (`update(modifier, ticket, doc)`; when `retags(modifier, doc)`, `settleTags` after it) filtered by
+ * `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers'
  * `writeTimeoutMs` → nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert
  * goes `begin` → `insert` → `ticket.assertAlive([stamped._id])` → the driver insert → `release`. Pass the `_id`s each write may change to
  * `assertAlive`: they are what `release` stamps again when the write landed too late.
  */
 export interface WriteHooks {
-  /** Fields a write must read before writing: `_id`, the number field, `_tags`, the fields of the tag rules, the membership fields. */
+  /**
+   * Fields a write must read before writing: `_id`, the number field, `_tags`, `_tv`, the fields of the tag rules,
+   * the membership fields.
+   */
   readonly projection: Record<string, 1>
   /**
    * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` (or
@@ -100,16 +104,20 @@ export interface WriteHooks {
   /**
    * The modifier with `updatedAt` and the number field added to `$set` (and dropped from `$setOnInsert`, where
    * they would conflict). With tag rules, the doc is hidden until `settleTags` tags it: `_tags: ['~retag']` and
-   * `_tv` go to `$set` when the modifier `retags`, else to `$setOnInsert` (a doc an upsert inserts). Throws on a
-   * replacement or pipeline update.
+   * `_tv` go to `$set` when `retags(modifier, before)`, else to `$setOnInsert` (a doc an upsert inserts). Pass
+   * `before`, the doc read for the write (by `projection`); without it a doc tagged under other rules is not
+   * caught. Throws on a replacement or pipeline update.
    */
-  update(modifier: Record<string, unknown>, t: Stamp): Record<string, unknown>
+  update(modifier: Record<string, unknown>, t: Stamp, before?: Doc): Record<string, unknown>
   /**
-   * Whether the modifier can change a field of the tag rules (or `_tags`/`_tv` themselves), or holds an operator
-   * this library does not know: the write hides the doc, and `settleTags` must follow it. Always `false` without
-   * tag rules.
+   * Whether the write hides the doc, and `settleTags` must follow it: the modifier can change a field of the tag
+   * rules (or `_tags`/`_tv` themselves) or holds an operator this library does not know, or `before` (the doc read
+   * for the write) was tagged under other rules than this process's (its `_tv` differs). Such a doc may carry tags
+   * by fields only the other rules read, which this process cannot see change: it is tagged again under these rules
+   * and carries their version, so readers under the other version refuse the collection (`stale_rules`) until
+   * `retag()` runs under theirs. Always `false` without tag rules.
    */
-  retags(modifier: Record<string, unknown>): boolean
+  retags(modifier: Record<string, unknown>, before?: Doc): boolean
   /**
    * The second half of a write that hid a doc (see `update`), before `t`'s number is released: reads the doc, tags
    * it by the rules, and stamps `_tags` and `_tv` on the number read, without changing `updatedAt`. The number stays
@@ -132,14 +140,18 @@ export interface WriteHooks {
    * only tags, it is not added to the replacement.
    */
   replace(doc: Record<string, unknown>, t: Stamp, o?: { id?: unknown }): Record<string, unknown>
-  /** The filter that makes the write conditional: the doc still carries the number it was read with. */
+  /**
+   * The filter that makes the write conditional: the doc still carries the number it was read with, and with tag
+   * rules the rules version (`_tv`) too.
+   */
   unchanged(before: Doc): Record<string, unknown>
   /**
    * Whether the modifier can change a field of the tag rules or a membership field, or holds an operator this
-   * library does not know. `false` means the matched docs cannot leave their tags or scope, so no departure needs
-   * logging. Always `false` without tag rules.
+   * library does not know, or `before` (the doc read for the write) was tagged under other rules (see `retags`).
+   * `false` means the doc cannot leave its tags or scope, so no departure needs logging. Always `false` without
+   * tag rules.
    */
-  moves(modifier: Record<string, unknown>): boolean
+  moves(modifier: Record<string, unknown>, before?: Doc): boolean
   /**
    * BEFORE the doc write: logs the departure of `before` (projections read for this write) under the ticket's
    * number, with every tag each doc had. Pass the write's `session` so the log entry joins its transaction. A
@@ -184,7 +196,7 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
   const { collection, rules, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
   const name = collection.collectionName
   const projection: Record<string, 1> = { _id: 1, [numberField]: 1 }
-  for (const f of [...(rules ? [TAGS, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
+  for (const f of [...(rules ? [TAGS, TAGS_VERSION, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
 
   /** The doc's tags a user may hold (a reserved `~` tag is no one's). */
   const visibleTags = (doc: Record<string, unknown> | null | undefined): string[] => heldTags(doc?.[TAGS])
@@ -228,7 +240,13 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
     }
     return false
   }
-  const retags = (modifier: Record<string, unknown>) => !!rules && touches(modifier, ruled)
+  /**
+   * A doc read for a write that was tagged under other rules than this process's (another `_tv`, or none): its tags
+   * may answer fields only the other rules read, which a write under these rules cannot see change. Such a write
+   * hides it and tags it under these rules, as a write that changes a rule field does.
+   */
+  const stale = (before: Doc | undefined) => !!rules && before !== undefined && before[TAGS_VERSION] !== rules.version
+  const retags = (modifier: Record<string, unknown>, before?: Doc) => !!rules && (touches(modifier, ruled) || stale(before))
 
   const numberOf = (doc: Doc) => {
     const v = doc[numberField]
@@ -446,9 +464,11 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
     for (const d of docs) h.ids.set(idKey(d._id), d._id)
   }
 
+  // With tag rules the rules version read is a condition too: a write decides by it whether to hide the doc.
   const unchanged = (before: Doc): Record<string, unknown> => {
     const v = before[numberField]
-    return { [numberField]: v === undefined ? null : v }
+    const at = { [numberField]: v === undefined ? null : v }
+    return rules ? { ...at, [TAGS_VERSION]: before[TAGS_VERSION] ?? null } : at
   }
 
   /** Whether the doc carries exactly these tags under this version. */
@@ -501,8 +521,8 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
 
     unchanged,
 
-    moves(modifier) {
-      return !!rules && touches(modifier, watched)
+    moves(modifier, before) {
+      return !!rules && (touches(modifier, watched) || stale(before))
     },
 
     retags,
@@ -547,15 +567,15 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
       return tagged({ ...doc, [updatedAt]: new Date(now()), [numberField]: t.n })
     },
 
-    update(modifier, t) {
+    update(modifier, t, before) {
       if (Array.isArray(modifier)) throw new Error('operator update required')
       const keys = Object.keys(modifier)
       if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
       const set = modifier.$set as Record<string, unknown> | undefined
-      // A write that can change the doc's tags hides it (`RETAG`) until `settleTags` tags it; an upsert hides the doc
-      // it inserts the same way. Any other update leaves the tags alone.
+      // A write that can change the doc's tags, or meets a doc tagged under other rules, hides it (`RETAG`) until
+      // `settleTags` tags it; an upsert hides the doc it inserts the same way. Any other update leaves the tags alone.
       const hide = rules ? { [TAGS]: [RETAG], [TAGS_VERSION]: rules.version } : {}
-      const retag = retags(modifier)
+      const retag = retags(modifier, before)
       const stamped: Record<string, unknown> = {
         ...modifier,
         $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n, ...(retag ? hide : {}) },

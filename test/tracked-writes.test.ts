@@ -611,6 +611,50 @@ describe('hide then tag on every update path', () => {
     expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
   })
 
+  it('a write over a doc tagged under other rules hides it and tags it under these, on every update path', async () => {
+    const { t, real, signals, events } = setup()
+    // Tagged under rules version 2, by a tag these rules (version 1) do not give.
+    const other = (id: string) => ({ _id: id, owner: 'u1', title: 't', _tags: ['owner:u1', 'team:t1'], _tv: 2 })
+    await real.insertMany(['a', 'b', 'c', 'd', 'e'].map(other) as any[])
+    await real.insertOne({ _id: 'f', owner: 'u1', title: 't', ...tagsOf('u1') } as any)
+    await t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } })
+    expect(await t.findOneAndUpdate({ _id: 'b' as any }, { $set: { title: 'x' } }, { returnDocument: 'after', projection: { _tags: 1, _tv: 1 } })).toEqual({ _id: 'b', ...tagsOf('u1') })
+    await t.bulkWrite([{ updateOne: { filter: { _id: 'c' }, update: { $set: { title: 'x' } } } }])
+    await t.replaceOne({ _id: 'd' as any }, { owner: 'u1', title: 'x' })
+    // One batch: `e` (other rules) and `f` (these rules) side by side.
+    expect(await t.updateMany({ _id: { $in: ['e', 'f'] } } as any, { $set: { title: 'x' } })).toBe(2)
+    for (const d of await real.find({}).toArray()) expect([d._id, d.title, d._tags, d._tv]).toEqual([d._id, 'x', ['owner:u1'], 1])
+    // A departure with every tag it had for each doc read under other rules; none for `f`.
+    expect((await events()).map((e) => [e.id, e.tags]).sort()).toEqual(['a', 'b', 'c', 'd', 'e'].map((id) => [id, ['owner:u1', 'team:t1']]))
+    expect(new Set(signals.flat())).toEqual(new Set(['owner:u1', 'team:t1']))
+  })
+
+  it('a rules version that changes between the read and the write makes the write miss and read again', async () => {
+    const { real, target } = setup()
+    await real.insertOne({ _id: 'a', owner: 'u1', title: 't', _n: 5, ...tagsOf('u1') } as any)
+    let raced = false
+    // Right before the write, the doc is tagged under other rules without a new number.
+    const collection = new Proxy(real, {
+      get(c, key) {
+        const v = Reflect.get(c, key)
+        if (key === 'findOneAndUpdate') {
+          return async (...args: any[]) => {
+            if (!raced) {
+              raced = true
+              await real.updateOne({ _id: 'a' as any }, { $set: { _tags: ['owner:u1', 'team:t1'], _tv: 2 } })
+            }
+            return (v as any).apply(c, args)
+          }
+        }
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const t = tracked({ options: { ...target.options, collection } })
+    expect(await t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } })).toBe(1)
+    expect(raced).toBe(true)
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject({ title: 'x', ...tagsOf('u1') })
+  })
+
   it("an insert through tracked() overwrites the caller's _tags and _tv", async () => {
     const { t, real } = setup()
     await t.insertOne({ _id: 'a', owner: 'u1', _tags: ['owner:u9', '~retag'], _tv: 7 })

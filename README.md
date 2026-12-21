@@ -398,7 +398,7 @@ const chats = sync.publish(chatsDef, {
 
 **Updates that change tags.** An update whose modifier touches a field of the rules (a field rule's `field`,
 one of `tags.fields`, `_tags` or `_tv`), or holds an operator the library does not know, cannot know the new tags
-before MongoDB applies it. It is written with the same modifier plus `_tags: ['~retag']`, which hides the doc from
+before MongoDB applies it (nor can any update of a doc tagged under other rules, see below). It is written with the same modifier plus `_tags: ['~retag']`, which hides the doc from
 everyone, then the doc is read back, tagged and stamped by a second write, all under the write's change number:
 readers never pass the number before the doc is tagged. So a doc may be hidden for a moment, never visible by
 tags its fields do not give. Its departure is logged with every tag it had before. When tagging fails (a field
@@ -415,12 +415,26 @@ same error. In a pull the error is that stream's (`streams[i].error`), the other
 digest throws it. `fetchHandler` answers it with HTTP 503 and the Meteor methods with `Meteor.Error('stale_rules')`.
 The client keeps its data and tries again on its next round.
 
-To roll out new rules:
+**A write over a doc tagged under other rules.** Every tracked write reads the doc's `_tv` along with its tags.
+When it differs from this process's `rulesVersion`, the write treats the doc as one whose tags change: it logs the
+doc's departure with every tag it had, hides it (`~retag`), writes, then tags it under this process's rules and
+stamps this process's version, all under its change number. The write is conditional on the `_tv` it read, as on
+the number: should the version change in between, it reads the doc again. So a process still on old rules never
+leaves a doc visible by tags of newer rules that its write may have made wrong (it may change a field only the
+newer rules read): the doc carries the old version instead, and readers under the newer rules refuse the
+collection with `stale_rules`.
 
-1. raise `rulesVersion` and deploy the code to every process; from then on the collection answers `stale_rules`;
-2. run `await published.retag()` (or `source.retag()`), once the last process with the old rules is gone: a doc
-   one of them wrote meanwhile carries the old version and holds the collection back until the next `retag()`;
+To roll out new rules, in this order:
+
+1. raise `rulesVersion` and deploy the code to every process; from then on the collection answers `stale_rules`
+   (HTTP 503) to the readers of the new processes;
+2. once no process runs the old rules any more, run `await published.retag()`: every doc is tagged under the
+   newest rules;
 3. the streams go on: every device's stream of the collection resets and loads again under the new tags.
+
+During a mixed-version rollout, a write from a process still on the old rules tags its doc under the old version
+again: readers under the new rules answer 503 until `retag()` runs again under the newest rules. So `retag()`
+belongs after the code is everywhere; run it again if an old process wrote after it.
 
 A collection that existed before it had tag rules carries no `_tags`/`_tv`: run `backfill()`, then `retag()`,
 before serving it.
@@ -1200,15 +1214,16 @@ const server = createSyncServer<Ctx>({
   2. read the doc by `hooks.projection`;
   3. `ticket.ahead([doc])`: when the doc already carries this number or a higher one (another writer overtook
      this one), takes a fresh one above it, so a doc's number only grows;
-  4. when the write can take a doc out of its tags or scope (`moves(modifier)`, a delete, a replace),
+  4. when the write can take a doc out of its tags or scope (`moves(modifier, doc)`, a delete, a replace),
      `hooks.leaving([doc], ticket)` logs the departure under the ticket's number, with every tag the doc had,
      **before** the doc is written;
   5. `ticket.assertAlive([doc._id])` (the `_id`s the write may change: `release()` stamps them again should
      the write land too late), then the write, filtered by `{ ...filter, _id, ...hooks.unchanged(doc) }` (the doc
-     still carries the number it was read with) and with `maxTimeMS` no longer than the numbers'
-     `writeTimeoutMs`. Nothing matched: read again and repeat from step 3;
-  6. when the modifier can change the doc's tags (`retags(modifier)`), `hooks.update` has made the write hide the
-     doc (`_tags: ['~retag']`): `await hooks.settleTags(id, ticket)` reads it, tags it by the rules and stamps the
+     still carries the number and the rules version it was read with) and with `maxTimeMS` no longer than the
+     numbers' `writeTimeoutMs`. Nothing matched: read again and repeat from step 3;
+  6. when the write can change the doc's tags (`retags(modifier, doc)`: the modifier can, or the doc was tagged
+     under other rules), `hooks.update(modifier, ticket, doc)` has made the write hide the doc
+     (`_tags: ['~retag']`): `await hooks.settleTags(id, ticket)` reads it, tags it by the rules and stamps the
      tags, still before `release()`. Should it throw, the doc stays hidden: signal the tags it left
      (`hooks.removed([doc])`) and let `retag()` repair it. `insert` and `replace` stamp the tags themselves
      (`hooks.tagsOf(doc)` computes them).
@@ -1231,7 +1246,8 @@ try {
 }
 
 // update of one doc that may move (`moves` says whether the modifier can touch a field of the tag rules, a
-// membership field or an unknown operator). The write is conditional on the number the doc was read with.
+// membership field or an unknown operator, or the doc read was tagged under other rules). The write is
+// conditional on the number and the rules version the doc was read with.
 const ticket = await hooks.begin()
 try {
   for (;;) {
@@ -1239,12 +1255,12 @@ try {
     if (!before) break
     await ticket.ahead([before])
     const update = { $set: { ownerId } }
-    const modifier = hooks.update(update, ticket)
-    if (hooks.moves(update)) await hooks.leaving([before], ticket) // the trace first
+    const modifier = hooks.update(update, ticket, before)
+    if (hooks.moves(update, before)) await hooks.leaving([before], ticket) // the trace first
     ticket.assertAlive([id])
     const res = await col.updateOne({ _id: id, ...hooks.unchanged(before) }, modifier)
     if (res.matchedCount === 0) continue // someone wrote it meanwhile: read again
-    if (hooks.retags(update)) {
+    if (hooks.retags(update, before)) {
       try {
         await hooks.settleTags(id, ticket) // the doc was written hidden: tag it before the number goes
       } catch (e) {
@@ -1263,8 +1279,9 @@ try {
 // update that cannot move the doc: no trace, so `touched` signals what was read before.
 //   hooks.touched([before])
 
-// replace: `hooks.replace(newDoc, ticket)` is the stamped replacement; log the departure first, pass the
-// projection before and the new doc (with its `_id`) to `updated` after.
+// replace: `hooks.replace(newDoc, ticket, { id: before._id })` is the stamped replacement (`id` tags a
+// replacement without an `_id`, for a rule on `_id`); log the departure first, pass the projection before and the
+// new doc (with its `_id`) to `updated` after.
 
 // delete: log the departures first, then delete the docs still unchanged, then signal.
 const ticket = await hooks.begin()
@@ -1446,8 +1463,10 @@ library stored is answered `reset` (the device loads the stream again).
   written by 0.9 do not reach 0.10 readers; streams reset anyway on the upgrade.
 - **Updates touching a field of the tag rules** cost a second write (the doc is hidden, then tagged), and the
   built-in CRUD refuses them (`forbidden_field`).
-- **`writeHooks`**: `retags(modifier)`, `settleTags(id, ticket)` and `tagsOf(doc)` are new; a write layer of its
-  own must call `settleTags` after an update `retags` says hides the doc (see
+- **`writeHooks`**: `retags(modifier, doc)`, `settleTags(id, ticket)` and `tagsOf(doc)` are new; `projection`
+  and `unchanged` include `_tv`, and `update`, `moves` and `retags` take the doc read as their last argument (a
+  doc tagged under other rules is hidden and tagged anew); a write layer of its own must pass it, and call
+  `settleTags` after an update `retags` says hides the doc (see
   [Delegating to an existing operation layer](#delegating-to-an-existing-operation-layer)).
 - **Meteor**: a signal subscription whose context refuses the user, or fails, at its first read keeps listening,
   and a later `Sync.accessChanged` of the user can let it in.

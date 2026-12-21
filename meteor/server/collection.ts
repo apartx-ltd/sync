@@ -248,10 +248,11 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const sel = (Mongo.Collection as unknown as MeteorCollectionStatics)._rewriteSelector(selector)
     const replacement = !Object.keys(modifier ?? {}).some((k) => k.startsWith('$'))
     if (opts.multi) return this.#updateMulti(sel, modifier, replacement, opts)
-    // A replacement is tagged under the `_id` of the doc it replaces (a rule on `_id` included).
-    const stamp = (t: { n: number }, id?: string) => (replacement ? hooks.replace(modifier, t, { id }) : hooks.update(modifier, t))
+    // A replacement is tagged under the `_id` of the doc it replaces (a rule on `_id` included); an update decides by
+    // the doc read whether it hides it (a doc tagged under other rules is tagged anew).
+    const stamp = (t: { n: number }, before?: Doc, id?: string) =>
+      replacement ? hooks.replace(modifier, t, { id: before?._id ?? id }) : hooks.update(modifier, t, before)
     stamp(PROBE)
-    const moves = replacement || hooks.moves(modifier)
     const { upsert: _, ...rest } = opts
     const ticket = await hooks.begin()
     try {
@@ -259,22 +260,24 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         const [before] = await this.#project(sel)
         if (!before) {
           if (!opts.upsert) return opts._returnObject ? { numberAffected: 0 } : 0
-          const inserted = await this.#upsertInsert(sel, modifier, (id) => stamp(ticket, id), replacement, opts, ticket)
+          const inserted = await this.#upsertInsert(sel, modifier, (id) => stamp(ticket, undefined, id), replacement, opts, ticket)
           // A doc of the selector appeared since the read: it is written as an update, from a read of it.
           if (inserted === AGAIN) continue
           return inserted
         }
+        const moves = replacement || hooks.moves(modifier, before)
         await ticket.ahead([before])
         if (moves) await hooks.leaving([before], ticket)
         ticket.assertAlive([before._id])
-        // Applies only while the doc holds the number and tracked fields read; otherwise (changed, or gone from the
-        // selector) it reads again.
-        const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket, before._id), rest)
+        // Applies only while the doc holds the number and tracked fields read (its rules version included);
+        // otherwise (changed, or gone from the selector) it reads again.
+        const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket, before), rest)
         if (!count(result)) continue
         if (moves) {
-          // A write that can change the doc's tags hid it: it is tagged before the number goes. Should that fail,
-          // the doc stays hidden and the tags it left are signalled (its departure is in the log already).
-          if (!replacement && hooks.retags(modifier)) {
+          // A write that can change the doc's tags, or met a doc tagged under other rules, hid it: it is tagged
+          // before the number goes. Should that fail, the doc stays hidden and the tags it left are signalled (its
+          // departure is in the log already).
+          if (!replacement && hooks.retags(modifier, before)) {
             try {
               await hooks.settleTags(before._id, ticket)
             } catch (e) {
@@ -371,22 +374,21 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     if (replacement) throw new Error('updateAsync: multi with a replacement document is not supported')
     const hooks = this.hooks
     hooks.update(modifier, PROBE)
-    const moves = hooks.moves(modifier)
     const { _returnObject, multi: _, ...one } = opts
     const before = await this.#read(sel, hooks.projection)
     let total = 0
-    for (let i = 0; i < before.length; i += BATCH) total += await this.#updateBatch(sel, before.slice(i, i + BATCH), modifier, moves, one)
+    for (let i = 0; i < before.length; i += BATCH) total += await this.#updateBatch(sel, before.slice(i, i + BATCH), modifier, one)
     return _returnObject ? { numberAffected: total } : total
   }
 
   /**
    * One batch of a multi update under one change number. Each pass: `ahead` over the docs, the departure of every
-   * doc logged when the modifier can move them, then every doc written on its own guard (the number and tracked
-   * fields read), side by side. The docs whose guard missed are read again under the selector and written in
-   * another pass, so a non-idempotent modifier applies once per doc; a doc that left the selector is dropped.
-   * ATTEMPTS passes, then `retry`. Signals each pass's docs; returns the count written.
+   * doc logged that the modifier can move or that was tagged under other rules, then every doc written on its own
+   * guard (the number and tracked fields read), side by side. The docs whose guard missed are read again under the
+   * selector and written in another pass, so a non-idempotent modifier applies once per doc; a doc that left the
+   * selector is dropped. ATTEMPTS passes, then `retry`. Signals each pass's docs; returns the count written.
    */
-  async #updateBatch(sel: Record<string, any>, read: Doc[], modifier: any, moves: boolean, write: any): Promise<number> {
+  async #updateBatch(sel: Record<string, any>, read: Doc[], modifier: any, write: any): Promise<number> {
     const hooks = this.hooks
     const ticket = await hooks.begin()
     let total = 0
@@ -395,31 +397,30 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
       for (let pass = 0; docs.length > 0; pass++) {
         if (pass === ATTEMPTS) throw new SyncError('retry', `Sync.Collection(${this.#name()}): the doc kept changing during the write`)
         await ticket.ahead(docs)
-        if (moves) await hooks.leaving(docs, ticket)
+        const moving = docs.filter((d) => hooks.moves(modifier, d))
+        if (moving.length > 0) await hooks.leaving(moving, ticket)
         ticket.assertAlive()
-        const stamped = hooks.update(modifier, ticket)
         // WIDTH writes side by side; every started write settles before the number is released, a failed one
         // included. Liveness is checked right before each write, so a pause mid-pass starts no write under a
-        // reaped number.
+        // reaped number. Each doc's modifier hides it when it was tagged under other rules.
         const results = await settleAll(docs, WIDTH, (d) => {
           ticket.assertAlive([d._id])
-          return (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, stamped, write)
+          return (super.updateAsync as any)({ $and: [sel, this.#guard(d)] }, hooks.update(modifier, ticket, d), write)
         })
         const written = docs.filter((_, k) => results[k]?.status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
         total += written.length
         let failure = results.find((r): r is PromiseRejectedResult => r?.status === 'rejected')
-        // Docs written hidden (the modifier can change their tags) are tagged before the number goes: each one, a
-        // failed doc stays hidden and its error is thrown after the others are tagged and signalled.
-        if (hooks.retags(modifier)) {
-          for (const d of written) {
-            try {
-              await hooks.settleTags(d._id, ticket)
-            } catch (e) {
-              failure ??= { status: 'rejected', reason: e }
-            }
+        // Docs written hidden are tagged before the number goes: each one, a failed doc stays hidden and its error
+        // is thrown after the others are tagged and signalled.
+        for (const d of written) {
+          if (!hooks.retags(modifier, d)) continue
+          try {
+            await hooks.settleTags(d._id, ticket)
+          } catch (e) {
+            failure ??= { status: 'rejected', reason: e }
           }
         }
-        if (written.length > 0) await this.#signalWritten(written, moves)
+        if (written.length > 0) await this.#signalWritten(written, written.some((d) => hooks.moves(modifier, d)))
         if (failure) throw failure.reason
         const missed = docs.filter((_, k) => !count((results[k] as PromiseFulfilledResult<unknown>).value))
         if (missed.length === 0) break

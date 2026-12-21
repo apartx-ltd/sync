@@ -293,7 +293,7 @@ describe('mongoSyncServer', () => {
     expect(Notes.source.rules?.fields).toEqual(['projectId'])
     // The scope field is a membership field, the field of a rule too: the removal log matches scopes on them.
     expect(Notes.source.options.membershipFields).toEqual(['projectId'])
-    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, _tags: 1, projectId: 1 })
+    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, _tags: 1, _tv: 1, projectId: 1 })
     Notes.hooks.inserted({ _id: 'n1', projectId: 'p9', _tags: ['projectId:p9'] })
     expect(signals).toEqual([{ collection: 'notes', keys: ['projectId:p9'] }])
     for (const m of ['insertMany', 'replaceOne', 'findOneAndUpdate', 'findOneAndDelete', 'bulkWrite', 'deleteMany', 'updateMany']) {

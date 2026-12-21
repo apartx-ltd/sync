@@ -304,6 +304,35 @@ describe('retag()', { timeout: 30_000 }, () => {
     await expect(source.retag()).rejects.toThrow('tag rules')
   })
 
+  it('a plain update by a process on older rules, of a field only the newer rules read, never leaves the doc visible by its old tag', async () => {
+    // v2 adds the rule field `team`; retag() runs under v2.
+    const s = await setup({ rulesVersion: 2, team: true })
+    await s.collection.insertOne({ _id: 'a', owner: 'u1', team: 't1', _tags: ['owner:u1'], _tv: 1, _n: 1 } as any)
+    expect(await s.source.retag()).toEqual({ checked: 1, fixed: 1, failed: 0 })
+    expect(await s.doc('a')).toMatchObject({ _tags: ['owner:u1', 'team:t1'], _tv: 2 })
+    const t1 = { user: 'x', teams: ['t1'] }
+    const t2 = { user: 'y', teams: ['t2'] }
+    const read = (ctx: Ctx, checkpoint: unknown = null) => s.source.pull(ctx, { scope: null, checkpoint, limit: 100 })
+    const first = await read(t1)
+    expect(live(first.changes)).toEqual(['a'])
+    // A process still on v1 (no `team` rule) sets `team`: under its rules nothing it reads moves.
+    const v1 = mongoSource<Ctx, Note>({ ...s.source.options, access: [{ field: 'owner', values: (c) => [c.user] }], rulesVersion: 1 })
+    expect(await tracked(v1).updateOne({ _id: 'a' } as any, { $set: { team: 't2' } })).toBe(1)
+    // Tagged anew under v1, its departure logged with every tag it had under v2.
+    expect(await s.doc('a')).toMatchObject({ team: 't2', _tags: ['owner:u1'], _tv: 1 })
+    expect((await s.db.collection('sync-removals').find({}).toArray()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1', 'team:t1']]])
+    // No reader under v2 sees it by team:t1: every read refuses until retag() runs under v2.
+    await expect(read(t1, first.checkpoint)).rejects.toMatchObject({ code: 'stale_rules' })
+    await expect(read(t1)).rejects.toMatchObject({ code: 'stale_rules' })
+    await expect(read(t2)).rejects.toMatchObject({ code: 'stale_rules' })
+    expect(await s.source.retag()).toEqual({ checked: 1, fixed: 1, failed: 0 })
+    expect(await s.doc('a')).toMatchObject({ _tags: ['owner:u1', 'team:t2'], _tv: 2 })
+    const after = await read(t1, first.checkpoint)
+    expect(deleted(after.changes)).toEqual(['a'])
+    expect(live(after.changes)).toEqual([])
+    expect(live((await read(t2)).changes)).toEqual(['a'])
+  })
+
   it('stale_rules is a SyncError that names retag()', async () => {
     const s = await setup({ rulesVersion: 2 })
     await s.collection.insertOne({ _id: 'a', owner: 'u1', _tags: ['owner:u1'], _tv: 1, _n: 1 } as any)

@@ -199,9 +199,27 @@ describe('writeHooks', () => {
       false, true, true, true, false,
     ])
     expect(hooks.replace({ x: 1 }, t)).toEqual({ x: 1, updatedAt: new Date(START), _n: 7, _tags: [], _tv: 1 })
-    expect(hooks.unchanged({ _id: 'a', _n: 3 })).toEqual({ _n: 3 })
-    expect(hooks.unchanged({ _id: 'a' })).toEqual({ _n: null })
-    expect(hooks.projection).toEqual({ _id: 1, _n: 1, _tags: 1, owner: 1, scope: 1 })
+    expect(hooks.unchanged({ _id: 'a', _n: 3, _tv: 1 })).toEqual({ _n: 3, _tv: 1 })
+    expect(hooks.unchanged({ _id: 'a' })).toEqual({ _n: null, _tv: null })
+    expect(hooks.projection).toEqual({ _id: 1, _n: 1, _tags: 1, _tv: 1, owner: 1, scope: 1 })
+  })
+
+  it('a doc read under other rules (another _tv, or none) moves and is hidden by any update', async () => {
+    const { hooks } = await setup()
+    const t = { n: 7 }
+    const hidden = { _tags: ['~retag'], _tv: 1 }
+    const plain = { $set: { title: 'x' } }
+    const other = { _id: 'a', owner: 'u1', _tags: ['owner:u1', 'team:t1'], _tv: 2 }
+    const untagged = { _id: 'a', owner: 'u1' }
+    const current = { _id: 'a', owner: 'u1', _tags: ['owner:u1'], _tv: 1 }
+    expect([other, untagged, current].map((d) => [hooks.retags(plain, d), hooks.moves(plain, d)])).toEqual([
+      [true, true],
+      [true, true],
+      [false, false],
+    ])
+    expect([hooks.retags(plain), hooks.moves(plain)]).toEqual([false, false])
+    expect(hooks.update(plain, t, other)).toEqual({ $set: { title: 'x', updatedAt: new Date(START), _n: 7, ...hidden } })
+    expect(hooks.update(plain, t, current)).toEqual({ $set: { title: 'x', updatedAt: new Date(START), _n: 7 }, $setOnInsert: hidden })
   })
 
   it('removed and updated log the tags and membership values of the doc before the write', async () => {
