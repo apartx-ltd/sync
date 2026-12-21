@@ -1326,6 +1326,24 @@ describe('mongoSource by tags', () => {
     await expect(server.digest(ctx, { collection: 'notes', scope: 's1', want: 'total' })).rejects.toMatchObject({ code: 'stale_rules' })
   })
 
+  it('a doc written under other rules after the request checked the version is refused by the read that meets it', async () => {
+    const { source, collection, put, settle } = await setup()
+    await put(note('a', 0, 's1'))
+    await put(note('b', 0, 's2'))
+    settle()
+    // One server request: its first stream read checks the version (the collection is clean) and the check holds
+    // for the request.
+    const memo = {}
+    expect(ids((await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10, memo })).changes)).toEqual(['a'])
+    // A process of another release writes meanwhile, tagged by its rules: the caller's tag on a doc it may not see.
+    await collection.insertOne({ ...note('old', 0, 's2', 'u2'), updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], _tv: 7 } as Document)
+    await expect(source.pull(ctx, { scope: 's2', checkpoint: null, limit: 10, memo })).rejects.toMatchObject({ code: 'stale_rules' })
+    const listed = (async () => {
+      for await (const _ of source.ids(ctx, { scope: 's2', memo })) void _
+    })()
+    await expect(listed).rejects.toMatchObject({ code: 'stale_rules' })
+  })
+
   it('checks the rules version once per server request', async () => {
     const { source, collection, put, settle } = await setup()
     await put(note('a', 0, 's1'))

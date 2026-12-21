@@ -374,7 +374,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   }
   /** A snapshot step's sort: the index after its `_tags` equality. */
   const snapshotSort: Document | null = snapshotFields && { ...Object.fromEntries(snapshotFields.map((f) => [f, 1])), _id: 1 }
-  const read = readProjection(o.fields, [numberField, ...(removedAt ? [removedAt] : []), ...(snapshotFields ?? [])])
+  // The rules version a doc was tagged under is read with it (and never sent): see `readUnderRules`.
+  const read = readProjection(o.fields, [numberField, ...(removedAt ? [removedAt] : []), ...(snapshotFields ?? []), ...(rules ? [TAGS_VERSION] : [])])
   const projection = read.projection
   // A doc's tags would show the ids of everyone who sees it: they never go out, whatever `fields` says.
   const hidden = [...read.hidden, TAGS, TAGS_VERSION]
@@ -415,8 +416,15 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   // A doc tagged under other rules (a process of another release wrote it, or `rulesVersion` was raised) may be
   // visible by tags its fields no longer give: nothing is read until every doc is tagged again. Once per server
   // request (`memo`), in the session of the first read that needs it: a process with the old rules may write at
-  // any time, so the check is never cached for long.
+  // any time, so the check is never cached for long. One that writes after the check, while the request reads
+  // its other streams, is met by the reads themselves (`readUnderRules`).
   const versionChecks = new WeakMap<object, Promise<void>>()
+  const staleRules = () =>
+    new SyncError('stale_rules', `${name}: docs are tagged under other rules than version ${rules!.version}, run retag() on the collection`)
+  /** Docs a read met: one tagged under another rules version was read by tags its fields may not give. */
+  const readUnderRules = (docs: Document[]): void => {
+    if (rules && docs.some((d) => d[TAGS_VERSION] !== rules.version)) throw staleRules()
+  }
   const checkVersion = async (reads: Reads): Promise<void> => {
     const version = rules!.version
     let stale: Document[]
@@ -432,9 +440,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       }
       throw e
     }
-    if (stale.length > 0) {
-      throw new SyncError('stale_rules', `${name}: docs are tagged under other rules than version ${version}, run retag() on the collection`)
-    }
+    if (stale.length > 0) throw staleRules()
   }
   const currentRules = (reads: Reads, memo?: object): Promise<void> => {
     if (!rules) return Promise.resolve()
@@ -496,6 +502,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
    * it and reconciliation compares it.
    */
   async function toChanges(page: Document[], ctx: Ctx): Promise<Change[]> {
+    readUnderRules(page)
     const numberById = new Map(page.map((d) => [String(d._id), numberOf(d)]))
     const live = await enriched(
       page.filter((d) => !isRemoved(d)).map((d) => {
@@ -773,7 +780,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const listed = await inSession(c, async (reads) => {
         await currentRules(reads, memo)
         const out: { id: string; n: number }[] = []
-        for await (const d of collection.find(and(cond, alive), { ...reads, projection: { _id: 1, [numberField]: 1 } })) {
+        for await (const d of collection.find(and(cond, alive), { ...reads, projection: { _id: 1, [numberField]: 1, ...(rules ? { [TAGS_VERSION]: 1 } : {}) } })) {
+          readUnderRules([d])
           out.push({ id: String(d._id), n: numberOf(d) })
         }
         return out
