@@ -24,6 +24,7 @@ import { steppableNumbers, type Liveness, type Numbers, type SteppableNumbers } 
 import type { TrackedTarget } from '../../src/server-mongo/tracked'
 import { HOLD_ATTEMPTS } from '../../src/server-mongo/write-hooks'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
+import { TagError } from '../../src/server-mongo/tags'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
 import { inProcessWorker, isCall } from './in-process-worker'
@@ -31,7 +32,11 @@ import {
   LEASE,
   ONLINE,
   SCOPES,
+  accessTags,
   canon,
+  noteTags,
+  sees,
+  type Access,
   clientMutations,
   engine,
   liveAckedAt,
@@ -89,6 +94,12 @@ export type SimOptions = {
   /** MongoDB: the mix of the gated writes (`SimProfile`); unset fields, and gate points of `park`, keep their defaults. */
   profile?: Partial<Omit<SimProfile, 'park'>> & { park?: Partial<SimProfile['park']> }
   /**
+   * MongoDB: now and then a write past the framework leaves a doc tagged under other rules (another `_tv`, tags the
+   * current rules do not give), and a later step runs `retag()`. Pulls fail with `stale_rules` meanwhile. Off in
+   * normal runs: it stops every pull for a while.
+   */
+  staleRules?: boolean
+  /**
    * MongoDB: parts of the write path and of the device store replaced for one run, to prove a broken variant is
    * caught. Each factory gets the real part (per process for the numbers, removals and collection) and returns
    * what the library uses instead; the simulator's gates wrap the result. `store` is a Dexie middleware added to
@@ -104,15 +115,18 @@ export type SimOptions = {
 
 /**
  * Where a gated call can park: after a number is taken or a departure recorded, before a doc write, a release or
- * a writer's own beat (the repair of a late write), before a stream is read.
+ * a writer's own beat (the repair of a late write), before a stream is read, before the tags are stamped on a doc a
+ * write hid (`settleTags`).
  */
-export type GatePoint = 'take' | 'record' | 'write' | 'release' | 'beat' | 'pull'
+export type GatePoint = 'take' | 'record' | 'write' | 'release' | 'beat' | 'pull' | 'tag'
 
 /** MongoDB: how the gated writes are mixed into a run. */
 export type SimProfile = {
   /**
    * The chance that a call parks at each gate point. `beat` parks a resumed writer too (its other gates pass so
    * that it runs to its end in the resume step): the process may stall again, or die, in the middle of a repair.
+   * `tag` (default 0, drawn from a stream of its own): between the write that hid a doc and its tags, where other
+   * writers overtake it and pulls read past it.
    */
   park: Record<GatePoint, number>
   /** Step weights: a push, a new server write, opening a parked call, a process crash, the reaper's clock moving. */
@@ -149,10 +163,18 @@ export type SimProfile = {
    * lands: the repair waits for the next tick, its numbers held meanwhile. Default 0.
    */
   deferredFault: number
+  /**
+   * Step weight of a server write that changes what decides access (`stepAccessWrite`): a doc moves to another
+   * client's owner, is shared (`$push`/`$pull` on a list of owners), made public or private, or a write the rules
+   * refuse (a value no rule can read). Default 0.
+   */
+  accessWrites: number
+  /** Step weight of a client given or denied a tag between its rounds (`stepGrant`). Default 0. */
+  grants: number
 }
 
 const DEFAULT_PROFILE: SimProfile = {
-  park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, beat: 0.5, pull: 0.15 },
+  park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, beat: 0.5, pull: 0.15, tag: 0 },
   push: 10,
   serverWrites: 8,
   chase: 0,
@@ -165,7 +187,12 @@ const DEFAULT_PROFILE: SimProfile = {
   repairFault: 0,
   repairFaultAt: ['take', 'beat', 'stamp'],
   deferredFault: 0,
+  accessWrites: 0,
+  grants: 0,
 }
+
+/** The access changes of a run (`SimOptions.profile`): the steps, and the window between a hiding write and its tags. */
+export const ACCESS_PROFILE: NonNullable<SimOptions['profile']> = { accessWrites: 5, grants: 2, park: { tag: 0.5 } }
 
 /** A driver error of a failover the simulator injects (`SimProfile.lostTake`, `repairFault`): a server write may end in it. */
 export class SimTransient extends Error {
@@ -186,6 +213,8 @@ export type SimView = {
   writer(): { readonly n?: number; readonly kind: string } | undefined
   /** The numbers held by parked writers whose doc write has not landed under them yet. */
   unwritten(): number[]
+  /** The tags the source's rules give a doc (throws `TagError` on a value no rule can read). */
+  docTags(doc: Record<string, unknown>): string[]
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -351,12 +380,22 @@ type Client = {
   queued: Map<number, { name: string; args: string; online: boolean }>
   /** N2: the highest number the client ever held of each doc. */
   heldN: Map<string, number>
+  /** What the client may see now (`Ctx.owners`, `Ctx.reader`): every transport's ctx reads it. */
+  access: { owners: string[]; reader: boolean }
+  /**
+   * MongoDB: the access (`accessKey`) each pull response was read under, by `stream key|checkpoint`: a stream whose
+   * checkpoint was read under another access than the client's now has not been reset yet (I3m waits for it).
+   */
+  readUnder: Map<string, string>
+  /** Its access changed at least once (`stepGrant`). */
+  accessChanged: boolean
 }
 
 /** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
 type FinishEntry = { clientId: string; seq: number; outcome: Outcome; version: number | null; order: number }
 type LogEntry =
-  | { kind: 'mutation'; owner: string; name: string; args: Args; clientId: string; seq: number }
+  /** `access`: what the caller saw when its handler ran (CRUD writes reach only those docs). */
+  | { kind: 'mutation'; owner: string; access: Access; name: string; args: Args; clientId: string; seq: number }
   | { kind: 'put'; doc: Note }
   | { kind: 'remove'; id: string }
   /** Where a handler's writes happened (`client:seq`); its finish (`ok`) turns the last one into the mutation. */
@@ -411,12 +450,13 @@ type Backend = {
 }
 
 function memoryBackend(clock: { t: number }): Backend {
+  // In memory a client sees its own docs only: no access changes run here.
   const source = memorySource<Ctx, Note>({
     visible: (ctx, scope, doc) => ctx.god === true || (doc.owner === ctx.owner && doc.scope === scope),
     owns: (ctx, doc) => doc.owner === ctx.owner,
     modify: (doc, m) => engine.modify(doc, m),
   })
-  const god: Ctx = { owner: '', god: true }
+  const god: Ctx = { owner: '', owners: [], god: true }
   let version = 0
   return {
     source,
@@ -456,7 +496,14 @@ type StoredNote = Note & { updatedAt: Date; _tags?: string[]; _tv?: number }
 const hidden = (d: Record<string, unknown>) => Array.isArray(d._tags) && d._tags.includes('~retag')
 /** `tracked()` takes driver filters, whose default typing wants an ObjectId `_id`. */
 const byId = (id: string): Filter<any> => ({ _id: id })
-type MongoBackend = Backend & { raw: Collection<StoredNote>; source: MongoSource<Ctx, Note> }
+type MongoBackend = Backend & {
+  raw: Collection<StoredNote>
+  source: MongoSource<Ctx, Note>
+  /** An update by modifier through `tracked()` (or the write hooks around a driver call), of a kind `writeRand` picks. */
+  modify(id: string, modifier: Document): Promise<void>
+  /** A write the rules refuse before anything is written: an insert, or a replace of `id`, of `doc`. */
+  refused(kind: 'insert' | 'replace', doc: Record<string, unknown>): Promise<void>
+}
 
 /** 250 access values, three chunks of `ACCESS_CHUNK`: the owner in the middle of the second, the rest hold no docs. */
 function wideAccess(owner: string): string[] {
@@ -469,10 +516,11 @@ function wideAccess(owner: string): string[] {
 type Parts = { numbers: Numbers; removals: Removals; collection: Collection<StoredNote> }
 
 /**
- * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1, title: 1 }` (a title
- * is a string or a number), the removal log narrowed by `membershipFields: ['scope']`, `mongoJournal`, CRUD writes,
- * every clock the simulator's. Writes go through `tracked()`, or through `writeHooks` around driver calls when
- * `hooked()` says so; `raw` bypasses both. `wide`: the owner whose access list is `wideAccess`, read in chunks.
+ * `mongoSource` with tag rules: the access rule on `owner` (the values `ctx.owners`; `wideAccess` for the wide
+ * client, read in chunks) and the tag `public` of a doc with `pub` for a `ctx.reader`. Scopes by filter with
+ * `snapshotIndex: { scope: 1, title: 1 }` (a title is a string or a number), the removal log narrowed by
+ * `membershipFields: ['scope']`, `mongoJournal`, CRUD writes, every clock the simulator's. Writes go through
+ * `tracked()`, or through `writeHooks` around driver calls when `hooked()` says so; `raw` bypasses both.
  * `narrowed(n)` counts removal events a read left out because of its `match`; `leak` reads the log without it.
  * The source writes (CRUD) through the parts of the app process `app`; `put` and `remove` through those of the
  * process the current writer runs on (`parts()`, null for the app process).
@@ -484,7 +532,6 @@ function mongoBackend(
   clock: { t: number },
   hooked: () => boolean,
   o: {
-    wide: string | null
     leak: boolean
     narrowed(n: number): void
     /** Picks the kind of a `tracked()` write, from its own stream. */
@@ -511,7 +558,8 @@ function mongoBackend(
   const numbers = o.app.numbers
   const source = mongoSource<Ctx, Note>({
     collection: o.app.collection,
-    access: [{ field: 'owner', values: (ctx) => (ctx.owner === o.wide ? wideAccess(ctx.owner) : [ctx.owner]) }],
+    access: [{ field: 'owner', values: (ctx) => ctx.owners }],
+    tags: { of: (d) => (d.pub ? ['public'] : []), fields: ['pub'], values: (ctx) => (ctx.reader ? ['public'] : []) },
     scope: (s) => {
       if (!SCOPES.includes(s)) throw new SyncError('invalid_scope', `unknown scope: ${s}`)
       return { scope: s }
@@ -532,10 +580,68 @@ function mongoBackend(
     const parts = o.parts()
     return parts ? { ...source, options: { ...source.options, ...parts } } : source
   }
+  /**
+   * An application's own write layer: driver calls on the collection, with the `tracked()` rules as hooks around
+   * them: a number, the doc read, its departure logged first, the write conditional on the number read, the tags of
+   * a doc the write hid stamped before the number goes. No doc: `insert` is inserted (none: nothing is written).
+   */
+  const hookedUpdate = async (t: TrackedTarget, _id: string, modifier: Document, insert?: Note) => {
+    const hooks = writeHooks(t)
+    const coll = t.options.collection as Collection<StoredNote>
+    const ticket = await hooks.begin()
+    try {
+      for (;;) {
+        const before = await coll.findOne(byId(_id), { projection: hooks.projection })
+        if (!before) {
+          if (!insert) return
+          const stamped = hooks.insert(insert, ticket)
+          ticket.assertAlive([_id])
+          await coll.insertOne(stamped as StoredNote)
+          hooks.inserted(stamped)
+          return
+        }
+        await ticket.ahead([before as Note])
+        if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
+        ticket.assertAlive([_id])
+        const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
+          projection: hooks.projection,
+          returnDocument: 'after',
+        })
+        if (!after) continue
+        // A write that can change the tags hid the doc: tagged before the number goes.
+        const tags = hooks.retags(modifier) ? await hooks.settleTags(_id, ticket) : null
+        hooks.updated([before as Note], [{ ...after, ...tags } as Note])
+        return
+      }
+    } finally {
+      await ticket.release()
+    }
+  }
   return {
     source,
     journal,
     raw,
+    async modify(id, modifier) {
+      const t = target()
+      if (hooked()) return hookedUpdate(t, id, modifier)
+      const kind = Math.floor(o.writeRand() * 3)
+      if (kind === 0) {
+        await tracked(t).updateOne(byId(id), modifier)
+        return
+      }
+      if (kind === 1) {
+        o.count('findAndUpdateWrite')
+        await tracked(t).findOneAndUpdate(byId(id), modifier, { returnDocument: 'after' })
+        return
+      }
+      o.count('bulkWrite')
+      await tracked(t).bulkWrite([{ updateOne: { filter: byId(id), update: modifier } }])
+    },
+    async refused(kind, doc) {
+      const w = tracked(target())
+      if (kind === 'insert') await w.insertOne(doc as Note)
+      else await w.replaceOne(byId(doc._id as string), doc as Note)
+    },
     async init() {
       for (const key of source.requiredIndexes()) await raw.createIndex(key)
       await journalCollection.createIndexes(journal.requiredIndexes())
@@ -555,40 +661,7 @@ function mongoBackend(
     async put(doc) {
       const { _id, ...rest } = doc
       const t = target()
-      if (hooked()) {
-        // An application's own write layer: driver calls on the collection, with the `tracked()` rules as hooks
-        // around them: a number, the doc read, its departure logged first, the write conditional on the number read.
-        const hooks = writeHooks(t)
-        const coll = t.options.collection as Collection<StoredNote>
-        const modifier = { $set: rest }
-        const ticket = await hooks.begin()
-        try {
-          for (;;) {
-            const before = await coll.findOne(byId(_id), { projection: hooks.projection })
-            if (!before) {
-              const stamped = hooks.insert(doc, ticket)
-              ticket.assertAlive([_id])
-              await coll.insertOne(stamped as StoredNote)
-              hooks.inserted(stamped)
-              return
-            }
-            await ticket.ahead([before as Note])
-            if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
-            ticket.assertAlive([_id])
-            const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
-              projection: hooks.projection,
-              returnDocument: 'after',
-            })
-            if (!after) continue
-            // A write that can change the tags hid the doc: tagged before the number goes.
-            const tags = hooks.retags(modifier) ? await hooks.settleTags(_id, ticket) : null
-            hooks.updated([before as Note], [{ ...after, ...tags } as Note])
-            return
-          }
-        } finally {
-          await ticket.release()
-        }
-      }
+      if (hooked()) return hookedUpdate(t, _id, { $set: rest }, doc)
       // A quarter the plain update-or-insert, the rest equally replace, upsert, findOneAndUpdate, bulkWrite.
       const kind = Math.floor(o.writeRand() * 16)
       if (kind < 4) {
@@ -704,6 +777,8 @@ type Task = {
   steady?: true
   /** A delivered call: the rebase its answer runs on the client (see `release`), in the step the task ends. */
   rebase?: string
+  /** The history position when it last logged each doc's departure: a doc it then hides is gone from there on. */
+  departed?: Map<string, number>
 }
 
 /**
@@ -819,7 +894,7 @@ class Simulation {
    * Every server doc's versions in write order (`null`: gone), for I3m and the table check. `order` counts writes and
    * finishes, so a finish knows which versions it follows.
    */
-  history = new Map<string, { order: number; doc: Note | null }[]>()
+  history = new Map<string, { order: number; doc: Note | null; hidden?: true }[]>()
   order = 0
   /** Docs a write bypassing `tracked()` touched: only reconciliation repairs them, so I3m skips them. */
   rawIds = new Set<string>()
@@ -839,7 +914,8 @@ class Simulation {
   lastSeqOf = new Map<string, number>()
   outcomeOf = new Map<string, Outcome>()
   log: LogEntry[] = []
-  requests = new Map<string, { owner: string; name: string; args: Args }>()
+  /** `access`: what the caller saw when its handler last ran. */
+  requests = new Map<string, { owner: string; name: string; args: Args; access?: Access }>()
   calls = new Map<string, number>()
   successes = new Map<string, number>()
   handlers: Record<string, MutationHandler<Ctx>> = {}
@@ -847,7 +923,10 @@ class Simulation {
   simServer!: SyncServer<Ctx>
   /** MongoDB: the owner whose access list is `wideAccess`, on every other seed. */
   wide: string | null = null
-  /** `owner|scope|id` of every doc version the server ever had (raw writes too): L1's history. */
+  /**
+   * `tag|scope|id` for each tag (`noteTags`) of every doc version the server ever had (raw writes too), and the tags
+   * a doc tagged under other rules carried (`staleRules`): L1's history.
+   */
   visible = new Set<string>()
   /** Instances thrown away without `close()` (`stepCrash`): closed only at quiescence. */
   crashed: AnySync[] = []
@@ -870,6 +949,18 @@ class Simulation {
   beatRand: () => number
   /** Draws the failover faults (`SimProfile.lostTake`, `repairFault`), apart from the others; never with both at 0. */
   faultRand: () => number
+  /** Draws whether a tag stamp parks (`SimProfile.park.tag`), apart from the others; never with its chance at 0. */
+  tagRand: () => number
+  /**
+   * MongoDB: docs hidden (`~retag`) for good, which no one sees: a write the rules refused left them hidden, or their
+   * writer died or gave up between hiding them and tagging them. Each entered the history as gone; a later write
+   * that tags it, or `retag()`, brings it back.
+   */
+  stuck = new Set<string>()
+  /** MongoDB (`staleRules`): docs a write past the framework tagged under other rules, until `retag()` runs. */
+  stale = new Set<string>()
+  /** MongoDB: the docs hidden now by a write whose tags are not stamped yet (not `stuck`), as of the last check. */
+  hiding = new Set<string>()
   /** Off: no call parks (setup, quiescence). */
   gatesOn = true
   /** Calls parked at a gate, oldest first. */
@@ -913,11 +1004,13 @@ class Simulation {
     this.resumeRand = mulberry32(o.seed ^ 0x1b873593)
     this.beatRand = mulberry32(o.seed ^ 0x85ebca6b)
     this.faultRand = mulberry32(o.seed ^ 0xc2b2ae35)
+    this.tagRand = mulberry32(o.seed ^ 0x27d4eb2f)
     this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
     this.view = {
       db: null as unknown as Db,
       writer: () => tasks.getStore(),
       unwritten: () => this.parks.filter((p) => p.task.n !== undefined && p.task.landedN !== p.task.n).map((p) => p.task.n!),
+      docTags: (doc) => this.mongo!.source.rules!.docTags(doc),
     }
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
@@ -935,7 +1028,6 @@ class Simulation {
       this.removalLog = mongoRemovals(db, { now: () => this.serverClock.t })
       const app = this.makeProc(false)
       this.mongo = mongoBackend(db, this.raw, this.removalLog, this.serverClock, hooked, {
-        wide: this.wide,
         leak: o.breakage === 'leak-removals',
         narrowed: (n) => this.count('narrowedRemoval', n),
         writeRand: this.writeRand,
@@ -1113,6 +1205,8 @@ class Simulation {
       record: async (collection, entries, o) => {
         if (proc.dead) throw new Crashed()
         await inner.record(collection, entries, o)
+        const task = tasks.getStore()
+        if (task) for (const e of entries) (task.departed ??= new Map()).set(e.id, this.order)
         await this.gate('record', proc)
       },
     }
@@ -1127,12 +1221,12 @@ class Simulation {
         if (typeof value !== 'function') return value
         if (typeof prop !== 'string' || !WRITE_METHODS.has(prop)) return value.bind(target)
         return async (...args: unknown[]) => {
-          const set = (args[1] as { $set?: object } | undefined)?.$set
-          // The tags stamped on a doc a write hid (`settleTags`) pass without a gate: a gate draws from the run's
-          // random stream, and every pinned seed's history would change. Parking between the hiding write and the
-          // tags is the overtake case, a profile of its own.
+          const set = (args[1] as { $set?: Record<string, unknown> } | undefined)?.$set
+          // The tags stamped on a doc a write hid (`settleTags`) park at a gate of their own (`SimProfile.park.tag`,
+          // drawn from its own stream, so the runs without it keep their histories): between the hiding write and
+          // the tags, other writers overtake it and pulls read.
           const tagging = prop === 'updateOne' && !!set && '_tags' in set && '_tv' in set && Object.keys(set).every((k) => ['_tags', '_tv', '_n'].includes(k))
-          if (!tagging) await sim.gate('write', proc)
+          await sim.gate(tagging ? 'tag' : 'write', proc)
           // A late write stamped again: only the number is set, on docs still carrying the late one.
           const restamp = prop === 'updateMany' && !!set && Object.keys(set).join() === '_n'
           if (restamp) sim.count('restamped')
@@ -1146,7 +1240,10 @@ class Simulation {
             throw new SimTransient('a queued repair stamp')
           }
           try {
-            return await value.apply(target, args)
+            const result = await value.apply(target, args)
+            // A stamp that moved the doc to the ticket's number: a write overtook the hiding one meanwhile.
+            if (tagging && '_n' in set && (result as { matchedCount?: number }).matchedCount === 1) sim.count('retagged')
+            return result
           } finally {
             await sim.landed(task, writtenIds(prop, args))
             if (afterLanding) throw new SimTransient('the reply of a repair stamp')
@@ -1162,10 +1259,13 @@ class Simulation {
    * `beat` (see `SimProfile.park`).
    */
   async gate(point: GatePoint, proc: Proc | null): Promise<void> {
+    // Without the tag gate a stamp passes as it did before the gate existed (the pinned seeds' histories stay).
+    if (point === 'tag' && this.profile.park.tag <= 0) return
     if (proc?.dead) throw new Crashed()
     const task = tasks.getStore()
     if (!task || !this.gatesOn || (task.steady && point !== 'beat')) return
-    if ((point === 'beat' ? this.beatRand() : this.gateRand()) >= this.profile.park[point]) return
+    const draw = point === 'beat' ? this.beatRand() : point === 'tag' ? this.tagRand() : this.gateRand()
+    if (draw >= this.profile.park[point]) return
     await new Promise<void>((open, fail) => {
       this.parks.push({ task, point, stamp: ++this.stamp, step: this.stepIndex, open, fail })
       if (point === 'pull') this.count('pullParked')
@@ -1228,8 +1328,9 @@ class Simulation {
     let changed = false
     for (const id of [...new Set(list)].sort()) {
       const stored = await raw.findOne(byId(id))
-      // A doc a write hid until it is tagged (`settleTags`) is no new version: the version that counts is the one the
-      // tags make visible. Its number still never goes down (S1).
+      // A doc a write hid until it is tagged (`settleTags`) is no new version (no Q5 entry): the version that counts is
+      // the one the tags make visible. While hidden, no one sees it: the history marks the window (`hidden`), which a
+      // stamp landing before any finish takes back. Its number still never goes down (S1).
       if (stored && hidden(stored)) {
         const n = stored._n
         const was = this.serverN.get(id)
@@ -1238,18 +1339,36 @@ class Simulation {
           this.serverN.set(id, Math.max(was ?? n, n))
         }
         if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `landed ${task?.label ?? '-'} n=${task?.n} ${id}: hidden at _n ${n}\n`)
+        // A value no rule can read: the write is refused once it hid the doc, which stays hidden for good.
+        if (!this.taggable(stored)) this.goneForGood(id)
+        else if (!this.stuck.has(id) && !this.history.get(id)?.at(-1)?.hidden) {
+          // The window opens where the writer logged the departure, before the hiding write: a reader may drop
+          // the doc from there on (the tags the stamp sets may show it again).
+          const at = task?.departed?.get(id)
+          const tail = this.history.get(id)?.at(-1)?.order ?? -1
+          this.pushVersion(id, null, true, at !== undefined && at + 0.5 > tail ? at + 0.5 : undefined)
+        }
         changed = true
         continue
       }
+      this.stuck.delete(id)
       let doc: Note | null = null
       if (stored) {
         const { updatedAt: _, _tags: __, _tv: ___, ...rest } = stored as StoredNote
         doc = rest as Note
       }
-      const last = this.history.get(id)?.at(-1)?.doc ?? null
+      // A hidden window stays in the history once the tags land: a reader that dropped the doc on its departure
+      // may hold it again only after its next finish (the stamp moves it past that reader's checkpoint).
+      const versions = this.history.get(id)
+      const last = this.lastTagged(id)
       if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `landed ${task?.label ?? '-'} n=${task?.n} ${id}: ${canon(last)} → ${canon(doc)}\n`)
-      if (canon(last) === canon(doc)) continue
+      // A window a finish saw ends with this version, whatever it holds.
+      if (canon(last) === canon(doc) && !versions?.at(-1)?.hidden) continue
       changed = true
+      // What decides access changed (coverage).
+      if (last && doc && typeof last.owner === 'string' && typeof doc.owner === 'string' && last.owner !== doc.owner) this.count('ownerMoved')
+      if (last && doc && !last.pub && doc.pub) this.count('madePublic')
+      if (last && doc && last.pub && !doc.pub) this.count('madePrivate')
       const n = (doc as { _n?: unknown } | null)?._n
       // A removed doc's lifetime ends: one inserted again under its id may carry a lower number (a writer that
       // took it earlier), which stays in flight until it lands, so no reader passes it.
@@ -1272,6 +1391,62 @@ class Simulation {
     if (task.kind === 'handler' && !task.slotted) {
       task.slotted = true
       this.log.push({ kind: 'slot', key: task.key! })
+    }
+  }
+
+  /** Whether the rules can tag a stored doc (a value no rule can read throws `TagError`). */
+  taggable(stored: Record<string, unknown>): boolean {
+    try {
+      this.mongo!.source.rules!.docTags(stored)
+      return true
+    } catch (e) {
+      if (e instanceof TagError) return false
+      throw e
+    }
+  }
+
+  /**
+   * A doc stays hidden (`~retag`) for good: no one sees it until a write tags it again, so the history and the Q5
+   * log take it as gone. Its number stays (S1 goes on when it is back).
+   */
+  goneForGood(id: string): void {
+    if (this.stuck.has(id)) return
+    this.stuck.add(id)
+    this.count('stuckHidden')
+    const was = this.lastTagged(id)
+    const tail = this.history.get(id)?.at(-1)
+    if (was === null && !tail?.hidden) return
+    this.recordVersion(id, null)
+    if (was !== null) this.log.push({ kind: 'remove', id })
+  }
+
+  /** The last version of a doc the tags made visible (or its removal), past any hidden window. */
+  lastTagged(id: string): Note | null {
+    const versions = this.history.get(id) ?? []
+    for (let i = versions.length - 1; i >= 0; i--) if (!versions[i].hidden) return versions[i].doc
+    return null
+  }
+
+  /** Whether one of `ids` is stored with a value no rule can read. */
+  async unreadable(ids: string[]): Promise<boolean> {
+    for (const id of ids) {
+      const stored = await this.raw!.findOne(byId(id))
+      if (stored && !this.taggable(stored)) return true
+    }
+    return false
+  }
+
+  /** The docs hidden now (`~retag`) whose tags a live writer is still to stamp: hidden, but not for good. */
+  async hiddenInFlight(): Promise<Set<string>> {
+    const docs = await this.raw!.find({ _tags: '~retag' }, { projection: { _id: 1 } }).toArray()
+    return new Set(docs.map((d) => d._id as string).filter((id) => !this.stuck.has(id)))
+  }
+
+  /** The docs of `ids` a writer left hidden when it died or gave up: hidden for good (see `goneForGood`). */
+  async leftHidden(ids: string[]): Promise<void> {
+    if (!this.raw) return
+    for (const d of await this.raw.find({ _id: { $in: ids }, _tags: '~retag' }, { projection: { _id: 1 } }).sort({ _id: 1 }).toArray()) {
+      this.goneForGood(d._id as string)
     }
   }
 
@@ -1374,6 +1549,8 @@ class Simulation {
       p.fail(new Crashed())
       await ready
     }
+    // A writer that died between hiding a doc and tagging it: the doc stays hidden until `retag()`.
+    await this.leftHidden(victims.flatMap((p) => p.task.ids))
     this.makeProc(true)
   }
 
@@ -1404,10 +1581,20 @@ class Simulation {
   }
 
   recordVersion(id: string, doc: Note | null): void {
-    if (doc) this.visible.add(`${doc.owner}|${doc.scope}|${id}`)
+    if (doc) for (const tag of noteTags(doc)) this.visible.add(`${tag}|${doc.scope}|${id}`)
+    this.pushVersion(id, doc)
+  }
+
+  /** A version in the history; `hidden`: the doc hidden between a write and its tags (seen by no one, not gone). */
+  pushVersion(id: string, doc: Note | null, hidden?: true, order?: number): void {
     const versions = this.history.get(id) ?? []
-    versions.push({ order: ++this.order, doc: doc && structuredClone(doc) })
+    versions.push({ order: order ?? ++this.order, doc: doc && structuredClone(doc), ...(hidden ? { hidden } : {}) })
     this.history.set(id, versions)
+  }
+
+  /** Whether the rules show a doc version to the client now (none: no). */
+  seenBy(client: Client, doc: Note | null | undefined): boolean {
+    return !!doc && sees(client.access, doc)
   }
 
   pick<T>(items: readonly T[]): T {
@@ -1481,7 +1668,7 @@ class Simulation {
         if (!('ok' in outcome)) return
         const req = this.requests.get(`${clientId}:${seq}`)
         if (!req) throw new Violation(`journal: ok for ${clientId}:${seq} without a request`)
-        const entry: LogEntry = { kind: 'mutation', owner: req.owner, name: req.name, args: req.args, clientId, seq }
+        const entry: LogEntry = { kind: 'mutation', owner: req.owner, access: req.access ?? { owners: [req.owner] }, name: req.name, args: req.args, clientId, seq }
         // In write order: a finish held at a gate comes after writes that followed the handler's.
         const key = `${clientId}:${seq}`
         let slot = this.log.length - 1
@@ -1507,6 +1694,8 @@ class Simulation {
       this.handlers[name] = async (ctx, args, info) => {
         const key = `${info.clientId}:${info.seq}`
         this.calls.set(key, (this.calls.get(key) ?? 0) + 1)
+        const req = this.requests.get(key)
+        if (req) req.access = { owners: [...ctx.owners], reader: !!ctx.reader }
         if (this.failNextHandler) {
           this.failNextHandler = false
           this.count('handlerCrashes')
@@ -1568,7 +1757,9 @@ class Simulation {
       changed: real.changed,
       accessChanged: real.accessChanged,
       push: async (ctx, req) => {
-        if (!req.cancel) this.requests.set(`${req.clientId}:${req.seq}`, { owner: ctx.owner, name: req.name, args: req.args as Args })
+        // A request sent again keeps the access its handler ran under (the journal answers it without a run).
+        const key = `${req.clientId}:${req.seq}`
+        if (!req.cancel) this.requests.set(key, { owner: ctx.owner, name: req.name, args: req.args as Args, access: this.requests.get(key)?.access })
         if (this.o.breakage === 'skip-handler' && !req.cancel) {
           const begin = await journal.begin(req.clientId, ctx.owner, req.seq)
           if (begin.state === 'run') {
@@ -1638,7 +1829,7 @@ class Simulation {
     const label = `w${this.taskCounter + 1}`
     const run = (what: string, ids: string[], write: () => Promise<unknown>, bulk?: true) => {
       this.note(`server ${what} (${label} on p${proc.id})`)
-      return this.runTask({ kind: 'server', label, proc, ids, ...(bulk ? { bulk } : {}) }, () => write().catch((e: unknown) => this.serverWriteFailed(label, e)))
+      return this.runTask({ kind: 'server', label, proc, ids, ...(bulk ? { bulk } : {}) }, () => write().catch((e: unknown) => this.serverWriteFailed(label, e, ids)))
     }
     // The profile's `chase`: a doc a parked pull has read moves to a scope the pull reads next.
     const chase = this.profile.chase > 0 && this.chance(this.profile.chase) ? [...this.chases.values()].find((c) => c.to.size > 0 && c.ids.size > 0) : undefined
@@ -1649,7 +1840,7 @@ class Simulation {
       const next: Note = { ...d, scope: this.pick([...chase.to].filter((s) => s !== d.scope)) }
       this.count('chased')
       this.note(`server update ${chased} → ${next.scope}, chasing a pull (${label} on p${proc.id})`)
-      await this.runTask({ kind: 'server', label, proc, ids: [chased], steady: true }, () => this.backend.put(next).catch((e: unknown) => this.serverWriteFailed(label, e)))
+      await this.runTask({ kind: 'server', label, proc, ids: [chased], steady: true }, () => this.backend.put(next).catch((e: unknown) => this.serverWriteFailed(label, e, [chased])))
       return
     }
     if (this.bulkRand() < 0.1) {
@@ -1683,11 +1874,28 @@ class Simulation {
    * (`retry`), an upsert met the doc another writer moved (a duplicate `_id`), or a failover fault the simulator
    * injected (`SimTransient`). Anything else is a defect.
    */
-  serverWriteFailed(label: string, e: unknown): void {
+  async serverWriteFailed(label: string, e: unknown, ids: string[] = [], refusable = false): Promise<void> {
     if (e instanceof Crashed) return
+    // A write of a value no rule can read (`stepAccessWrite`): refused, as it must be.
+    if (refusable && e instanceof TagError) {
+      this.count('refusedWrite')
+      this.note(`${label} refused: ${errText(e)}`)
+      await this.leftHidden(ids)
+      return
+    }
+    // A writer parked between hiding a doc and stamping its tags, overtaken by a refused write that left a value no
+    // rule can read: its stamp cannot tag the doc either, which stays hidden.
+    if (e instanceof TagError && (await this.unreadable(ids))) {
+      this.count('stampRefused')
+      this.note(`${label} could not tag: ${errText(e)}`)
+      await this.leftHidden(ids)
+      return
+    }
     if (e instanceof SyncError || e instanceof SimTransient || (e as { code?: unknown }).code === 11000) {
       this.count('failedServerWrite')
       this.note(`${label} failed: ${errText(e)}`)
+      // A write that gave up between hiding a doc and tagging it (`retry`) leaves it hidden until `retag()`.
+      await this.leftHidden(ids)
       return
     }
     throw e
@@ -1737,6 +1945,191 @@ class Simulation {
     this.recordVersion(id, (await this.docsById([id])).get(id) ?? null)
   }
 
+  /**
+   * MongoDB (`SimProfile.accessWrites`): a server write, as a task on a process that may die, that changes what
+   * decides access through every update path (`tracked()` and the write hooks): a doc moves to another client's
+   * owner, is shared with one (`$set` of a list, `$push`, `$pull`), made public or private. Or a write of a value no
+   * rule can read in `owner`, which must be refused: an insert or a replace writes nothing, an update leaves the doc
+   * hidden for good (`stuck`) until a later write tags it, which this step also makes. Or, while a writer is parked
+   * between hiding a doc and tagging it, a write on that doc that overtakes it.
+   */
+  async stepAccessWrite(): Promise<void> {
+    const running = this.procs.filter((p) => p.crashable && !p.dead && !p.stalled)
+    if (running.length === 0) return this.note('no access write: every server process stalls')
+    const proc = this.pick(running)
+    const label = `w${this.taskCounter + 1}`
+    const backend = this.mongo!
+    const run = (what: string, ids: string[], write: () => Promise<unknown>, refusable = false) => {
+      this.note(`server ${what} (${label} on p${proc.id})`)
+      return this.runTask({ kind: 'server', label, proc, ids }, () => write().catch((e: unknown) => this.serverWriteFailed(label, e, ids, refusable)))
+    }
+    const busy = this.busyIds()
+    const owners = this.clients.map((c) => c.owner)
+    const r = this.rand()
+    // A doc a parked writer hid and has not tagged yet: this write lands on it first.
+    const hiding = [...new Set(this.parks.filter((p) => p.point === 'tag').flatMap((p) => p.task.ids))].filter((id) => !busy.has(id)).sort()
+    if (hiding.length > 0 && r < 0.4) {
+      const id = this.pick(hiding)
+      const stored = await backend.raw.findOne(byId(id))
+      if (!stored || !hidden(stored) || !this.taggable(stored)) return this.note(`no overtake: ${id} is no longer hidden`)
+      this.count('overtakeWrite')
+      const k = this.rand()
+      // A removal; an update that leaves the rules alone (the doc stays hidden under the overtaking number, the
+      // hiding writer moves it to a number of its own); a whole-doc write, which hides it again.
+      if (k < 1 / 3) {
+        await run(`remove ${id}, over the writer that hid it`, [id], () => backend.remove(id))
+        return
+      }
+      const title = this.serverTitle(`o${this.idCounter}`)
+      if (k < 2 / 3) {
+        await run(`update ${id} → ${title}, over the writer that hid it`, [id], () => backend.modify(id, { $set: { title } }))
+        return
+      }
+      const { updatedAt: _, _tags: __, _tv: ___, ...doc } = stored
+      const next = { ...doc, title } as Note
+      await run(`put ${id} → ${title}, over the writer that hid it`, [id], () => backend.put(next))
+      return
+    }
+    const docs = [...(await this.serverDocs()).values()].filter((d) => !busy.has(d._id))
+    const other = (d: Note) => this.pick(owners.filter((o) => !(Array.isArray(d.owner) ? d.owner : [d.owner]).includes(o)))
+    if (r < 0.5) {
+      const d = this.pickDoc(docs.filter((x) => typeof x.owner === 'string'))
+      if (!d) return this.note('no owner move: no doc')
+      const next = { ...d, owner: other(d) }
+      await run(`update ${d._id} → owner ${next.owner}`, [d._id], () => backend.put(next))
+      return
+    }
+    if (r < 0.62) {
+      const d = this.pickDoc(docs)
+      if (!d) return this.note('no share: no doc')
+      const list = Array.isArray(d.owner) ? (d.owner as string[]) : null
+      const modifier = !list
+        ? { $set: { owner: [d.owner, other(d)] } }
+        : list.length > 1 && (list.length === owners.length || this.chance(0.5))
+          ? { $pull: { owner: this.pick(list) } }
+          : { $push: { owner: other(d) } }
+      this.count('sharedWrite')
+      await run(`update ${d._id} ${canon(modifier)}`, [d._id], () => backend.modify(d._id, modifier))
+      return
+    }
+    if (r < 0.82) {
+      // Half the time a public doc, when there is one: few docs are.
+      const open = docs.filter((x) => x.pub)
+      const d = this.pickDoc(open.length > 0 && this.chance(0.5) ? open : docs)
+      if (!d) return this.note('no visibility change: no doc')
+      const modifier = d.pub ? { $unset: { pub: '' } } : { $set: { pub: true } }
+      await run(`update ${d._id} ${canon(modifier)}`, [d._id], () => backend.modify(d._id, modifier))
+      return
+    }
+    if (r < 0.93) {
+      const bad = { refused: label }
+      const k = this.rand()
+      // An update hides the doc before its tags are read: a public doc would come back public, which the model's
+      // revival (a doc of the fields alone) does not write. A private one is picked.
+      const d = this.pickDoc(docs.filter((x) => !x.pub && typeof x.owner === 'string'))
+      if (k < 0.5 && d) {
+        await run(`update ${d._id} → owner ${canon(bad)}, which no rule can read`, [d._id], () => backend.modify(d._id, { $set: { owner: bad } }), true)
+        return
+      }
+      if (k < 0.75 && d) {
+        await run(`replace ${d._id} with owner ${canon(bad)}, which no rule can read`, [d._id], () => backend.refused('replace', { ...d, owner: bad }), true)
+        return
+      }
+      const doc = { _id: this.freshId(), owner: bad, scope: this.pick(SCOPES), title: this.serverTitle('refused'), n: 0 }
+      await run(`insert ${doc._id} with owner ${canon(bad)}, which no rule can read`, [doc._id], () => backend.refused('insert', doc), true)
+      return
+    }
+    // A doc a refused update left hidden comes back: a write tags it.
+    const refused = await backend.raw.find({ _id: { $in: [...this.stuck] }, _tags: '~retag' }).sort({ _id: 1 }).toArray()
+    const lost = refused.filter((x) => !this.taggable(x) && !busy.has(x._id))
+    if (lost.length === 0) return this.note('no revival: no doc a refused write hid')
+    const id = this.pick(lost)._id
+    const doc: Note = { _id: id, owner: this.pick(owners), scope: this.pick(SCOPES), title: this.serverTitle('revived'), n: 0 }
+    this.count('revivedWrite')
+    await run(`put ${id} ${doc.owner}/${doc.scope}, tagging the doc a refused write hid`, [id], () => backend.put(doc))
+  }
+
+  /** A random doc of `docs` (in `_id` order), or none. */
+  pickDoc(docs: Note[]): Note | undefined {
+    if (docs.length === 0) return undefined
+    return this.pick([...docs].sort((a, b) => (a._id < b._id ? -1 : 1)))
+  }
+
+  /**
+   * MongoDB (`SimProfile.grants`): between its rounds, a client is given or denied a tag: another client's owner
+   * joins or leaves its `owners`, or it becomes a reader of public docs or stops being one. The server is told
+   * (`accessChanged`); the client's streams reset at their next pull (the fingerprint of what it sees changed), and
+   * once read again hold exactly what the new list shows (I3m, then Q2).
+   */
+  async stepGrant(): Promise<void> {
+    const client = this.pick(this.clients)
+    const mine = (label: string) => label.startsWith(`c${client.index} `)
+    // Between rounds: a call of the client at the server (a pull between its stream reads, a handler, a finish
+    // held) reads what it sees under one access.
+    if (this.parks.some((p) => mine(p.task.label)) || this.gated.some((g) => mine(g.label))) {
+      return this.note(`c${client.index}: no access change while a call of it runs`)
+    }
+    const a = client.access
+    const others = this.clients.map((c) => c.owner).filter((o) => o !== client.owner)
+    const given = others.filter((o) => !a.owners.includes(o))
+    const held = others.filter((o) => a.owners.includes(o))
+    const r = this.rand()
+    let what: string
+    if (r < 0.4 && given.length > 0) {
+      const o = this.pick(given)
+      a.owners = [...a.owners, o]
+      what = `is given owner:${o}`
+      this.count('granted')
+    } else if (r < 0.75 && held.length > 0) {
+      const o = this.pick(held)
+      a.owners = a.owners.filter((x) => x !== o)
+      what = `loses owner:${o}`
+      this.count('revoked')
+    } else {
+      a.reader = !a.reader
+      what = a.reader ? 'is given public' : 'loses public'
+      this.count(a.reader ? 'granted' : 'revoked')
+    }
+    client.accessChanged = true
+    this.server.accessChanged([client.owner])
+    for (const w of this.watches) if (w.client === client && w.state === 'running') w.tainted ??= 'the access changed'
+    this.note(`c${client.index} ${what}`)
+  }
+
+  /**
+   * MongoDB (`SimOptions.staleRules`): a process of another release writes a doc past this one's rules: tagged
+   * under another rules version (`_tv` 2) with the tag of a client the current rules do not show it to, under a
+   * number of its own. Until `retag()` runs (`stepRetag`), pulls fail with `stale_rules`; were they to read it, that
+   * client would get a doc it may not see (L2). Under the old rules that client saw it: L1 lets its removal through.
+   */
+  async stepStaleWrite(): Promise<void> {
+    const owner = this.pick(this.clients).owner
+    const readers = this.clients.filter((c) => !sees(c.access, { owner }))
+    if (readers.length === 0) return this.note('no stale write: every client sees every owner')
+    const reader = this.pick(readers)
+    const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('stale'), n: 0 }
+    const tag = `owner:${reader.owner}`
+    const numbers = this.procs[0].real
+    const n = await numbers.take('notes')
+    await this.raw!.insertOne({ ...doc, updatedAt: new Date(this.serverClock.t), _n: n, _tags: [tag], _tv: 2 } as StoredNote)
+    await numbers.release('notes', n)
+    this.stale.add(doc._id)
+    this.rawIds.add(doc._id)
+    this.visible.add(`${tag}|${doc.scope}|${doc._id}`)
+    await this.recordRaw(doc._id)
+    this.log.push({ kind: 'put', doc: (await this.docsById([doc._id])).get(doc._id)! })
+    this.count('staleWrite')
+    this.note(`server stale put ${doc._id} ${owner}/${doc.scope} tagged ${tag} under rules 2`)
+  }
+
+  /** MongoDB: `retag()` on the collection (outside any task: it runs whole in its step). */
+  async stepRetag(): Promise<void> {
+    const r = await this.mongo!.source.retag()
+    this.stale.clear()
+    this.count('retagRun')
+    this.note(`retag: checked ${r.checked}, fixed ${r.fixed}, failed ${r.failed}`)
+  }
+
   freshId(): string {
     return `d${++this.idCounter}`
   }
@@ -1749,7 +2142,17 @@ class Simulation {
   // ---- clients and tabs ----
 
   makeTransport(client: Client, tab: Tab): Gated {
-    const t = inProcessTransport<Ctx>(this.simServer, { owner: client.owner })
+    // One ctx per transport (a request's stream reads are tied by it, see `chases`), reading the client's access now.
+    const ctx: Ctx = {
+      owner: client.owner,
+      get owners() {
+        return client.access.owners
+      },
+      get reader() {
+        return client.access.reader
+      },
+    }
+    const t = inProcessTransport<Ctx>(this.simServer, ctx)
     t.hold()
     const track = <T>(op: string, label: string, call: () => Promise<T>, seq?: number): Promise<T> => {
       const before = new Set(t.pending().map((p) => p.id))
@@ -1806,7 +2209,7 @@ class Simulation {
       }
       if (this.o.breakage === 'stale-ack') {
         // The pages as of the request, the ackedThrough as of the response: mutations run meanwhile look caught up.
-        const early = this.server.pull({ owner: client.owner }, structuredClone(req))
+        const early = this.server.pull({ ...ctx }, structuredClone(req))
         early.catch(() => {})
         return promise.then(async (res: PullResponse) => ({ ackedThrough: res.ackedThrough, streams: structuredClone((await early).streams) }))
       }
@@ -1848,16 +2251,25 @@ class Simulation {
         firstN.set(c.id, Math.max(firstN.get(c.id) ?? n, n))
       }
     }
+    const tags = accessTags(client.access)
     res.streams.forEach((st, i) => {
       const key = req.streams[i]
       if (st.error) {
+        if (st.error.code === 'stale_rules') this.count('staleRulesRefused')
         this.taint(t, `stream ${key.scope} failed: ${st.error.code}`)
         return
       }
-      // L1: a removal names only an id the client could once see in that scope.
+      // The client's access does not change while a call of it runs (`stepGrant`): the response was read under this.
+      client.readUnder.set(`notes|${key.scope}|${canon(st.checkpoint)}`, accessKey(client))
+      // L1: a removal names only an id the client could once see in that scope, by one of the tags it holds.
       for (const c of st.changes) {
-        if (!('deleted' in c) || this.visible.has(`${client.owner}|${key.scope}|${c.id}`)) continue
+        if (!('deleted' in c) || tags.some((tag) => this.visible.has(`${tag}|${key.scope}|${c.id}`))) continue
         this.pendingViolation ??= new Violation(`L1 ${client.name}: stream ${key.scope} got deleted ${c.id}, which the server never showed this client there`)
+      }
+      // L2: a doc the client gets is one the rules show it, as the doc reads.
+      for (const c of st.changes) {
+        if (!('doc' in c) || sees(client.access, c.doc as Note)) continue
+        this.pendingViolation ??= new Violation(`L2 ${client.name}: stream ${key.scope} got ${canon(c.doc)}, which the rules do not show this client (${tags.length > 4 ? `${tags.length} tags` : tags.join(',')})`)
       }
       if (!this.mongo) return
       // N2: the highest number the page delivered per doc.
@@ -1869,6 +2281,9 @@ class Simulation {
       if (docs.size > 0) this.deliveries.push({ client, key: `notes|${key.scope}`, checkpoint: canon(st.checkpoint), docs })
       // What the client receives from MongoDB: server resets, snapshot pages, removal events.
       if (st.reset) this.count('serverReset')
+      // A reset because what the client sees changed since its checkpoint was read.
+      const was = client.readUnder.get(`notes|${key.scope}|${canon(key.checkpoint)}`)
+      if (st.reset && was !== undefined && was !== accessKey(client)) this.count('accessReset')
       if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
       this.count('removalDelivered', st.changes.filter((c) => 'deleted' in c).length)
       if (st.reset) return
@@ -1949,6 +2364,10 @@ class Simulation {
         lost: new Set(),
         queued: new Map(),
         heldN: new Map(),
+        // The wide client reads through 250 access values; the second client reads public docs too.
+        access: { owners: `u${c}` === this.wide ? wideAccess(`u${c}`) : [`u${c}`], reader: c === 1 },
+        readUnder: new Map(),
+        accessChanged: false,
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -2051,6 +2470,7 @@ class Simulation {
     const server = await this.serverDocs()
     if (this.mongo) this.checkS1(server)
     if (this.mongo) await this.checkHolds()
+    if (this.mongo) this.hiding = await this.hiddenInFlight()
     for (const client of this.clients) {
       const before = client.last
       const s = await this.snapshot(client)
@@ -2297,13 +2717,21 @@ class Simulation {
    */
   checkI3m(client: Client, s: Snapshot): void {
     const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const now = accessKey(client)
     for (const r of s.streams) {
       if (!r.acked || r.sweepPending || r.dirty || r.collection !== 'notes') continue
+      // Read under another access than the client's now: the stream resets at its next pull (a fingerprint change).
+      const under = client.readUnder.get(`${r.key}|${canon(r.checkpoint)}`)
+      if (under === undefined ? client.accessChanged : under !== now) {
+        this.count('i3mAccessWait')
+        continue
+      }
       const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
       if (!finish) continue // I3 already failed
       // A late doc under a queued repair: readers may already be past its number, and writers that held numbers
       // below the repair's finish after it; it reaches them once the repair lands (H checks what the hold keeps).
       const repairing = new Set(this.repairs.filter((q) => q.from <= finish.order && finish.order < q.to).flatMap((q) => q.ids))
+      // A doc hidden between a write and its tags (a `hidden` version) is seen by no one: held or not, it matches.
       const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id) || repairing.has(id)
       const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
       for (const [id, versions] of this.history) {
@@ -2311,8 +2739,10 @@ class Simulation {
         let k = -1
         for (let i = 0; i < versions.length && versions[i].order < finish.order; i++) k = i
         if (k < 0) continue
+        // Hidden at that finish: a reader may hold it as it was before (the departure not read yet) or not at all.
+        while (k > 0 && versions[k].hidden) k--
         const newer = versions.slice(k)
-        const inStream = (d: Note | null) => !!d && d.owner === client.owner && d.scope === r.scope
+        const inStream = (d: Note | null) => !!d && sees(client.access, d) && d.scope === r.scope
         const isHeld = held.has(id)
         const view = isHeld ? (baseOf.has(id) ? baseOf.get(id)! : (s.table.get(id) ?? null)) : null
         const member = newer.some((v) => inStream(v.doc) === isHeld)
@@ -2406,6 +2836,11 @@ class Simulation {
       // Zero weights (the default profile) leave the draws of the other steps as they were.
       [this.mongo && stallable ? this.profile.stall : 0, () => this.stepStall()],
       [this.mongo && this.procs.some((p) => p.stalled && !p.dead) ? this.profile.stall * 2 : 0, () => this.stepResume()],
+      // Access changes (zero weights by default too).
+      [this.mongo ? this.profile.accessWrites : 0, () => this.stepAccessWrite()],
+      [this.mongo ? this.profile.grants : 0, () => this.stepGrant()],
+      [this.mongo && this.o.staleRules ? 2 : 0, () => this.stepStaleWrite()],
+      [this.mongo && this.stale.size > 0 ? 3 : 0, () => this.stepRetag()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
     let r = this.rand() * total
@@ -2618,7 +3053,7 @@ class Simulation {
     const s = client.last!
     const server = await this.serverDocs()
     const held = new Set(s.members.filter((m) => m.collection === 'notes' && tab.scopes.includes(m.scope)).map((m) => m.id))
-    const gone = [...held].filter((id) => server.get(id)?.owner !== client.owner).sort()
+    const gone = [...held].filter((id) => !this.seenBy(client, server.get(id))).sort()
     const w: Watch = {
       client,
       tab,
@@ -2672,9 +3107,10 @@ class Simulation {
       this.count('guestPull', w.guests)
       const s = client.last!
       for (const id of w.gone) {
-        if (server.get(id)?.owner === client.owner) continue
-        const back = (this.history.get(id) ?? []).some((v) => v.order > w.order && v.doc?.owner === client.owner)
-        if (back || this.rawIds.has(id) || client.lost.has(id) || w.touched.has(id)) continue
+        if (this.seenBy(client, server.get(id))) continue
+        const back = (this.history.get(id) ?? []).some((v) => v.order > w.order && this.seenBy(client, v.doc))
+        // Hidden between a write and its tags: its readers may not have read its departure yet (see I3m).
+        if (back || this.rawIds.has(id) || client.lost.has(id) || w.touched.has(id) || this.hiding.has(id)) continue
         this.count('g1Gone')
         if (!s.table.has(id)) continue
         throw new Violation(`G1 ${client.name}: ${tab.label}'s round ended clean, but doc ${id}, gone from the server before it, is still in the table\n${await this.explain(client, s, id)}`)
@@ -3056,7 +3492,7 @@ class Simulation {
       const only = (s: Snapshot, docs: Map<string, Note>) => {
         const queued = new Set(s.outbox.flatMap((r) => idsOf(r.args as Args)))
         const ids = s.members.filter((m) => m.collection === 'notes' && a.scopes.includes(m.scope) && !b.scopes.includes(m.scope)).map((m) => m.id)
-        return [...new Set(ids)].filter((id) => !queued.has(id) && !this.rawIds.has(id) && docs.get(id)?.owner === client.owner).sort()
+        return [...new Set(ids)].filter((id) => !queued.has(id) && !this.rawIds.has(id) && this.seenBy(client, docs.get(id))).sort()
       }
       if (only(client.last!, await this.serverDocs()).length === 0) {
         // A doc for A alone to hold.
@@ -3102,7 +3538,7 @@ class Simulation {
       // Progress: every write ended and every repair a live process kept was done on its ticks: nothing in flight.
       const left = (await this.db!.collection<{ _id: string; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' }))?.pending ?? []
       if (left.length > 0) throw new Violation(`quiescence: numbers ${left.map((p) => p.n).join(', ')} stay in flight after every write ended`)
-      await this.checkNoneHidden('after every write ended')
+      await this.repairHidden()
       await this.checkStep()
     }
     await this.ghostProbe()
@@ -3156,8 +3592,24 @@ class Simulation {
    */
   async checkNoneHidden(when: string): Promise<void> {
     if (!this.mongo) return
-    const left = await this.raw!.find({ _tags: '~retag' }, { projection: { _id: 1, _n: 1 } }).toArray()
+    // Only a doc a refused write left hidden stays so: its owner is a value no rule can read.
+    const left = (await this.raw!.find({ _tags: '~retag' }).toArray()).filter((d) => !this.stuck.has(d._id) || this.taggable(d))
     if (left.length > 0) throw new Violation(`H quiescence: docs ${left.map((d) => `${String(d._id)}@${d._n}`).join(', ')} stay hidden (~retag) ${when}`)
+  }
+
+  /**
+   * MongoDB, once every write ended: the docs still hidden are those the model knows stay hidden for good (`stuck`);
+   * `retag()` tags those a writer left (it died or gave up between hiding and tagging) and the docs tagged under
+   * other rules (`staleRules`), as the documented repair does. Any other hidden doc is a broken tag stamp.
+   */
+  async repairHidden(): Promise<void> {
+    const left = await this.raw!.find({ _tags: '~retag' }).sort({ _id: 1 }).toArray()
+    const unknown = left.filter((d) => !this.stuck.has(d._id))
+    if (unknown.length > 0) {
+      throw new Violation(`H quiescence: docs ${unknown.map((d) => `${String(d._id)}@${d._n}`).join(', ')} stay hidden (~retag) after every write ended, though no writer died or gave up holding them`)
+    }
+    if (this.stale.size > 0 || left.some((d) => this.taggable(d))) await this.stepRetag()
+    await this.checkNoneHidden('after every write ended')
   }
 
   async checkQuiet(): Promise<void> {
@@ -3170,7 +3622,7 @@ class Simulation {
       if (s.base.length > 0) throw new Violation(`Q1 ${client.name}: _base not empty: ${canon(s.base)}`)
       // Q2
       const active = new Set(client.tabs.flatMap((t) => t.scopes))
-      const expected = [...server.values()].filter((d) => d.owner === client.owner && active.has(d.scope))
+      const expected = [...server.values()].filter((d) => this.seenBy(client, d) && active.has(d.scope))
       for (const doc of expected) {
         if (canon(s.table.get(doc._id) ?? null) !== canon(doc)) {
           throw new Violation(`Q2 ${client.name}: doc ${doc._id} is ${canon(s.table.get(doc._id) ?? null)}, the server has ${canon(doc)}`)
@@ -3228,7 +3680,7 @@ class Simulation {
       else if (entry.kind === 'slot') continue
       else {
         try {
-          serverEffect(model, entry.owner, entry.name, entry.args)
+          serverEffect(model, entry.owner, entry.name, entry.args, entry.access)
         } catch (e) {
           throw new Violation(`Q5: ${entry.clientId}:${entry.seq} ${entry.name} is ok in the journal, but the model rejects it: ${errText(e)}`)
         }
@@ -3280,9 +3732,15 @@ class Simulation {
 
 let runCounter = 0
 
+/** What a client may see now, as one string: equal for two accesses that hold the same tags. */
+function accessKey(client: Client): string {
+  return [...new Set(accessTags(client.access))].sort().join('\n')
+}
+
 function errText(e: unknown): string {
   if (e instanceof SyncRejected) return `SyncRejected(${e.reason.code})`
   if (e instanceof SyncError) return `SyncError(${e.code}: ${e.message})`
-  if (e instanceof Error) return e.message
+  // Without the run's database name (each run has its own): the steps of a seed stay the same from run to run.
+  if (e instanceof Error) return e.message.replace(/collection: \w+\./g, 'collection: ')
   return String(e)
 }
