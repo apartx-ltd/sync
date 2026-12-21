@@ -10,12 +10,12 @@ import {
   type SyncServerOptions,
 } from '../server/index'
 import { mongoJournal, type MongoJournalOptions } from './mongo-journal'
-import { mongoSource, type MongoSource, type MongoSourceOptions } from './mongo-source'
+import { mongoSource, retagThrough, type MongoSource, type MongoSourceOptions } from './mongo-source'
 import { mongoNumbers, type MongoNumbersOptions, type Numbers } from './numbers'
 import { mongoRemovals } from './removals'
 import type { AccessRule, TagFunction } from './tags'
 import { tracked, type Tracked } from './tracked'
-import { writeHooks, type WriteHooks } from './write-hooks'
+import { writeHooksInternal, type WriteHooks } from './write-hooks'
 
 export interface MongoSyncServerOptions<Ctx> {
   db: Db
@@ -76,6 +76,8 @@ export interface Published<Ctx extends object, T extends Doc> extends Tracked {
   collection: Collection<any>
   /** Stamps change numbers on the docs that have none; see `MongoSource.backfill`. */
   backfill: MongoSource<Ctx, T>['backfill']
+  /** Tags the docs again by the rules and signals the tags it changes; see `MongoSource.retag`. */
+  retag: MongoSource<Ctx, T>['retag']
 }
 
 export interface MongoSyncServer<Ctx extends object> {
@@ -194,7 +196,16 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
       })
       sources[name] = source
       const o = { signal: (keys: string[]) => signal(name, keys) }
-      return { ...tracked(source, o), source, hooks: writeHooks(source, o), collection, backfill: (b) => source.backfill(b) }
+      const hooks = writeHooksInternal(source, o)
+      const { retagDocs: _, ...publicHooks } = hooks
+      return {
+        ...tracked(source, o),
+        source,
+        hooks: publicHooks,
+        collection,
+        backfill: (b) => source.backfill(b),
+        retag: (r) => retagThrough(source, hooks, r),
+      }
     },
 
     methods(map) {

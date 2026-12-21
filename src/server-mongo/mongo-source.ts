@@ -6,9 +6,9 @@ import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
 import type { Numbers } from './numbers'
 import type { RemovalCursor, Removals } from './removals'
-import { TAGS, TAGS_VERSION, TagError, tagRules, type AccessRule, type TagFunction, type TagRules } from './tags'
+import { RETAG, TAGS, TAGS_VERSION, TagError, tagRules, type AccessRule, type TagFunction, type TagRules } from './tags'
 import { tracked, type TrackedTarget } from './tracked'
-import { writeHooks, type WriteHooks } from './write-hooks'
+import { writeHooksInternal, type WriteHooksInternal } from './write-hooks'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
@@ -108,7 +108,27 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
      * `SyncError('internal')` naming the collection.
      */
     backfill(o?: { batch?: number }): Promise<{ stamped: number }>
+    /**
+     * Tags the docs again by the rules (tag mode only), `batch` docs (default 1000) at a time in `_id` order, each
+     * batch under one write number: `'stale'` (default) the docs tagged under another rules version or hidden
+     * (`~retag`, a writer died between hiding and tagging), `'all'` every doc (a check: it also finds tags a write
+     * past the framework spoiled). A doc whose `_tags`/`_tv` differ from what the rules give is stamped
+     * conditionally on the number it was read with, its number raised (a device already past it reads it again
+     * under its new tags; `updatedAt` stays), a departure logged under the tags it loses, and the old and the new
+     * tags signalled. A doc whose fields no rule can read is hidden (`~retag`, the current version) and counted in
+     * `failed`; each `'stale'` pass checks it again. Safe to repeat and to run under load: a doc a write changed
+     * meanwhile is read again (up to 20 times, then `SyncError('retry')`). `checked`: the docs read.
+     */
+    retag(o?: { docs?: 'stale' | 'all'; batch?: number }): Promise<{ checked: number; fixed: number; failed: number }>
   }
+
+/** The `retag` of each source, over the write rules it is given: a published collection's signal. */
+const retaggers = new WeakMap<object, (hooks: WriteHooksInternal, o?: Parameters<MongoSource<any>['retag']>[0]) => ReturnType<MongoSource<any>['retag']>>()
+
+/** `source.retag(o)` through `hooks`, which signal the tags it changes. @internal */
+export function retagThrough(source: MongoSource<any, any>, hooks: WriteHooksInternal, o?: Parameters<MongoSource<any>['retag']>[0]) {
+  return retaggers.get(source)!(hooks, o)
+}
 
 /**
  * A position in the docs, in (change number, `_id`) order: every doc up to (`n`, `id`) has been sent.
@@ -632,8 +652,54 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return { changes, checkpoint: { s: last.map(encodeKey), n: n0, r: r0, a, ts: ts0 }, hasMore: true }
   }
 
-  /** The write rules `backfill` takes its tickets from, made at its first batch. */
-  let hooks: WriteHooks | undefined
+  /** The write rules `backfill` and `retag` take their tickets from (no signal), made at the first batch. */
+  let hooks: WriteHooksInternal | undefined
+
+  /** See `MongoSource.retag`. */
+  async function retag(through: WriteHooksInternal, { docs = 'stale', batch = 1000 }: { docs?: 'stale' | 'all'; batch?: number } = {}) {
+    if (!rules) throw new Error(`${name}: retag() needs tag rules (access, tags)`)
+    if (docs !== 'stale' && docs !== 'all') throw new Error(`retag: docs must be 'stale' or 'all', got ${String(docs)}`)
+    if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
+    // Each half of 'stale' through its own index (one `$or` sorted by `_id` would scan the `_id` index); the
+    // first `batch` of their union are the first `batch` of the docs, the halves merged in `_id` order.
+    const halves: { filter: Query; index: Document | null }[] =
+      docs === 'all'
+        ? [{ filter: {}, index: null }]
+        : [
+            { filter: { [TAGS_VERSION]: { $ne: rules.version } }, index: versionKey },
+            { filter: { [TAGS]: RETAG }, index: snapshotKey },
+          ]
+    const out = { checked: 0, fixed: 0, failed: 0 }
+    let lastId: unknown
+    for (;;) {
+      const t = await through.begin()
+      try {
+        const after: Query = lastId === undefined ? {} : { _id: { $gt: lastId } }
+        const pages = await Promise.all(
+          halves.map(async ({ filter, index }) => {
+            const projection = { ...through.projection, [TAGS_VERSION]: 1 }
+            const cursor = collection.find(and(filter, after), { projection, sort: { _id: 1 }, limit: batch })
+            try {
+              return await (index ? cursor.hint(index) : cursor).toArray()
+            } catch (e) {
+              if (missingHint(e)) throw new Error(`${name}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`, { cause: e })
+              throw e
+            }
+          }),
+        )
+        const merged = mergeSorted(pages, (p, q) => compareIds(checkId(p), checkId(q)), pages.reduce((sum, p) => sum + p.length, 0))
+        const page = merged.filter((d, i) => i === 0 || d._id !== merged[i - 1]._id).slice(0, batch) as Doc[]
+        if (page.length === 0) return out
+        lastId = page[page.length - 1]._id
+        const r = await through.retagDocs(page, t)
+        out.checked += page.length
+        out.fixed += r.fixed
+        out.failed += r.failed
+      } finally {
+        await t.release()
+      }
+    }
+  }
 
   const source: MongoSource<Ctx, T> = {
     rules,
@@ -733,7 +799,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         if (ids.length === 0) return { stamped }
         lastId = ids[ids.length - 1]
         // A ticket like any write's: bounded in time, and stamped again should it land after a reap.
-        const ticket = await (hooks ??= writeHooks(source)).begin()
+        const ticket = await (hooks ??= writeHooksInternal(source)).begin()
         try {
           ticket.assertAlive(ids)
           // Conditional: a doc a tracked write numbered meanwhile now has a valid number and is left alone.
@@ -748,7 +814,12 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
         }
       }
     },
+
+    retag(r) {
+      return retag((hooks ??= writeHooksInternal(source)), r)
+    },
   }
+  retaggers.set(source, retag)
 
   /** The incremental phase of a pull (after the snapshot in tag mode, the only one with a filter function). */
   async function incrementalPull(

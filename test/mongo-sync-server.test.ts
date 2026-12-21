@@ -344,9 +344,10 @@ describe('mongoSyncServer', () => {
     expect(Object.keys(Notes).sort()).toEqual(
       [
         'backfill', 'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
-        'insertMany', 'insertOne', 'replaceOne', 'source', 'updateMany', 'updateOne',
+        'insertMany', 'insertOne', 'replaceOne', 'retag', 'source', 'updateMany', 'updateOne',
       ].sort(),
     )
+    expect('retagDocs' in (Notes.hooks as object)).toBe(false)
   })
 
   it('a method named like a built-in CRUD mutation overrides it', async () => {

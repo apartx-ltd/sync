@@ -1,7 +1,7 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { Liveness } from './numbers'
-import { RETAG, TAGS, TAGS_VERSION, heldTags } from './tags'
+import { RETAG, TAGS, TAGS_VERSION, TagError, heldTags } from './tags'
 import type { TrackedTarget } from './tracked'
 
 /** Attempts at tagging a doc that still carries `RETAG` before `settleTags` gives up (the doc stays hidden). */
@@ -151,12 +151,31 @@ export interface WriteHooks {
   removed(docs: Doc[]): void
 }
 
+/** `WriteHooks` with what only the package calls. */
+export interface WriteHooksInternal extends WriteHooks {
+  /**
+   * The step of `retag()` over one batch, under `t` (begun by the caller, released by it): `docs`, read by
+   * `projection` plus `_tv`, are tagged by the rules; each whose `_tags`/`_tv` differ moves past every number read (`ahead`),
+   * logs a departure under the tags it loses (old − new), and is stamped `_tags`, `_tv` and `t`'s number on the number
+   * it was read with (`updatedAt` stays). A doc the rules cannot tag (`TagError`) is hidden the same way (`RETAG`, the
+   * current version) and counted `failed`. Docs a stamp missed are read again, up to 20 times, then `SyncError('retry')`.
+   * Signals the old and the new tags of every doc it stamped. `fixed`: the docs found differing and stamped.
+   */
+  retagDocs(docs: Doc[], t: WriteTicket): Promise<{ fixed: number; failed: number }>
+}
+
 const KNOWN_OPERATORS = new Set([
   '$set', '$unset', '$inc', '$mul', '$min', '$max', '$push', '$pull', '$pullAll',
   '$addToSet', '$pop', '$currentDate', '$bit', '$setOnInsert', '$rename',
 ])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
+  const { retagDocs: _, ...hooks } = writeHooksInternal(target, o)
+  return hooks
+}
+
+/** `writeHooks` with the internal steps; used inside the package only. */
+export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooksInternal {
   const { collection, rules, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
   const name = collection.collectionName
   const projection: Record<string, 1> = { _id: 1, [numberField]: 1 }
@@ -408,6 +427,36 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   /** The current number of each ticket, for `leaving`. */
   const current = new WeakMap<object, () => Held>()
 
+  /**
+   * Logs `entries` under the ticket's number; the ticket keeps them and the `_id`s of `docs` for a late landing's
+   * repair (a ticket of another `writeHooks` counts by its `n` alone).
+   */
+  const depart = async (entries: Entry[], docs: Doc[], t: WriteTicket, session?: ClientSession) => {
+    if (!removals || entries.length === 0) return
+    const h = current.get(t)?.()
+    const n = h?.n ?? t.n
+    await removals.record(name, entries, { n, ...(session ? { session } : {}) })
+    if (!h || h.n !== n) return
+    h.entries.push(...entries)
+    for (const d of docs) h.ids.set(idKey(d._id), d._id)
+  }
+
+  const unchanged = (before: Doc): Record<string, unknown> => {
+    const v = before[numberField]
+    return { [numberField]: v === undefined ? null : v }
+  }
+
+  /** Whether the doc carries exactly these tags under this version. */
+  const carries = (doc: Doc, stamp: { _tags: string[]; _tv: number }) => {
+    const tags = doc[TAGS]
+    return (
+      doc[TAGS_VERSION] === stamp._tv &&
+      Array.isArray(tags) &&
+      tags.length === stamp._tags.length &&
+      tags.every((tag, i) => tag === stamp._tags[i])
+    )
+  }
+
   return {
     projection,
 
@@ -445,10 +494,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       return ticket
     },
 
-    unchanged(before) {
-      const v = before[numberField]
-      return { [numberField]: v === undefined ? null : v }
-    },
+    unchanged,
 
     moves(modifier) {
       return !!rules && touches(modifier, watched)
@@ -531,15 +577,69 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     async leaving(before, t, opts = {}) {
       if (!rules || !removals) return
       // A doc without tags was visible to no one: nothing to log.
-      const entries = before.map(entryOf).filter((e) => e.tags.length > 0)
-      if (entries.length === 0) return
-      // The number the entries are logged under: a ticket of another `writeHooks` counts by its `n` alone.
-      const h = current.get(t)?.()
-      const n = h?.n ?? t.n
-      await removals.record(name, entries, { n, ...(opts.session ? { session: opts.session } : {}) })
-      if (!h || h.n !== n) return
-      h.entries.push(...entries)
-      for (const d of before) h.ids.set(idKey(d._id), d._id)
+      await depart(before.map(entryOf).filter((e) => e.tags.length > 0), before, t, opts.session)
+    },
+
+    async retagDocs(docs, t) {
+      if (!rules) return { fixed: 0, failed: 0 }
+      const fixed = new Set<string>()
+      const failed = new Set<string>()
+      const stamped: Record<string, unknown>[] = []
+      try {
+        for (let i = 0; i < TAG_ATTEMPTS; i++) {
+          const plans: { doc: Doc; stamp: { _tags: string[]; _tv: number } }[] = []
+          for (const doc of docs) {
+            const key = idKey(doc._id)
+            let stamp: { _tags: string[]; _tv: number }
+            try {
+              stamp = tagsOf(doc)
+              failed.delete(key)
+            } catch (e) {
+              if (!(e instanceof TagError)) throw e
+              // Hidden from everyone until its fields can be tagged; a later 'stale' pass checks it again.
+              stamp = { [TAGS]: [RETAG], [TAGS_VERSION]: rules.version } as { _tags: string[]; _tv: number }
+              failed.add(key)
+              fixed.delete(key)
+            }
+            if (!carries(doc, stamp)) plans.push({ doc, stamp })
+          }
+          if (plans.length === 0) return { fixed: fixed.size, failed: failed.size }
+          const before = plans.map((p) => p.doc)
+          // Past every number read: a device that passed the doc's number gets it again under its new tags.
+          await t.ahead(before)
+          // Departures under the tags each doc loses, before any stamp: a reader of those tags learns it left them.
+          const entries = plans.flatMap(({ doc, stamp }) => {
+            const lost = visibleTags(doc).filter((tag) => !stamp._tags.includes(tag))
+            return lost.length > 0 ? [{ ...entryOf(doc), tags: lost }] : []
+          })
+          await depart(entries, before, t)
+          t.assertAlive(before.map((d) => d._id))
+          for (const { doc, stamp } of plans) {
+            stamped.push(doc, stamp)
+            if (!failed.has(idKey(doc._id))) fixed.add(idKey(doc._id))
+          }
+          // On the number read: a write that landed since stamps its own number, and the doc is read again.
+          const r = await collection.bulkWrite(
+            plans.map(({ doc, stamp }) => ({
+              updateOne: { filter: { _id: doc._id, ...unchanged(doc) }, update: { $set: { ...stamp, [numberField]: t.n } } },
+            })),
+            { ordered: false, maxTimeMS: numbers.writeTimeoutMs },
+          )
+          if (r.matchedCount === plans.length) return { fixed: fixed.size, failed: failed.size }
+          const ids = before.map((d) => d._id)
+          docs = (await collection.find({ _id: { $in: ids } }, { projection: { ...projection, [TAGS_VERSION]: 1 } }).toArray()) as Doc[]
+          // Gone meanwhile: neither fixed nor failing.
+          const found = new Set(docs.map((d) => idKey(d._id)))
+          for (const id of ids) {
+            if (found.has(idKey(id))) continue
+            fixed.delete(idKey(id))
+            failed.delete(idKey(id))
+          }
+        }
+        throw new SyncError('retry', `${name}: docs changed under ${TAG_ATTEMPTS} attempts to retag them (number ${t.n}); run retag() again`)
+      } finally {
+        emit(stamped)
+      }
     },
 
     inserted(doc) {
