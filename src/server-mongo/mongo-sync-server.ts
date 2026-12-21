@@ -13,6 +13,7 @@ import { mongoJournal, type MongoJournalOptions } from './mongo-journal'
 import { mongoSource, type MongoSource, type MongoSourceOptions } from './mongo-source'
 import { mongoNumbers, type MongoNumbersOptions, type Numbers } from './numbers'
 import { mongoRemovals } from './removals'
+import type { AccessRule, TagFunction } from './tags'
 import { tracked, type Tracked } from './tracked'
 import { writeHooks, type WriteHooks } from './write-hooks'
 
@@ -39,11 +40,15 @@ export interface MongoSyncServerOptions<Ctx> {
 
 /** How one collection is synced; see `mongoSource` for the options passed through unchanged. */
 export interface PublishRules<Ctx extends object, T extends Doc> {
-  /** A doc is visible when its `field` is one of `values(ctx)`; becomes the source's `accessField` + `access`. */
-  access?: { field: string; values(ctx: Ctx): string[] | Promise<string[]> }
+  /** The field rules of tag mode; see `MongoSourceOptions.access`. */
+  access?: AccessRule<Ctx>[]
+  /** Tags a field rule cannot express; see `MongoSourceOptions.tags`. */
+  tags?: TagFunction<Ctx>
+  /** The version of the tag rules; see `MongoSourceOptions.rulesVersion`. */
+  rulesVersion?: number
   /**
    * A non-empty field name: a scope string selects the docs whose field equals it, and the field joins
-   * `membershipFields` (unless it is the access field).
+   * `membershipFields`.
    * A function maps a scope string to a filter (throw `SyncError('invalid_scope')` for an unknown one).
    */
   scope?: string | ((scope: string) => Filter<Document>)
@@ -167,17 +172,19 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
       if (def.scope === true && rules.scope === undefined && typeof rules.filter !== 'function') {
         throw new Error(`publish(${name}): the collection has scopes, give rules.scope`)
       }
-      const { access, scope, allow, collection: collectionName, membershipFields, ...passed } = rules
+      const { scope, allow, collection: collectionName, membershipFields, ...passed } = rules
+      if (rules.access !== undefined && !Array.isArray(rules.access)) {
+        throw new Error(`publish(${name}): access is a list of rules since 0.10, e.g. access: [{ field, values }]`)
+      }
       if (scope === '') throw new Error(`publish(${name}): scope must be a non-empty field name`)
       const scopeFilter =
         typeof scope === 'string' ? (s: string) => ({ [scope]: s }) : (scope as ((s: string) => Filter<Document>) | undefined)
-      // The access field is tracked as such already; a scope on it is not also a membership field.
-      const scopeMembers = typeof scope === 'string' && scope !== access?.field ? [scope] : []
+      // The removal log matches a scope on the membership values it keeps: a scope field is always one of them.
+      const scopeMembers = typeof scope === 'string' ? [scope] : []
       const collection = db.collection(collectionName ?? name)
       const source = mongoSource<Ctx, T>({
         ...passed,
         collection,
-        ...(access ? { accessField: access.field, access: access.values } : {}),
         ...(scopeFilter ? { scope: scopeFilter } : {}),
         ...(membershipFields || scopeMembers.length > 0 ? { membershipFields: [...new Set([...(membershipFields ?? []), ...scopeMembers])] } : {}),
         ...(allow ? { writes: { allow } } : {}),

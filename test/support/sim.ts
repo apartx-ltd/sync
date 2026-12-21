@@ -509,8 +509,7 @@ function mongoBackend(
   const numbers = o.app.numbers
   const source = mongoSource<Ctx, Note>({
     collection: o.app.collection,
-    accessField: 'owner',
-    access: (ctx) => (ctx.owner === o.wide ? wideAccess(ctx.owner) : [ctx.owner]),
+    access: [{ field: 'owner', values: (ctx) => (ctx.owner === o.wide ? wideAccess(ctx.owner) : [ctx.owner]) }],
     scope: (s) => {
       if (!SCOPES.includes(s)) throw new SyncError('invalid_scope', `unknown scope: ${s}`)
       return { scope: s }
@@ -1701,7 +1700,8 @@ class Simulation {
     }
     const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('raw'), n: Math.floor(this.rand() * 4) }
     this.visible.add(`${owner}|${doc.scope}|${doc._id}`)
-    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH), _n: 0 })
+    // Tagged as the rules would tag it: a write past the framework that got the tags right (only numbers are skipped).
+    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH), _n: 0, _tags: [`owner:${owner}`], _tv: 1 } as StoredNote)
     this.rawIds.add(doc._id)
     await this.recordRaw(doc._id)
     this.log.push({ kind: 'put', doc: structuredClone(doc) })

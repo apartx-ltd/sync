@@ -19,13 +19,15 @@ import { isDeepStrictEqual } from 'node:util'
 import { SyncError, type Doc } from '../protocol'
 import type { Numbers } from './numbers'
 import type { Removals } from './removals'
+import { TAGS, type TagRules } from './tags'
 import { writeHooks, type WriteTicket } from './write-hooks'
 
 /** What `tracked()` needs from a source; `mongoSource` provides it. */
 export interface TrackedTarget {
   options: {
     collection: Collection<any>
-    accessField?: string
+    /** The tag rules every write stamps `_tags` and `_tv` by; `null` (a filter function source): no tags, no departures. */
+    rules: TagRules<any> | null
     updatedAt: string
     membershipFields: string[]
     removals?: Removals
@@ -343,14 +345,15 @@ export function tracked(target: TrackedTarget, o: { signal?(keys: string[]): voi
 
 /** `tracked()` with the internal variants; used inside the package only. */
 export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): TrackedInternal {
-  const { collection, accessField, membershipFields, numbers, numberField } = target.options
+  const { collection, rules, membershipFields, numbers, numberField } = target.options
   const hooks = writeHooks(target, o)
   const projection = hooks.projection
   const trackingFields = Object.keys(projection)
   const capMs = numbers.writeTimeoutMs
   // No doc carries a negative number: an upsert filtered by this as well can only insert.
   const absent = { [numberField]: { $lt: 0 } }
-  const scopeFields = accessField ? [accessField, ...membershipFields] : []
+  // A replacement is stamped with its own tags: comparing them covers every field of the rules.
+  const scopeFields = rules ? [TAGS, ...membershipFields] : []
   /** A stamp for checking a doc or modifier before any driver call; the result is discarded. */
   const probe = { n: 0 }
 

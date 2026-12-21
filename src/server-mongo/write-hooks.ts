@@ -1,6 +1,7 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { Liveness } from './numbers'
+import { TAGS, TAGS_VERSION } from './tags'
 import type { TrackedTarget } from './tracked'
 
 /**
@@ -72,7 +73,7 @@ type Stamp = Pick<WriteTicket, 'n'>
  * `assertAlive`: they are what `release` stamps again when the write landed too late.
  */
 export interface WriteHooks {
-  /** Fields a write must read before writing: `_id`, the number field, the access field, the membership fields. */
+  /** Fields a write must read before writing: `_id`, the number field, `_tags`, the fields of the tag rules, the membership fields. */
   readonly projection: Record<string, 1>
   /**
    * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` (or
@@ -88,8 +89,9 @@ export interface WriteHooks {
    */
   begin(o?: { session?: ClientSession }): Promise<WriteTicket>
   /**
-   * The doc to insert, with `updatedAt` and the number field stamped (a caller's values are overwritten). Throws
-   * `bad_request` on a non-string `_id`.
+   * The doc to insert, with `updatedAt`, the number field, its tags (`_tags`) and the rules version (`_tv`) stamped
+   * (a caller's values are overwritten). Throws `bad_request` on a non-string `_id`, `TagError` on a value the tag
+   * rules cannot read.
    */
   insert(doc: Doc, t: Stamp): Doc
   /**
@@ -97,29 +99,29 @@ export interface WriteHooks {
    * they would conflict). Throws on a replacement or pipeline update.
    */
   update(modifier: Record<string, unknown>, t: Stamp): Record<string, unknown>
-  /** The replacement doc with `updatedAt` and the number field stamped. Throws on an operator key or an array. */
+  /** The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. */
   replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
   /** The filter that makes the write conditional: the doc still carries the number it was read with. */
   unchanged(before: Doc): Record<string, unknown>
   /**
-   * Whether the modifier can change the access field or a membership field, or holds an operator this
-   * library does not know. `false` means the matched docs cannot leave their access value or scope, so
-   * no departure needs logging. Always `false` without an access field.
+   * Whether the modifier can change a field of the tag rules or a membership field, or holds an operator this
+   * library does not know. `false` means the matched docs cannot leave their tags or scope, so no departure needs
+   * logging. Always `false` without tag rules.
    */
   moves(modifier: Record<string, unknown>): boolean
   /**
    * BEFORE the doc write: logs the departure of `before` (projections read for this write) under the ticket's
-   * number. Pass the write's `session` so the log entry joins its transaction. A departure logged for a doc that
-   * in the end did not leave is harmless: reads check the doc again.
+   * number, with every tag each doc had. Pass the write's `session` so the log entry joins its transaction. A
+   * departure logged for a doc that in the end did not leave is harmless: reads check the doc again.
    */
   leaving(before: Doc[], t: WriteTicket, o?: { session?: ClientSession }): Promise<void>
-  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write). */
+  /** After an update that cannot move docs: signals the tags of `docs` (projections from before the write). */
   touched(docs: Doc[]): void
-  /** After an insert: signals the doc's access key. */
+  /** After an insert: signals the doc's tags. */
   inserted(doc: Doc): void
-  /** After the write: signals the keys of before and after. Logs nothing. */
+  /** After the write: signals the tags of before and after. Logs nothing. */
   updated(before: Doc[], after: Doc[]): void
-  /** After a delete: signals the keys of the docs. Logs nothing. */
+  /** After a delete: signals the tags of the docs. Logs nothing. */
   removed(docs: Doc[]): void
 }
 
@@ -129,35 +131,41 @@ const KNOWN_OPERATORS = new Set([
 ])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
-  const { collection, accessField, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
+  const { collection, rules, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
   const name = collection.collectionName
   const projection: Record<string, 1> = { _id: 1, [numberField]: 1 }
-  for (const f of [accessField, ...membershipFields]) if (f) projection[f] = 1
+  for (const f of [...(rules ? [TAGS, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
 
-  const keyOf = (doc: Record<string, unknown> | null | undefined): string | undefined => {
-    const v = accessField ? doc?.[accessField] : undefined
-    return v === undefined || v === null ? undefined : String(v)
+  /** The doc's tags a user may hold (a reserved `~` tag is no one's). */
+  const tagsOf = (doc: Record<string, unknown> | null | undefined): string[] => {
+    const v = doc?.[TAGS]
+    return Array.isArray(v) ? v.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : []
   }
 
   const emit = (docs: Record<string, unknown>[]) => {
     if (!o.signal) return
-    const keys = [...new Set(docs.map(keyOf).filter((k): k is string => k !== undefined))]
+    const keys = [...new Set(docs.flatMap(tagsOf))]
     if (keys.length > 0) o.signal(keys)
   }
 
+  /** The doc with its tags and the rules version stamped (a caller's values are overwritten). */
+  const tagged = <D extends Record<string, unknown>>(doc: D): D =>
+    rules ? { ...doc, [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version } : doc
+
   /**
-   * The log entry of a doc leaving its access value or scope, from its projection before the write. `logged`
-   * names every field kept, absent on the doc or not: a field added to membershipFields later is not in it,
-   * so a reader matching on that field does not take its absence from `fields` for a null.
+   * The log entry of a doc leaving its tags or scope, from its projection before the write: every tag it had.
+   * `logged` names every membership field kept, absent on the doc or not: a field added to membershipFields later
+   * is not in it, so a reader matching on that field does not take its absence from `fields` for a null.
    */
-  const logged = accessField ? [accessField, ...membershipFields] : []
-  const entryOf = (doc: Doc, access: string) => {
+  const logged = rules ? [...membershipFields] : []
+  const entryOf = (doc: Doc) => {
     const fields: Record<string, unknown> = {}
     for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
-    return { id: String(doc._id), tags: [String(access)], fields, logged }
+    const tags = Array.isArray(doc[TAGS]) ? (doc[TAGS] as string[]) : []
+    return { id: String(doc._id), tags, fields, logged }
   }
 
-  const watched = new Set(logged)
+  const watched = new Set([...(rules?.fields ?? []), ...logged])
   const reaches = (path: string) => watched.has(path.split('.', 1)[0])
 
   const numberOf = (doc: Doc) => {
@@ -405,7 +413,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
     },
 
     moves(modifier) {
-      if (!accessField) return false
+      if (!rules) return false
       for (const [op, spec] of Object.entries(modifier)) {
         if (!KNOWN_OPERATORS.has(op)) return true
         if (spec === null || typeof spec !== 'object') return true
@@ -423,7 +431,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
     insert(doc, t) {
       if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
-      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      return tagged({ ...doc, [updatedAt]: new Date(now()), [numberField]: t.n })
     },
 
     update(modifier, t) {
@@ -446,15 +454,13 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
         throw new Error('replacement document required')
       }
-      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      return tagged({ ...doc, [updatedAt]: new Date(now()), [numberField]: t.n })
     },
 
     async leaving(before, t, opts = {}) {
-      if (!accessField || !removals) return
-      const entries = before.flatMap((d) => {
-        const access = keyOf(d)
-        return access === undefined ? [] : [entryOf(d, access)]
-      })
+      if (!rules || !removals) return
+      // A doc without tags was visible to no one: nothing to log.
+      const entries = before.map(entryOf).filter((e) => e.tags.length > 0)
       if (entries.length === 0) return
       // The number the entries are logged under: a ticket of another `writeHooks` counts by its `n` alone.
       const h = current.get(t)?.()

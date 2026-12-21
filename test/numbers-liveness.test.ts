@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import type { Collection, Db } from 'mongodb'
 import { mongoNumbers, steppableNumbers, type Numbers, type SteppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
+import { tagRules } from '../src/server-mongo/tags'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import type { Doc } from '../src/protocol'
 import { useMongo } from './support/mongo'
 
 const freshDb = useMongo()
+/** The tags a tracked write gives a doc of `u1`. */
+const U1 = { _tags: ['owner:u1'], _tv: 1 }
 
 type Hooks = Partial<Record<string, (args: unknown[], call: () => Promise<unknown>) => Promise<unknown>>>
 
@@ -82,7 +85,7 @@ async function setup(
     if (x.tick !== false) await writer.tick()
   }
   const target = (collection: Collection<any> = real): TrackedTarget => ({
-    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: o.numbers ? o.numbers(writer) : writer, numberField: '_n', now: () => 5_000 },
+    options: { collection, rules: tagRules({ access: [{ field: 'owner', values: () => [] }] }), updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: o.numbers ? o.numbers(writer) : writer, numberField: '_n', now: () => 5_000 },
   })
   const t = tracked(target(o.collection ? o.collection(real, { stall }) : real))
   const doc = (id: string) => real.findOne({ _id: id as any })
@@ -107,7 +110,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
           },
         }),
     })
-    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0 })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0, ...U1 })
     await expect(s.t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })).rejects.toMatchObject({ code: 'retry' })
     expect(await s.doc('a')).toMatchObject({ count: 0, _n: 0 })
     // The next write, under a number taken after the resume, goes through.
@@ -148,7 +151,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
           },
         }),
     })
-    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
     expect(old).toBeGreaterThan(0)
     const after = (await s.doc('a'))!
@@ -176,7 +179,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
             },
           }),
       })
-      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
       await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
       const after = (await s.doc('a'))!
       expect(after.scope).toBe('s2')
@@ -203,7 +206,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
           },
         }),
     })
-    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
     const after = (await s.doc('a'))!
     expect(after._n).toBeGreaterThan(old!)
@@ -236,7 +239,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
             },
           }),
       })
-      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+      await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
       await s.t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } })
       return { s, old: old!, read: await safeOf(s.reaper) }
     }
@@ -484,7 +487,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
 
   it('a transaction committed after the reap: its docs are stamped again when the session ends', async () => {
     const s = await setup()
-    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     const session = s.db.client.startSession()
     let old: number
     try {
@@ -504,7 +507,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
 
   it('a transaction ended in time keeps its numbers', async () => {
     const s = await setup()
-    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     const session = s.db.client.startSession()
     try {
       await session.withTransaction(() => s.t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } }, { session }))
@@ -538,7 +541,7 @@ describe('liveness of a writer that was reaped and resumed', () => {
         return call()
       },
     })
-    const source = mongoSource<{ user: string }, Doc>({ collection, accessField: 'owner', access: (c) => [c.user], numbers: writer })
+    const source = mongoSource<{ user: string }, Doc>({ collection, access: [{ field: 'owner', values: (c) => [c.user] }], numbers: writer })
     expect(await source.backfill()).toEqual({ stamped: 2 })
     expect(limits).toEqual([writer.writeTimeoutMs])
     for (const d of await raw.find().toArray()) expect(d._n).toBeGreaterThan(old!)
@@ -623,8 +626,7 @@ describe('a custom number field', () => {
     await db.createCollection('notes')
     const source = mongoSource<{ user: string }, Doc>({
       collection: raw,
-      accessField: 'owner',
-      access: (c) => [c.user],
+      access: [{ field: 'owner', values: (c) => [c.user] }],
       numbers: steppableNumbers(db),
       numberField: 'seq',
       writes: { allow: () => true },
@@ -647,7 +649,7 @@ describe('a lost numbers record', () => {
       { _id: 'c' as any, owner: 'u1', _n: 'junk' },
     ])
     const numbers = steppableNumbers(db)
-    const source = mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers })
+    const source = mongoSource<{ user: string }, Doc>({ collection: raw, access: [{ field: 'owner', values: (c) => [c.user] }], numbers })
     await tracked(source).insertOne({ _id: 'd', owner: 'u1' })
     expect((await raw.findOne({ _id: 'd' as any }))!._n).toBe(501)
   })
@@ -657,12 +659,12 @@ describe('a lost numbers record', () => {
     const raw = db.collection('notes')
     await raw.insertOne({ _id: 'a' as any, owner: 'u1', _n: 77 })
     const numbers = steppableNumbers(db)
-    mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers })
+    mongoSource<{ user: string }, Doc>({ collection: raw, access: [{ field: 'owner', values: (c) => [c.user] }], numbers })
     await numbers.ensureIndexes()
     expect(await numbers.safe('notes')).toBe(77)
     await raw.updateOne({ _id: 'a' as any }, { $set: { _n: 1_000 } })
     const again = steppableNumbers(db)
-    mongoSource<{ user: string }, Doc>({ collection: raw, accessField: 'owner', access: (c) => [c.user], numbers: again })
+    mongoSource<{ user: string }, Doc>({ collection: raw, access: [{ field: 'owner', values: (c) => [c.user] }], numbers: again })
     await again.ensureIndexes()
     expect(await again.safe('notes')).toBe(77)
   })

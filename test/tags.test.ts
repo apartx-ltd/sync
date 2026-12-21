@@ -6,8 +6,8 @@ type Ctx = { props: string[] }
 const rules = (extra?: { tags?: TagFunction<Ctx>; version?: number }) =>
   tagRules<Ctx>({
     access: [
-      { field: 'propertyId', values: (c) => c.props.map((p) => p) },
-      { field: 'tenantId', values: () => ['tenantId:U7'] },
+      { field: 'propertyId', values: (c) => c.props },
+      { field: 'tenantId', values: () => ['U7'] },
     ],
     ...extra,
   })
@@ -78,14 +78,34 @@ describe('tagRules docTags', () => {
     const r = tagRules<Ctx>({ access: [{ field: '_id', values: () => [] }] })
     expect(r.docTags({ _id: 'd9' })).toEqual(['_id:d9'])
   })
+
+  it('caps a field tag at 512 characters like a tags.of tag', () => {
+    const r = tagRules<Ctx>({ access: [{ field: 'f', values: () => [] }] })
+    expect(r.docTags({ _id: 'd', f: 'x'.repeat(510) })).toEqual([`f:${'x'.repeat(510)}`])
+    expect(() => r.docTags({ _id: 'd1', f: 'x'.repeat(511) })).toThrow(TagError)
+    expect(() => r.docTags({ _id: 'd1', f: ['ok', 'x'.repeat(511)] })).toThrow(/d1.*"f"/)
+  })
+
+  it('throws TagError when tags.of returns no array', () => {
+    for (const bad of ['public', null, undefined, { 0: 'a' }]) {
+      const r = rules({ tags: { of: () => bad as unknown as string[], fields: [], values: () => [] } })
+      expect(() => r.docTags({ _id: 'd1' })).toThrow(TagError)
+      expect(() => r.docTags({ _id: 'd1' })).toThrow(/d1.*tags\.of/)
+    }
+  })
 })
 
 describe('tagRules userTags', () => {
-  const ctx: Ctx = { props: ['propertyId:P1', 'propertyId:P2'] }
+  const ctx: Ctx = { props: ['P1', 'P2'] }
 
-  it('collects access values and tags.values as they are', async () => {
+  it('makes a tag of each access value with its field; takes tags.values as they are', async () => {
     const r = rules({ tags: { of: () => [], fields: [], values: () => ['public'] } })
     expect(await r.userTags(ctx)).toEqual(['propertyId:P1', 'propertyId:P2', 'public', 'tenantId:U7'])
+  })
+
+  it('never gives a user a reserved tag', async () => {
+    const r = rules({ tags: { of: () => [], fields: [], values: () => ['~retag', '~x', 'public'] } })
+    expect(await r.userTags({ props: ['~retag'] })).toEqual(['propertyId:~retag', 'public', 'tenantId:U7'])
   })
 
   it('computes once per memo, each time without', async () => {
@@ -120,7 +140,7 @@ describe('tagRules creation', () => {
   })
 
   it('rejects forbidden fields', () => {
-    for (const field of ['', 'a.b', '$x', '_tags', '_tv']) {
+    for (const field of ['', 'a.b', '$x', '_tags', '_tv', '~x']) {
       expect(() => tagRules<Ctx>({ access: [{ field, values: () => [] }] })).toThrow(Error)
       expect(() => tagRules<Ctx>({ tags: { of: () => [], fields: [field], values: () => [] } })).toThrow(Error)
     }

@@ -31,14 +31,26 @@ export interface TagRules<Ctx> {
 export class TagError extends Error {}
 
 const checkField = (field: unknown, where: string): void => {
-  if (typeof field !== 'string' || field === '' || field.includes('.') || field.startsWith('$') || field === TAGS || field === TAGS_VERSION) {
+  if (
+    typeof field !== 'string' ||
+    field === '' ||
+    field.includes('.') ||
+    field.startsWith('$') ||
+    field.startsWith('~') ||
+    field === TAGS ||
+    field === TAGS_VERSION
+  ) {
     throw new Error(`tagRules: ${where} field ${JSON.stringify(field)} is not allowed`)
   }
 }
 
 const scalarTag = (field: string, value: unknown, id: unknown): string => {
-  if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) return `${field}:${String(value)}`
-  throw new TagError(`doc ${String(id)}: field "${field}" holds a value that cannot make a tag`)
+  if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) {
+    throw new TagError(`doc ${String(id)}: field "${field}" holds a value that cannot make a tag`)
+  }
+  const tag = `${field}:${String(value)}`
+  if (tag.length > MAX_TAG_LENGTH) throw new TagError(`doc ${String(id)}: field "${field}" makes a tag longer than ${MAX_TAG_LENGTH} characters`)
+  return tag
 }
 
 const sortedUnique = (tags: Iterable<string>): string[] => [...new Set(tags)].sort()
@@ -54,9 +66,14 @@ export function tagRules<Ctx>(o: { access?: AccessRule<Ctx>[]; tags?: TagFunctio
   const fields = [...new Set([...access.map((r) => r.field), ...(fn?.fields ?? [])])]
   const memos = new WeakMap<object, Promise<string[]>>()
 
+  // An access value becomes the tag its field makes of it; a `tags.values` tag counts as it is. A reserved tag
+  // (`~`) is never the user's: holding `RETAG` would show the docs hidden while their tags are recomputed.
   const compute = async (ctx: Ctx): Promise<string[]> => {
-    const lists = await Promise.all([...access.map((r) => r.values(ctx)), ...(fn ? [fn.values(ctx)] : [])])
-    return sortedUnique(lists.flat())
+    const lists = await Promise.all([
+      ...access.map(async (r) => (await r.values(ctx)).map((v) => `${r.field}:${String(v)}`)),
+      ...(fn ? [fn.values(ctx)] : []),
+    ])
+    return sortedUnique(lists.flat().filter((tag) => !tag.startsWith('~')))
   }
 
   return {

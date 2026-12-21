@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { Collection, Db } from 'mongodb'
 import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
+import { tagRules } from '../src/server-mongo/tags'
+
+/** The tags a tracked write gives a doc of `u1`. */
+const U1 = { _tags: ['owner:u1'], _tv: 1 }
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
 
@@ -42,7 +46,7 @@ async function setup(o: { numbers?(db: Db, base: Numbers): Numbers; collection?(
   const base = steppableNumbers(db)
   const numbers = o.numbers ? o.numbers(db, base) : base
   const target = (collection: Collection<any> = real, n: Numbers = numbers): TrackedTarget => ({
-    options: { collection, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: n, numberField: '_n', now: () => 5_000 },
+    options: { collection, rules: tagRules({ access: [{ field: 'owner', values: () => [] }] }), updatedAt: 'updatedAt', membershipFields: ['scope'], removals, numbers: n, numberField: '_n', now: () => 5_000 },
   })
   const t = tracked(target(o.collection ? o.collection(real) : real))
   const events = () => db.collection('sync-removals').find({}).sort({ _id: 1 }).toArray()
@@ -117,7 +121,7 @@ describe('single-document writes take a number', () => {
       }),
     })
     // A doc carrying a number far past the numbers record (restored, copied, or the record reset).
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', count: 0, _n: 1_000_000 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', count: 0, _n: 1_000_000, ...U1 })
     await t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })
     const after = await doc('a')
     expect(after!.count).toBe(1)
@@ -134,12 +138,12 @@ describe('single-document writes take a number', () => {
           findOneAndUpdate: () => Promise.reject(boom),
         }),
     })
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     await expect(t.deleteOne({ _id: 'a' as any })).rejects.toBe(boom)
     expect(await doc('a')).toMatchObject({ owner: 'u1', scope: 's1' })
     const ev = await events()
     expect(ev).toHaveLength(1)
-    expect(ev[0]).toMatchObject({ id: 'a', tags: ['u1'], fields: { owner: 'u1', scope: 's1' } })
+    expect(ev[0]).toMatchObject({ id: 'a', tags: ['owner:u1'], fields: { scope: 's1' } })
     const rec = await record()
     expect(ev[0].n).toBe(rec!.seq)
     expect(rec!.pending).toEqual([])
@@ -161,7 +165,7 @@ describe('single-document writes take a number', () => {
           },
         }),
     })
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0, ...U1 })
     await Promise.all([t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } }), t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })])
     expect((await doc('a'))!.count).toBe(2)
     expect(reads).toBe(3)
@@ -199,7 +203,7 @@ describe('single-document writes take a number', () => {
           },
         }),
     })
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', count: 0, _n: 0, ...U1 })
     await expect(t.updateOne({ _id: 'a' as any }, { $inc: { count: 1 } })).rejects.toMatchObject({ code: 'retry' })
     await expect(t.deleteOne({ _id: 'a' as any })).rejects.toMatchObject({ code: 'retry' })
     expect(await doc('a')).toMatchObject({ count: 0, _n: 0 })
@@ -260,7 +264,7 @@ describe('single-document writes take a number', () => {
 
   it('upsert: a duplicate key on a doc the filter does not match is rethrown', async () => {
     const { t, real } = await setup()
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', _n: 0, ...U1 })
     await expect(t.updateOne({ _id: 'a' as any, owner: 'u2' }, { $set: { title: 'x' } }, { upsert: true })).rejects.toMatchObject({ code: 11000 })
   })
 
@@ -269,9 +273,9 @@ describe('single-document writes take a number', () => {
     const { t, real, events, doc } = await setup({
       collection: (c) => intercepted(c, { findOneAndUpdate: () => Promise.reject(boom) }),
     })
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
     await expect(t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } }, { upsert: true })).rejects.toBe(boom)
-    expect(await events()).toEqual([expect.objectContaining({ id: 'a', tags: ['u1'], fields: { owner: 'u1', scope: 's1' } })])
+    expect(await events()).toEqual([expect.objectContaining({ id: 'a', tags: ['owner:u1'], fields: { scope: 's1' } })])
     expect(await doc('a')).toMatchObject({ scope: 's1', _n: 0 })
   })
 
@@ -280,7 +284,7 @@ describe('single-document writes take a number', () => {
     const { t, real, record } = await setup({
       collection: (c) => intercepted(c, { findOneAndUpdate: () => Promise.reject(boom), findOneAndReplace: () => Promise.reject(boom) }),
     })
-    await real.insertOne({ _id: 'a' as any, owner: 'u1', _n: 0 })
+    await real.insertOne({ _id: 'a' as any, owner: 'u1', _n: 0, ...U1 })
     await expect(t.insertOne({ _id: 'a', owner: 'u1' })).rejects.toMatchObject({ code: 11000 })
     await expect(t.updateOne({ _id: 'a' as any }, { $set: { title: 'x' } })).rejects.toBe(boom)
     await expect(t.replaceOne({ _id: 'a' as any }, { owner: 'u1' })).rejects.toBe(boom)
@@ -303,7 +307,7 @@ describe('single-document writes take a number', () => {
 
 describe('writes of many documents', () => {
   const seed = (real: Collection<any>, count: number, extra: Record<string, unknown> = {}) =>
-    real.insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${String(i).padStart(4, '0')}`, owner: 'u1', scope: 's1', a: 0, b: 0, _n: 0, ...extra })))
+    real.insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${String(i).padStart(4, '0')}`, owner: 'u1', scope: 's1', a: 0, b: 0, _n: 0, ...U1, ...extra })))
 
   /** Calls `between` once, after the first `find(...).toArray()` resolves and before its result is handed back. */
   const afterFirstRead = (between: () => Promise<unknown>) => {

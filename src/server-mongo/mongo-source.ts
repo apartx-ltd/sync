@@ -6,27 +6,38 @@ import { membershipMatch, MembershipFieldError } from './membership-match'
 import { ACCESS_CHUNK, chunks, compareIds, isServerError, mergeSorted, missingHint } from './merge'
 import type { Numbers } from './numbers'
 import type { RemovalCursor, Removals } from './removals'
+import { TAGS, TAGS_VERSION, TagError, tagRules, type AccessRule, type TagFunction, type TagRules } from './tags'
 import { tracked, type TrackedTarget } from './tracked'
 import { writeHooks, type WriteHooks } from './write-hooks'
 
 export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   collection: Collection<any>
-  /** Field holding the access value of a doc; a doc is visible when it is one of `access(ctx)`. */
-  accessField?: string
-  access?(ctx: Ctx): string[] | Promise<string[]>
+  /**
+   * Tag mode: a doc is visible when one of its tags (`_tags`, stamped by `tracked()` writes) is one of the caller's.
+   * Each rule tags a doc `field:value` for each value of its field and gives the caller `field:value` for each of
+   * `values(ctx)`; see `tagRules`. Goes with `tags`, either or both; not with a filter function.
+   */
+  access?: AccessRule<Ctx>[]
+  /** Tags a field rule cannot express (`public`, a role); see `TagFunction`. */
+  tags?: TagFunction<Ctx>
+  /**
+   * The version of the tag rules (default 1); raise it whenever `access` or `tags` change. A pull or `ids()` meeting a
+   * doc tagged under another version (`_tv`) fails with `SyncError('stale_rules')` until the docs are tagged again.
+   */
+  rulesVersion?: number
   /** Maps a scope string to a filter; throws `SyncError('invalid_scope')` for an unknown one. */
   scope?(scope: string): Filter<Document>
   filter?: Filter<Document> | ((ctx: Ctx, scope: string | null) => Filter<Document> | Promise<Filter<Document>>)
-  /** Changes whenever what `ctx` may see changes; required with a filter function and no `access`. */
+  /** Changes whenever what `ctx` may see changes; required with a filter function (which takes no tag rules). */
   accessVersion?(ctx: Ctx): string | Promise<string>
-  /** A MongoDB projection of plain 0/1 values (no operators); `_id` is always kept. */
+  /** A MongoDB projection of plain 0/1 values (no operators); `_id` is always kept. `_tags` and `_tv` never go out. */
   fields?: Document
   /** Fields put in front of the required index, e.g. the fields a filter function matches on by equality. */
   indexKeys?: Document
   /**
-   * Access mode only. The fields after `accessField` in the index a first load reads in, each `1`, e.g.
-   * `{ day: 1 }` when scopes are ranges of `day`. The snapshot index is `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`.
-   * Default `{}`; it must not name `_id`, `accessField`, `updatedAt`, `numberField` or `removedAt`. Every field named here
+   * Tag mode only. The fields after `_tags` in the index a first load reads in, each `1`, e.g. `{ day: 1 }` when
+   * scopes are ranges of `day`. The snapshot index is `{ _tags: 1, ...snapshotIndex, _id: 1 }`.
+   * Default `{}`; it must not name `_id`, `_tags`, `_tv`, `updatedAt`, `numberField` or `removedAt`. Every field named here
    * must be present on every synced doc and hold a string, a number or a Date there (not null, not an
    * array); docs may mix these types in one field and are read in index order (numbers, strings, Dates).
    * A snapshot page that meets anything else fails with an error naming the doc and the field.
@@ -43,7 +54,7 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   removedAt?: string
   /**
    * Fields that decide which scope a doc is in; changing one is logged like a removal. Default `[]`.
-   * With `removals` in access mode every field `scope()` and `filter` read must be listed here (top-level
+   * With `removals` in tag mode every field `scope()` and `filter` read must be listed here (top-level
    * names; a path reads its root): a static filter that reads another fails at creation, a scope or filter
    * function result at the pull.
    */
@@ -63,13 +74,13 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
   now?(): number
   /**
    * Enables the built-in CRUD mutations for this collection; without it the source accepts no writes.
-   * Needs `accessField` + `access`: a source with a filter function and `writes` throws at construction, since
+   * Needs tag rules: a source with a filter function and `writes` throws at construction, since
    * nothing would stop an update or insert from setting the fields its filter reads.
-   * A write reaches only the caller's own docs: `{ _id, accessField ∈ access(ctx) }` (plus a static `filter`,
+   * A write reaches only the caller's own docs: `{ _id, _tags ∈ the caller's tags }` (plus a static `filter`,
    * and with `removedAt` only live docs for update and remove). `allow` runs on the new doc for insert and on
-   * the current doc for update and remove. Updates may not name `_id`, `accessField`, `updatedAt` or
-   * `removedAt`, so an update cannot take a doc out of the caller's access; an insert must carry one of the
-   * caller's access values. Writes go through `tracked()` (stamp `updatedAt`, log removals and scope moves);
+   * the current doc for update and remove. Updates may not name `_id`, a field of the tag rules, `_tags`, `_tv`,
+   * `updatedAt` or `removedAt`, so an update cannot take a doc out of the caller's access; an insert must carry one
+   * of the caller's tags. Writes go through `tracked()` (stamp `updatedAt`, log removals and scope moves);
    * `remove` sets `removedAt` when the source has one, deletes otherwise. A MongoDB server error of a write
    * (a bad value, a unique index) rejects it as `bad_request`, unless it is transient (then it is retried).
    */
@@ -78,6 +89,8 @@ export interface MongoSourceOptions<Ctx extends object, T extends Doc> {
 
 export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
   TrackedTarget & {
+    /** The tag rules of the source; `null` with a filter function. */
+    readonly rules: TagRules<Ctx> | null
     /** Each visible id with its change number, read no older than the token of `checkpoint` (see `Source.ids`). */
     ids(ctx: Ctx, req: { scope: string | null; memo?: object; checkpoint?: unknown }): AsyncIterable<{ id: string; n: number }>
     /** Indexes the pull query needs on the collection. */
@@ -112,7 +125,8 @@ type DocCursor = { n: number; id: string | null }
  * it as `ackCap`, since a write finished after that read may carry a number before the keyset and is only read
  * by the next round. `ts` is the wall time of the read the durable `r` stands for: a checkpoint older than the
  * removal log keeps is reset. `c` is the consistency token: the operation time of the pull's session, from which
- * the next pull's session starts, so no read of it is older than what this one read.
+ * the next pull's session starts, so no read of it is older than what this one read. `a` is the fingerprint of what
+ * the caller may see (the caller's tags and the rules version, or `accessVersion`): when it changes, the stream resets.
  */
 type Checkpoint = DocCursor & {
   r: RemovalCursor
@@ -130,7 +144,7 @@ type Token = { t: number; i: number }
 /** A snapshot index key value; in a checkpoint a Date travels as `{ $date: ms }`. */
 type KeyValue = string | number | Date
 /**
- * Snapshot position `s` = [access value, ...snapshot field values, _id] of the last doc sent; `n`, `r` and `ts`
+ * Snapshot position `s` = [tag being read, ...snapshot field values, _id] of the last doc sent; `n`, `r` and `ts`
  * are the safe mark, the removal position and the time of the snapshot's start, where the incremental phase begins;
  * `c` is the consistency token, as in the incremental checkpoint.
  */
@@ -202,12 +216,12 @@ function parseCheckpoint(v: unknown, fields: string[] | null): Checkpoint | Snap
   if (v.c !== undefined && !isToken(v.c)) return 'invalid'
   const size = v.c === undefined ? 5 : 6
   if (!fields || keys.length !== size || !Array.isArray(v.s) || v.s.length !== fields.length + 2) return 'invalid'
-  const [access, ...rest] = v.s as unknown[]
+  const [tag, ...rest] = v.s as unknown[]
   const id = rest.pop()
-  if (typeof access !== 'string' || typeof id !== 'string') return 'invalid'
+  if (typeof tag !== 'string' || typeof id !== 'string') return 'invalid'
   const values = rest.map(decodeKey)
   if (values.some((x) => x === undefined)) return 'invalid'
-  return { s: [access, ...(values as KeyValue[]), id], n: v.n, r: v.r, a: v.a, ts: v.ts, ...(v.c ? { c: v.c } : {}) }
+  return { s: [tag, ...(values as KeyValue[]), id], n: v.n, r: v.r, a: v.a, ts: v.ts, ...(v.c ? { c: v.c } : {}) }
 }
 
 /** How every read of one pull goes: in its session, by majority. */
@@ -277,42 +291,49 @@ function snapshotFieldsOf(index: Document | undefined, reserved: string[]): stri
 
 /**
  * A `Source` over a MongoDB collection, paged by (change number `numberField`, `_id`) with a removal log for
- * deletes. Create `requiredIndexes()` on the collection; access mode reads through them by hint, so a missing one
+ * deletes. Create `requiredIndexes()` on the collection; tag mode reads through them by hint, so a missing one
  * fails the pull.
  *
  * A pull reads `numbers.safe()` first, then the docs and removal events after its position, those of writes still
  * in flight included; the position it returns never passes the safe mark, so a write that took a lower number and
  * finishes later is read by the next round.
  *
- * In access mode a stream starts with a snapshot: the first load (and the one after a reset) reads the scope
- * in snapshot index order (`accessField`, `snapshotIndex`, `_id`), with tight index bounds whatever the number
- * of access values. It then goes on with the incremental phase from the safe mark read when the snapshot
- * started. A filter function source has no snapshot phase.
+ * In tag mode a doc is visible when one of its tags (`_tags`) is one of the caller's (`rules.userTags`), and a
+ * stream starts with a snapshot: the first load (and the one after a reset) reads the scope one tag of the caller
+ * at a time, in sorted tag order, each in snapshot index order (`_tags`, `snapshotIndex`, `_id`), with tight index
+ * bounds whatever the number of tags. A doc holding two of the caller's tags comes once for each. It then goes on
+ * with the incremental phase from the safe mark read when the snapshot started. A filter function source has no
+ * snapshot phase. A change of the caller's tags (or of `rulesVersion`) resets the stream. Before reading, each pull
+ * and `ids()` checks that no doc is tagged under another rules version (once per server request): one is,
+ * `SyncError('stale_rules')`.
  *
- * The removal log is kept per access value, so a `deleted` id never leaves the caller's access values:
- * `access` must be the visibility boundary. Each event also keeps the doc's access and membership values,
- * and a stream reads only the events its scope and filter match on them. A filter the log cannot match
- * (`$expr`, `$where`, `$text`, a condition on `_id`) and events written by 0.3 are not narrowed: they reach
- * every scope of the access value, as before. With a filter function instead of `access` there are no removal
+ * The removal log keeps the tags a doc had, so a `deleted` id never leaves the caller's tags. Each event also
+ * keeps the doc's membership values, and a stream reads only the events its scope and filter match on them. A
+ * filter the log cannot match (`$expr`, `$where`, `$text`, a condition on `_id`) and events written by 0.3 are not
+ * narrowed: they reach every scope of the tag. With a filter function instead of tag rules there are no removal
  * events at all: deletions surface only through the client's reconciliation (`reconcileAfter`). In the
- * incremental phase a long access list is read in chunks of `ACCESS_CHUNK` values, one query each in index
- * order, merged in the process: no in-memory sort whatever the number of access values.
+ * incremental phase a long tag list is read in chunks of `ACCESS_CHUNK` tags, one query each in index order,
+ * merged in the process (a doc in two chunks once): no in-memory sort whatever the number of tags.
  */
 export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOptions<Ctx, T>): MongoSource<Ctx, T> {
-  const byAccess = !!o.accessField && !!o.access
+  if (o.access !== undefined && !Array.isArray(o.access)) {
+    throw new Error('mongoSource: access is a list of rules since 0.10, e.g. access: [{ field, values }]')
+  }
+  const byTags = o.access !== undefined || o.tags !== undefined
   const byFilter = typeof o.filter === 'function' && !!o.accessVersion
-  if (!byAccess && !byFilter) throw new Error('mongoSource needs accessField + access, or a filter function + accessVersion')
-  if (!!o.accessField !== !!o.access) throw new Error('mongoSource: accessField and access go together')
+  if (byTags && typeof o.filter === 'function') throw new Error('mongoSource: tag rules and a filter function do not go together')
+  if (!byTags && !byFilter) throw new Error('mongoSource needs tag rules (access, tags), or a filter function + accessVersion')
+  const rules: TagRules<Ctx> | null = byTags ? tagRules<Ctx>({ access: o.access, tags: o.tags, version: o.rulesVersion }) : null
 
   const collection = o.collection
   const u = o.updatedAt ?? 'updatedAt'
   const now = o.now ?? Date.now
-  const { accessField, removedAt, removals, numbers } = o
+  const { removedAt, removals, numbers } = o
   const numberField = o.numberField ?? '_n'
   const name = collection.collectionName
   // A lost numbers record would restart the numbers below those devices have read past: the first take (and
   // `ensureIndexes`) starts it again above the highest number a doc carries. Read through the number index when
-  // there is one (no access field and no `indexKeys`), else by a scan, once per process and only when the record is missing.
+  // there is one (filter mode without `indexKeys`), else by a scan, once per process and only when the record is missing.
   numbers.register(name, async () => {
     const [top] = await collection
       .find({ [numberField]: { $gte: 0 } }, { projection: { [numberField]: 1 }, sort: { [numberField]: -1 }, limit: 1, readConcern: { level: 'majority' } })
@@ -320,28 +341,29 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     const v = top?.[numberField]
     return typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : 0
   })
-  // accessField leads the index; updatedAt, the number and removedAt change on writes that must not move a doc
+  // `_tags` leads the index; `_tv`, updatedAt, the number and removedAt change on writes that must not move a doc
   // in a snapshot
-  const snapshotFields = byAccess
-    ? snapshotFieldsOf(o.snapshotIndex, [accessField!, u, numberField, ...(removedAt ? [removedAt] : [])])
+  const snapshotFields = rules
+    ? snapshotFieldsOf(o.snapshotIndex, [TAGS, TAGS_VERSION, u, numberField, ...(removedAt ? [removedAt] : [])])
     : null
-  if (!byAccess && o.snapshotIndex !== undefined) throw new Error('mongoSource: snapshotIndex needs accessField + access')
+  if (!rules && o.snapshotIndex !== undefined) throw new Error('mongoSource: snapshotIndex needs tag rules (access, tags)')
   const snapshotKey: Document | null = snapshotFields && {
-    [accessField!]: 1,
+    [TAGS]: 1,
     ...Object.fromEntries(snapshotFields.map((f) => [f, 1])),
     _id: 1,
   }
-  const { projection, hidden } = readProjection(o.fields, [
-    numberField,
-    ...(removedAt ? [removedAt] : []),
-    ...(snapshotFields ? [accessField!, ...snapshotFields] : []),
-  ])
+  /** A snapshot step's sort: the index after its `_tags` equality. */
+  const snapshotSort: Document | null = snapshotFields && { ...Object.fromEntries(snapshotFields.map((f) => [f, 1])), _id: 1 }
+  const read = readProjection(o.fields, [numberField, ...(removedAt ? [removedAt] : []), ...(snapshotFields ?? [])])
+  const projection = read.projection
+  // A doc's tags would show the ids of everyone who sees it: they never go out, whatever `fields` says.
+  const hidden = [...read.hidden, TAGS, TAGS_VERSION]
   const alive: Query = removedAt ? { [removedAt]: null } : {}
 
-  // The removal log keeps the access and membership values of each event; a stream reads the events of its
-  // scope only, so every field the scope and the filter read must be among them.
-  const narrowed = byAccess && !!removals
-  const logged = [accessField!, ...(o.membershipFields ?? [])]
+  // The removal log keeps the membership values of each event; a stream reads the events of its scope only, so
+  // every field the scope and the filter read must be among them.
+  const narrowed = !!rules && !!removals
+  const logged = [...(o.membershipFields ?? [])]
   // A write logs the value of a top-level field; a path would never be captured.
   for (const f of o.membershipFields ?? []) {
     if (f.includes('.') || f.startsWith('$')) throw new Error(`mongoSource: membershipFields entry ${f} must be a top-level field`)
@@ -361,17 +383,45 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   // Removal events older than the log keeps may be gone: a checkpoint behind them must start over.
   const resetAfterMs = ((removals?.ttlDays ?? 30) - 1) * DAY
 
-  // `access(ctx)` once per server request (`memo`); a direct call without one is not cached.
-  const accessCache = new WeakMap<object, Promise<string[]>>()
-  const accessOf = (ctx: Ctx, memo?: object): Promise<string[]> => {
-    if (!o.access) return Promise.resolve([])
-    if (!memo) return Promise.resolve(o.access(ctx))
-    let A = accessCache.get(memo)
-    if (!A) {
-      A = Promise.resolve(o.access(ctx))
-      accessCache.set(memo, A)
+  /** The caller's tags, once per server request (`memo`); a direct call without one is not cached. */
+  const tagsOf = (ctx: Ctx, memo?: object): Promise<string[]> => (rules ? rules.userTags(ctx, memo) : Promise.resolve([]))
+
+  /** The index the rules version check reads through. */
+  const versionKey = { [TAGS_VERSION]: 1 }
+
+  // A doc tagged under other rules (a process of another release wrote it, or `rulesVersion` was raised) may be
+  // visible by tags its fields no longer give: nothing is read until every doc is tagged again. Once per server
+  // request (`memo`), in the session of the first read that needs it: a process with the old rules may write at
+  // any time, so the check is never cached for long.
+  const versionChecks = new WeakMap<object, Promise<void>>()
+  const checkVersion = async (reads: Reads): Promise<void> => {
+    const version = rules!.version
+    let stale: Document[]
+    try {
+      stale = await collection
+        .find({ [TAGS_VERSION]: { $ne: version } }, { ...reads, projection: { _id: 1 } })
+        .hint(versionKey)
+        .limit(1)
+        .toArray()
+    } catch (e) {
+      if (missingHint(e)) {
+        throw new Error(`${name}: index ${JSON.stringify(versionKey)} is missing, create requiredIndexes()`, { cause: e })
+      }
+      throw e
     }
-    return A
+    if (stale.length > 0) {
+      throw new SyncError('stale_rules', `${name}: docs are tagged under other rules than version ${version}, run retag() on the collection`)
+    }
+  }
+  const currentRules = (reads: Reads, memo?: object): Promise<void> => {
+    if (!rules) return Promise.resolve()
+    if (!memo) return checkVersion(reads)
+    let check = versionChecks.get(memo)
+    if (!check) {
+      check = checkVersion(reads)
+      versionChecks.set(memo, check)
+    }
+    return check
   }
 
   /** The scope filter and the static (or function) filter, without the access condition. */
@@ -383,8 +433,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return and(scope !== null && o.scope ? o.scope(scope) : {}, extra)
   }
 
-  const condition = async (ctx: Ctx, scope: string | null, A: string[]): Promise<Query> =>
-    and(accessField ? { [accessField]: { $in: A } } : {}, await scoped(ctx, scope))
+  /** The caller's docs: one of their tags in tag mode. */
+  const visible = (tags: string[]): Query => (rules ? { [TAGS]: { $in: tags } } : {})
+
+  const condition = async (ctx: Ctx, scope: string | null, tags: string[]): Promise<Query> => and(visible(tags), await scoped(ctx, scope))
 
   const checkId = (d: Document): string => {
     if (typeof d._id !== 'string') throw new Error(`${name}: _id must be a string, got ${String(d._id)}`)
@@ -410,7 +462,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return out
   }
 
-  const incremental: Document = { ...o.indexKeys, ...(accessField ? { [accessField]: 1 } : {}), [numberField]: 1, _id: 1 }
+  const incremental: Document = { ...o.indexKeys, ...(rules ? { [TAGS]: 1 } : {}), [numberField]: 1, _id: 1 }
   const order = { [numberField]: 1, _id: 1 } as const
 
   const isRemoved = (d: Document) => !!removedAt && d[removedAt] !== null && d[removedAt] !== undefined
@@ -472,15 +524,15 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     }
   }
 
-  /** The doc's snapshot key; fails on a value outside the type contract. */
-  function snapshotKeyOf(d: Document): KeyValue[] {
+  /** The doc's snapshot key under the tag it was read by; fails on a value outside the type contract. */
+  function snapshotKeyOf(d: Document, tag: string): KeyValue[] {
     const values = snapshotFields!.map((f) => {
       const v = d[f]
       if (kindOf(v)) return v as KeyValue
       const where = `${collection.collectionName}/${String(d._id)}: snapshot field ${f}`
       throw new Error(`${where} must hold a string, number or Date on every doc, got ${v === undefined ? 'nothing' : String(v)}`)
     })
-    return [d[accessField!] as string, ...values, d._id as string]
+    return [tag, ...values, d._id as string]
   }
 
   /**
@@ -504,56 +556,77 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   }
 
   /**
-   * The first load (access mode): pages in snapshot index order, then the incremental phase from the safe mark
+   * `readAfter` over the docs holding one of `tags`, through the incremental index: next to the snapshot index the
+   * planner may otherwise pick a blocking sort. A long tag list is read per chunk, each in index order, and merged
+   * here: past ~200 values in one `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first
+   * limit + 1 of the chunks. MongoDB sends a doc once per query however many of its tags matched; a doc with tags
+   * in two chunks is in both, at the same place (equal docs are adjacent once merged): the repeat is dropped before
+   * the cut.
+   */
+  async function readTagged(base: Query, tags: string[], from: DocCursor, limit: number, reads: Reads): Promise<Document[]> {
+    const pages = await Promise.all(
+      chunks(tags, ACCESS_CHUNK).map((part) => readAfter(and({ [TAGS]: { $in: part } }, base), from, limit, incremental, reads)),
+    )
+    const merged = mergeSorted(pages, byNumber, pages.reduce((sum, p) => sum + p.length, 0))
+    return merged.filter((d, i) => i === 0 || d._id !== merged[i - 1]._id).slice(0, limit + 1)
+  }
+
+  /**
+   * The first load (tag mode): pages in snapshot index order, then the incremental phase from the safe mark
    * `n` read before the first page. Correct because a write numbered up to `n` had finished before any page was
    * read, and one numbered after it leaves its doc with a greater number or a removal event after `r` (logged
    * before the doc changes), which the incremental phase delivers; repeats are harmless.
    *
-   * After the cursor `[a, v1..vn, id]` the rest of the index is read as a chain of keyset queries, each an
-   * equality prefix plus `$gt` on the next field, so every query has tight index bounds (no residual filter
-   * re-reads ties): `{a, v1..vn, _id > id}`, `{a, v1..v(n-1), fn > vn}`, ..., `{a, f1 > v1}`, then the access
-   * values after `a`. A `$gt` bound is typed, so each field step is followed by the same prefix with
-   * `fk: { $type: <types ordered after vk's> }`: docs of a later type are read, not passed over, and the
-   * bounds stay tight. A value outside the contract (missing, null, a boolean, an object) is thus always met.
+   * The caller's tags are read one at a time, in the order of `tags` (sorted): a sort on a multikey field orders a
+   * doc by its least element, not by the one matched, so a `$in` over several tags is not safe to page. A doc
+   * holding two of the caller's tags is sent under each. After the cursor `[tag, v1..vn, id]` the rest of the index
+   * is read as a chain of keyset queries, each an equality prefix plus `$gt` on the next field, so every query has
+   * tight index bounds (no residual filter re-reads ties): `{tag, v1..vn, _id > id}`, `{tag, v1..v(n-1), fn > vn}`,
+   * ..., `{tag, f1 > v1}`, then each of the tags after `tag`. A `$gt` bound is typed, so each field step is followed
+   * by the same prefix with `fk: { $type: <types ordered after vk's> }`: docs of a later type are read, not passed
+   * over, and the bounds stay tight. A value outside the contract (missing, null, a boolean, an object) is thus
+   * always met.
    */
   async function snapshotPull(
     ctx: Ctx,
     cp: SnapshotCheckpoint | null,
-    o2: { A: string[]; scopeCond: Query; limit: number; a: string; at: number; reads: Reads },
+    o2: { tags: string[]; scopeCond: Query; limit: number; a: string; at: number; reads: Reads },
   ): Promise<StreamResponse> {
-    const { A, scopeCond, limit, a, at, reads } = o2
-    const af = accessField!
+    const { tags, scopeCond, limit, a, at, reads } = o2
     // The safe mark first, before any page: the incremental phase starts from it.
     const n0 = cp ? cp.n : await numbers.safe(name, { session: reads.session })
     const r0: RemovalCursor = cp?.r ?? { n: n0, id: END_OF_NUMBER }
     const ts0 = cp?.ts ?? at
-    const steps: Query[] = []
-    if (!cp) steps.push({ [af]: { $in: A } })
+    const steps: { tag: string; q: Query }[] = []
+    let next = 0
     if (cp) {
-      const [owner, ...values] = cp.s
+      const [tag, ...values] = cp.s as [string, ...KeyValue[]]
       const keys = [...snapshotFields!, '_id']
       for (let k = keys.length - 1; k >= 0; k--) {
-        const step: Query = { [af]: owner }
+        const step: Query = { [TAGS]: tag }
         for (let j = 0; j < k; j++) step[keys[j]] = values[j]
         step[keys[k]] = { $gt: values[k] }
-        steps.push(step)
-        if (k < keys.length - 1) steps.push({ ...step, [keys[k]]: { $type: [...LATER_TYPES[kindOf(values[k])!]] } })
+        steps.push({ tag, q: step })
+        if (k < keys.length - 1) steps.push({ tag, q: { ...step, [keys[k]]: { $type: [...LATER_TYPES[kindOf(values[k])!]] } } })
       }
-      steps.push({ [af]: { $in: A, $gt: owner } })
+      next = tags.indexOf(tag) + 1
     }
-    const docs: Document[] = []
-    for (const step of steps) {
+    for (const tag of tags.slice(next)) steps.push({ tag, q: { [TAGS]: tag } })
+    const docs: { d: Document; tag: string }[] = []
+    for (const { tag, q } of steps) {
       if (docs.length > limit) break
-      docs.push(...(await readIndexed(and(step, scopeCond, alive), snapshotKey!, snapshotKey!, limit + 1 - docs.length, reads)))
+      const rows = await readIndexed(and(q, scopeCond, alive), snapshotKey!, snapshotSort!, limit + 1 - docs.length, reads)
+      for (const d of rows) docs.push({ d, tag })
     }
     const hasMore = docs.length > limit
-    const page = hasMore ? docs.slice(0, limit) : docs
+    const read = hasMore ? docs.slice(0, limit) : docs
     let last: KeyValue[] = cp?.s ?? []
-    for (const d of page) {
+    for (const { d, tag } of read) {
       checkId(d)
       numberOf(d)
-      last = snapshotKeyOf(d)
+      last = snapshotKeyOf(d, tag)
     }
+    const page = read.map(({ d }) => d)
     const changes = await toChanges(page, ctx)
     if (!hasMore) return { changes, checkpoint: { n: n0, id: null, r: r0, a, ts: ts0 }, hasMore: true }
     return { changes, checkpoint: { s: last.map(encodeKey), n: n0, r: r0, a, ts: ts0 }, hasMore: true }
@@ -563,9 +636,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   let hooks: WriteHooks | undefined
 
   const source: MongoSource<Ctx, T> = {
+    rules,
     options: {
       collection,
-      accessField,
+      rules,
       updatedAt: u,
       membershipFields: o.membershipFields ?? [],
       removals,
@@ -575,7 +649,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     },
 
     requiredIndexes() {
-      return snapshotKey ? [incremental, snapshotKey] : [incremental]
+      return snapshotKey ? [incremental, snapshotKey, versionKey] : [incremental]
     },
 
     async ensureIndexes() {
@@ -589,24 +663,26 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
       const parsed = parseCheckpoint(checkpoint, snapshotFields)
       if (parsed === 'invalid') return reset
-      const A = await accessOf(ctx, memo)
+      const tags = await tagsOf(ctx, memo)
       const scopeCond = await scoped(ctx, scope)
       const narrow = narrowed ? removalMatch(scopeCond) : null
-      const a = o.accessVersion
-        ? await o.accessVersion(ctx)
-        : createHash('sha1').update([...new Set(A)].sort().join('\n')).digest('hex').slice(0, 16)
+      const a = rules
+        ? createHash('sha1').update(`${rules.version}\n${tags.join('\n')}`).digest('hex').slice(0, 16)
+        : await o.accessVersion!(ctx)
       const at = now()
       if (parsed && (parsed.a !== a || parsed.ts < at - resetAfterMs)) return reset
-      const snapshot = !!snapshotFields && (parsed === null || 's' in parsed)
-      if (snapshot && parsed && 's' in parsed && !A.includes(parsed.s[0] as string)) return reset
+      // A caller without tags sees nothing: no first load, the incremental phase answers an empty stream.
+      const snapshot = !!snapshotFields && tags.length > 0 && (parsed === null || 's' in parsed)
+      if (snapshot && parsed && 's' in parsed && !tags.includes(parsed.s[0] as string)) return reset
       if (!snapshot && parsed && 's' in parsed) return reset
 
       // Every read of the pull goes through one session started from the checkpoint's token. The new token is
       // the session's operation time after the reads.
       return inSession(parsed?.c, async (reads) => {
+        await currentRules(reads, memo)
         const res = snapshot
-          ? await snapshotPull(ctx, parsed as SnapshotCheckpoint | null, { A, scopeCond, limit, a, at, reads })
-          : await incrementalPull(parsed as Checkpoint | null, { ctx, A, scopeCond, narrow, limit, a, at, ackedThrough, reads })
+          ? await snapshotPull(ctx, parsed as SnapshotCheckpoint | null, { tags, scopeCond, limit, a, at, reads })
+          : await incrementalPull(parsed as Checkpoint | null, { ctx, tags, scopeCond, narrow, limit, a, at, ackedThrough, reads })
         const t = reads.session.operationTime
         const c = t ? { t: t.t, i: t.i } : parsed?.c
         return c && res.checkpoint ? { ...res, checkpoint: { ...(res.checkpoint as object), c } } : res
@@ -619,9 +695,10 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
      * reads by majority from no token. Listed in one go, once the session's reads are done.
      */
     async *ids(ctx, { scope, memo, checkpoint }) {
-      const cond = await condition(ctx, scope, await accessOf(ctx, memo))
+      const cond = await condition(ctx, scope, await tagsOf(ctx, memo))
       const c = isObject(checkpoint) && isToken(checkpoint.c) ? checkpoint.c : undefined
       const listed = await inSession(c, async (reads) => {
+        await currentRules(reads, memo)
         const out: { id: string; n: number }[] = []
         for await (const d of collection.find(and(cond, alive), { ...reads, projection: { _id: 1, [numberField]: 1 } })) {
           out.push({ id: String(d._id), n: numberOf(d) })
@@ -673,12 +750,12 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     },
   }
 
-  /** The incremental phase of a pull (after the snapshot in access mode, the only one with a filter function). */
+  /** The incremental phase of a pull (after the snapshot in tag mode, the only one with a filter function). */
   async function incrementalPull(
     cp: Checkpoint | null,
     o2: {
       ctx: Ctx
-      A: string[]
+      tags: string[]
       scopeCond: Query
       narrow: { match: Query; roots: string[] } | null
       limit: number
@@ -688,8 +765,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       reads: Reads
     },
   ): Promise<StreamResponse> {
-    const { ctx, A, scopeCond, narrow, limit, a, at, ackedThrough, reads } = o2
-    const cond = and(accessField ? { [accessField]: { $in: A } } : {}, scopeCond)
+    const { ctx, tags, scopeCond, narrow, limit, a, at, ackedThrough, reads } = o2
+    const cond = and(visible(tags), scopeCond)
 
     // (1) The safe mark, before any data: every write numbered up to it has finished, so the docs and events
     // read next hold all of them. Read after the data, it could count a write whose doc the data read missed.
@@ -701,20 +778,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     // function source (no snapshot phase) reads every live doc from before the first number.
     const from: DocCursor = cp?.v ?? (cp ? { n: cp.n, id: cp.id } : { n: -1, id: null })
     const base = cp ? scopeCond : and(scopeCond, alive)
-    // Access mode hints its index: next to the snapshot index the planner may otherwise pick a blocking sort.
-    // A long access list is read per chunk, each in index order, and merged here: past ~200 values in one
-    // `$in` MongoDB sorts in memory. The first limit + 1 of the union lie in the first limit + 1 of the chunks.
-    const docs = snapshotFields
-      ? mergeSorted(
-          await Promise.all(
-            chunks([...new Set(A)], ACCESS_CHUNK).map((part) =>
-              readAfter(and({ [accessField!]: { $in: part } }, base), from, limit, incremental, reads),
-            ),
-          ),
-          byNumber,
-          limit + 1,
-        )
-      : await readAfter(base, from, limit, null, reads)
+    const docs = rules ? await readTagged(base, tags, from, limit, reads) : await readAfter(base, from, limit, null, reads)
     let hasMore = docs.length > limit
     const page = hasMore ? docs.slice(0, limit) : docs
 
@@ -744,8 +808,8 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     let r: RemovalCursor = cp?.r ?? top
     let vr = cp?.vr
     let ts = cp?.ts ?? at
-    if (!hasMore && removals && accessField) {
-      const ev = await removals.read(name, A, {
+    if (!hasMore && removals && rules) {
+      const ev = await removals.read(name, tags, {
         after: vr ?? r,
         limit: REMOVALS_PER_PULL,
         ...(narrow ?? {}),
@@ -766,12 +830,12 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
       const sent = new Set(changes.map((c) => c.id))
       const ids = ev.ids.filter((id) => !sent.has(id))
       if (ids.length > 0) {
-        const visible = await collection.find(and({ _id: { $in: ids } }, cond, alive), { ...reads, projection: { _id: 1 } }).toArray()
-        const still = new Set(visible.map((d) => String(d._id)))
+        const found = await collection.find(and({ _id: { $in: ids } }, cond, alive), { ...reads, projection: { _id: 1 } }).toArray()
+        const still = new Set(found.map((d) => String(d._id)))
         for (const id of ids) if (!still.has(id)) changes.push({ id, deleted: true })
       }
     }
-    if (!hasMore && !(removals && accessField)) {
+    if (!hasMore && !(removals && rules)) {
       r = latest(compareRemovals, r, top)
       ts = at
     }
@@ -788,23 +852,39 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     return { changes, checkpoint: { ...durable, ...(v ? { v } : {}), ...(vr ? { vr } : {}), va }, hasMore, ...cap }
   }
 
-  if (o.writes && !byAccess) {
+  if (o.writes && !rules) {
     // A filter function cannot tell which fields decide access, so an update could move a doc to another tenant.
-    throw new SyncError('bad_request', 'mongoSource: CRUD writes need accessField + access, not a filter function')
+    throw new SyncError('bad_request', 'mongoSource: CRUD writes need tag rules (access, tags), not a filter function')
   }
-  if (o.writes) source.write = crudWrites(source, o.writes.allow)
+  if (o.writes) source.write = crudWrites(source, rules!, o.writes.allow)
   return source
 
   /** The CRUD writes; see `writes` in the options. */
-  function crudWrites(target: TrackedTarget, allow: NonNullable<MongoSourceOptions<Ctx, T>['writes']>['allow']): SourceWrite<Ctx> {
+  function crudWrites(
+    target: TrackedTarget,
+    rules: TagRules<Ctx>,
+    allow: NonNullable<MongoSourceOptions<Ctx, T>['writes']>['allow'],
+  ): SourceWrite<Ctx> {
     /** The caller's own docs with this id, removed ones included. */
-    const own = async (ctx: Ctx, id: string): Promise<Query> => and({ _id: id }, await condition(ctx, null, await accessOf(ctx)))
+    const own = async (ctx: Ctx, id: string): Promise<Query> => and({ _id: id }, await condition(ctx, null, await tagsOf(ctx)))
     const forbidden = (op: string) => new SyncRejected({ code: 'forbidden', message: `${op} not allowed` })
     const writer = (signal?: (keys?: string[]) => void) => tracked(target, signal ? { signal } : {})
+    /** Whether the doc would carry one of the caller's tags; a value no rule can read rejects the insert. */
+    const mine = async (ctx: Ctx, doc: Doc): Promise<boolean> => {
+      let tags: string[]
+      try {
+        tags = rules.docTags(doc)
+      } catch (e) {
+        if (e instanceof TagError) throw new SyncRejected({ code: 'bad_request', message: e.message })
+        throw e
+      }
+      const own = new Set(await tagsOf(ctx))
+      return tags.some((t) => own.has(t))
+    }
 
     return {
       // `_n` as well: the wire name of the number, whatever the number field (a client's own `_n` is never stored).
-      protectedFields: [...new Set([...(accessField ? [accessField] : []), u, numberField, '_n', ...(removedAt ? [removedAt] : [])])],
+      protectedFields: [...new Set([...rules.fields, TAGS, TAGS_VERSION, u, numberField, '_n', ...(removedAt ? [removedAt] : [])])],
 
       async insert(ctx, doc, w) {
         if (removedAt && doc[removedAt] !== undefined && doc[removedAt] !== null) {
@@ -815,7 +895,7 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
           throw new SyncRejected({ code: 'conflict', message: `id already exists: ${doc._id}` })
         }
         if (await collection.findOne({ _id: doc._id } as Query, { projection: { _id: 1 } })) return exists()
-        if (accessField && !(await accessOf(ctx)).includes(doc[accessField] as string)) throw forbidden('insert')
+        if (!(await mine(ctx, doc))) throw forbidden('insert')
         if (!(await allow(ctx, 'insert', doc))) throw forbidden('insert')
         // The number field is stamped over; a client's `_n` (the wire name) is dropped when it is another field.
         const { _n: _, ...rest } = doc

@@ -33,8 +33,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const allow = vi.fn((_ctx: Ctx, op: string, _doc: unknown) => !rules.deny.has(op))
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (ctx) => [ctx.user],
+    access: [{ field: 'owner', values: (ctx) => [ctx.user] }],
     scope: (s) => (s === 's1' || s === 's2' ? { scope: s } : throwInvalidScope()),
     membershipFields: ['scope'],
     removals,
@@ -91,8 +90,10 @@ describe('mongoSource CRUD', () => {
     await sync.push()
     expect(await sync.rejected.list()).toEqual([])
     const stored = await collection.find({}).toArray()
-    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number) }])
-    expect(signals).toContainEqual({ collection: 'notes', keys: ['u1'] })
+    expect(stored).toEqual([
+      { _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number), _tags: ['owner:u1'], _tv: 1 },
+    ])
+    expect(signals).toContainEqual({ collection: 'notes', keys: ['owner:u1'] })
     settle()
     await sync.pull()
     const local = await sync.collections.notes.find().fetchAsync()
@@ -193,7 +194,7 @@ describe('mongoSource CRUD', () => {
 
     await writer.collections.notes.removeAsync('a')
     await writer.push()
-    const logged = await removals.read('notes', ['u1'], { after: null, limit: 10 })
+    const logged = await removals.read('notes', ['owner:u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual(['a'])
     settle()
     await reader.pull()
@@ -243,13 +244,12 @@ describe('mongoSource CRUD', () => {
   it('writes are refused at construction for a filter-function source', async () => {
     await expect(
       setup({
-        accessField: undefined,
         access: undefined,
         removals: undefined,
         filter: (ctx) => ({ owner: ctx.user }),
         accessVersion: (ctx) => ctx.user,
       }),
-    ).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/accessField/) })
+    ).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/tag rules/) })
   })
 
   it('Mongo errors a write causes by its values are rejected as bad_request on the first attempt', async () => {

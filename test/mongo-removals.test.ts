@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type RemovalCursor } from '../src/server-mongo/removals'
+import { tagRules } from '../src/server-mongo/tags'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongo } from './support/mongo'
 import { explained } from './support/explained'
@@ -14,7 +15,7 @@ function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 })
   const target: TrackedTarget = {
     options: {
       collection,
-      accessField: 'scope',
+      rules: tagRules({ access: [{ field: 'scope', values: () => [] }] }),
       updatedAt: 'updatedAt',
       membershipFields: ['archived'],
       removals,
@@ -365,53 +366,61 @@ describe('mongoRemovals', () => {
 
 describe('tracked', () => {
   const log = (db: ReturnType<typeof freshDb>) => db.collection('sync-removals').find().toArray()
+  /** Docs as a tracked write leaves them: tagged by their `scope` (a doc without one has no tags). */
+  const tagged = <T extends Record<string, unknown>>(docs: T[]) =>
+    docs.map((d) => (typeof d.scope === 'string' ? { ...d, _tags: [`scope:${d.scope}`], _tv: 1 } : d))
 
-  it('deleteMany logs every removed doc with its access value', async () => {
+  it('deleteMany logs every removed doc with its tags', async () => {
     const { db, collection, target } = setup()
-    await collection.insertMany([
-      { _id: 'a' as any, scope: 'p1' },
-      { _id: 'b' as any, scope: 'p2' },
-      { _id: 'c' as any, scope: 'p3' },
-    ])
+    await collection.insertMany(
+      tagged([
+        { _id: 'a' as any, scope: 'p1' },
+        { _id: 'b' as any, scope: 'p2', archived: false },
+        { _id: 'c' as any, scope: 'p3' },
+      ]),
+    )
     const w = tracked(target)
     expect(await w.deleteMany({ scope: { $in: ['p1', 'p2'] } })).toBe(2)
     expect(await collection.countDocuments()).toBe(1)
     const entries = (await log(db)).map((d) => [d.id, d.tags, d.collection, d.fields]).sort()
-    // fields hold the access and membership values before the write; a field the doc lacks is not written
-    expect(entries).toEqual([['a', ['p1'], 'notes', { scope: 'p1' }], ['b', ['p2'], 'notes', { scope: 'p2' }]])
+    // fields hold the membership values before the write; a field the doc lacks is not written
+    expect(entries).toEqual([['a', ['scope:p1'], 'notes', {}], ['b', ['scope:p2'], 'notes', { archived: false }]])
     expect(await w.deleteOne({ _id: 'c' as any })).toBe(1)
     expect(await w.deleteOne({ _id: 'zzz' as any })).toBe(0)
     expect(await log(db)).toHaveLength(3)
   })
 
-  it('updateOne bumps updatedAt and logs only when access or a membership field changed', async () => {
+  it('updateOne bumps updatedAt and logs only when a field of the rules or a membership field changed', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({}, t)
-    await collection.insertOne({ _id: 'a' as any, scope: 'p1', title: 'x', archived: false })
+    await collection.insertMany(tagged([{ _id: 'a' as any, scope: 'p1', title: 'x', archived: false }]))
     const w = tracked(target)
     expect(await w.updateOne({ _id: 'a' as any }, { $set: { title: 'y' } })).toBe(1)
     expect((await collection.findOne({ _id: 'a' as any }))?.updatedAt).toEqual(new Date(5_000))
     expect(await log(db)).toHaveLength(0)
 
     t.now = 6_000
-    await w.updateOne({ _id: 'a' as any }, { $set: { scope: 'p2' } })
+    await w.updateOne({ _id: 'a' as any }, { $set: { archived: true } })
     expect((await collection.findOne({ _id: 'a' as any }))?.updatedAt).toEqual(new Date(6_000))
     const entries = await log(db)
     expect(entries).toHaveLength(1)
-    expect(entries[0]).toMatchObject({ id: 'a', tags: ['p1'], collection: 'notes' })
+    expect(entries[0]).toMatchObject({ id: 'a', tags: ['scope:p1'], collection: 'notes', fields: { archived: false } })
 
-    await w.updateOne({ _id: 'a' as any }, { $set: { archived: true } })
-    expect((await log(db)).map((d) => d.tags)).toEqual([['p1'], ['p2']])
-    expect((await log(db)).map((d) => d.fields)).toEqual([{ scope: 'p1', archived: false }, { scope: 'p2', archived: false }])
+    // A write to the field of a rule logs the departure under the tags the doc had.
+    await w.updateOne({ _id: 'a' as any }, { $set: { scope: 'p2' } })
+    expect((await log(db)).map((d) => d.tags)).toEqual([['scope:p1'], ['scope:p1']])
+    expect((await log(db)).map((d) => d.fields)).toEqual([{ archived: false }, { archived: true }])
     expect(await w.updateOne({ _id: 'nope' as any }, { $set: { title: 'z' } })).toBe(0)
   })
 
   it('deleteMany logs the batch before deleting it: a doc changed meanwhile is logged, not deleted', async () => {
     const { db, collection, target } = setup()
-    await collection.insertMany([
-      { _id: 'a' as any, scope: 'p1', kind: 'k' },
-      { _id: 'b' as any, scope: 'p1', kind: 'k' },
-    ])
+    await collection.insertMany(
+      tagged([
+        { _id: 'a' as any, scope: 'p1', kind: 'k' },
+        { _id: 'b' as any, scope: 'p1', kind: 'k' },
+      ]),
+    )
     // A concurrent writer changes b between tracked's read and its delete, so b no longer matches.
     const racing = new Proxy(collection, {
       get(c, key) {
@@ -431,7 +440,7 @@ describe('tracked', () => {
 
   describe('batches', () => {
     const seed = (n: number, extra: Record<string, unknown> = { scope: 'p1' }) =>
-      Array.from({ length: n }, (_, i) => ({ _id: `d${i}` as any, kind: 'k', ...extra }))
+      tagged(Array.from({ length: n }, (_, i) => ({ _id: `d${i}` as any, kind: 'k', ...extra })))
 
     /** Counts driver calls and records their first arguments (filter or bulk ops) and result sizes. */
     function counting(collection: any, hook?: (method: string) => Promise<void>) {
@@ -503,7 +512,7 @@ describe('tracked', () => {
       const calls: string[][] = []
       const w = tracked(target, { signal: (k) => calls.push([...k]) })
       await w.deleteMany({ kind: 'k' }, { batch: 2 })
-      expect(calls).toEqual([['p1'], ['p1'], ['p1']])
+      expect(calls).toEqual([['scope:p1'], ['scope:p1'], ['scope:p1']])
     })
 
     it('deleteMany rejects when logging a batch fails, before deleting it; a re-run finishes', async () => {
@@ -529,7 +538,7 @@ describe('tracked', () => {
       const { proxy } = counting(collection, async (method) => {
         if (method !== 'bulkWrite' || inserted) return
         inserted = true
-        await collection.insertOne({ _id: 'late' as any, kind: 'k', scope: 'p1' })
+        await collection.insertMany(tagged([{ _id: 'late' as any, kind: 'k', scope: 'p1' }]))
       })
       const w = tracked({ options: { ...target.options, collection: proxy } })
       expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
@@ -537,7 +546,7 @@ describe('tracked', () => {
       expect(await log(db)).toHaveLength(5)
     })
 
-    it('deleteMany deletes docs without an access value and does not log them', async () => {
+    it('deleteMany deletes docs without tags and does not log them', async () => {
       const { db, collection, target } = setup()
       await collection.insertMany(seed(3, {}))
       const { proxy, calls } = counting(collection)
@@ -547,8 +556,8 @@ describe('tracked', () => {
       expect(calls.bulkWrite).toHaveLength(2)
     })
 
-    it('deleteMany without removals or without an access field still deletes in batches', async () => {
-      for (const over of [{ removals: undefined }, { accessField: undefined }]) {
+    it('deleteMany without removals or without tag rules still deletes in batches', async () => {
+      for (const over of [{ removals: undefined }, { rules: null }]) {
         const { db, collection, target } = setup(over)
         await collection.insertMany(seed(5))
         const { proxy, calls } = counting(collection)
@@ -567,7 +576,7 @@ describe('tracked', () => {
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
       expect(await w.updateOne({ _id: 'd0' as any }, { $set: { kind: 'z' } })).toBe(1)
       expect(calls.find).toBe(1)
-      expect(signals).toEqual([['u1']])
+      expect(signals).toEqual([['scope:u1']])
       expect(await log(db)).toHaveLength(0)
     })
 
@@ -580,12 +589,12 @@ describe('tracked', () => {
       expect(calls.find).toBe(1)
       const entries = await log(db)
       expect(entries).toHaveLength(1)
-      expect(entries[0].fields.scope).toBe('a')
+      expect(entries[0].tags).toEqual(['scope:a'])
     })
 
     it('updateMany reads the docs once when the modifier cannot move them', async () => {
       const { db, collection, target } = setup()
-      await collection.insertMany([...seed(2, { scope: 'p1' }), { _id: 'x' as any, scope: 'p2' }])
+      await collection.insertMany([...seed(2, { scope: 'p1' }), ...tagged([{ _id: 'x' as any, scope: 'p2' }])])
       const { proxy, calls } = counting(collection)
       const signals: string[][] = []
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k].sort()) })
@@ -594,7 +603,7 @@ describe('tracked', () => {
       // One conditional write per doc, under one number per batch.
       expect(calls.findOneAndUpdate).toHaveLength(3)
       expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(2)
-      expect(new Set(signals.flat())).toEqual(new Set(['p1', 'p2']))
+      expect(new Set(signals.flat())).toEqual(new Set(['scope:p1', 'scope:p2']))
       expect(await log(db)).toHaveLength(0)
     })
 
@@ -609,7 +618,7 @@ describe('tracked', () => {
       expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(3)
       const entries = await log(db)
       expect(entries).toHaveLength(5)
-      expect(entries.every((d) => d.tags[0] === 'p1')).toBe(true)
+      expect(entries.every((d) => d.tags[0] === 'scope:p1')).toBe(true)
       expect(signals).toHaveLength(3)
     })
 
@@ -634,34 +643,36 @@ describe('tracked', () => {
   it('a replacement detects a change of a Date-valued membership field, not an equal new Date', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
-    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    await collection.insertMany(tagged([{ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) }]))
     const w = tracked(target)
     await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(1_000), title: 'x' })
     expect(await log(db)).toHaveLength(0)
     await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(2_000) })
-    expect((await log(db)).map((d) => [d.id, d.tags])).toEqual([['a', ['p1']]])
+    expect((await log(db)).map((d) => [d.id, d.tags])).toEqual([['a', ['scope:p1']]])
   })
 
   it('an update naming a membership field logs the departure before the write, changed value or not', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
-    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    await collection.insertMany(tagged([{ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) }]))
     await tracked(target).updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
-    expect((await log(db)).map((d) => [d.id, d.tags])).toEqual([['a', ['p1']]])
+    expect((await log(db)).map((d) => [d.id, d.tags])).toEqual([['a', ['scope:p1']]])
   })
 
   it('updateMany handles a mix of changed and unchanged docs', async () => {
     const { db, collection, target } = setup()
-    await collection.insertMany([
-      { _id: 'a' as any, scope: 'p1', kind: 'k', archived: false },
-      { _id: 'b' as any, scope: 'p2', kind: 'k', archived: true },
-      { _id: 'c' as any, scope: 'p1', kind: 'other', archived: false },
-    ])
+    await collection.insertMany(
+      tagged([
+        { _id: 'a' as any, scope: 'p1', kind: 'k', archived: false },
+        { _id: 'b' as any, scope: 'p2', kind: 'k', archived: true },
+        { _id: 'c' as any, scope: 'p1', kind: 'other', archived: false },
+      ]),
+    )
     const w = tracked(target)
     expect(await w.updateMany({ kind: 'k' }, { $set: { archived: true } })).toBe(2)
     const entries = await log(db)
     // Logged before the write for every doc the modifier may move; b, already archived, does not leave: harmless.
-    expect(entries.map((d) => [d.id, d.tags])).toEqual([['a', ['p1']], ['b', ['p2']]])
+    expect(entries.map((d) => [d.id, d.tags])).toEqual([['a', ['scope:p1']], ['b', ['scope:p2']]])
     expect((await collection.findOne({ _id: 'c' as any }))?.updatedAt).toBeUndefined()
     expect((await collection.findOne({ _id: 'b' as any }))?.updatedAt).toBeInstanceOf(Date)
   })
@@ -674,20 +685,22 @@ describe('tracked', () => {
     await expect(w.updateMany({}, { scope: 'p2' } as any)).rejects.toThrow('operator update required')
   })
 
-  it('signals the affected access keys once per call', async () => {
+  it('signals the tags of the affected docs once per call', async () => {
     const { collection, target } = setup()
-    await collection.insertMany([
-      { _id: 'a' as any, scope: 'p1' },
-      { _id: 'b' as any, scope: 'p1' },
-      { _id: 'c' as any, scope: 'p2' },
-    ])
+    await collection.insertMany(
+      tagged([
+        { _id: 'a' as any, scope: 'p1', kind: 'k' },
+        { _id: 'b' as any, scope: 'p1', kind: 'k' },
+        { _id: 'c' as any, scope: 'p2', kind: 'k' },
+      ]),
+    )
     const calls: string[][] = []
     const w = tracked(target, { signal: (k) => calls.push([...k].sort()) })
-    await w.updateMany({}, { $set: { scope: 'p3' } })
-    expect(calls).toEqual([['p1', 'p2', 'p3']])
+    await w.updateMany({}, { $set: { title: 't' } })
+    expect(calls).toEqual([['scope:p1', 'scope:p2']])
     await w.insertOne({ _id: 'd' as any, scope: 'p4' })
-    await w.deleteMany({ scope: 'p3' })
-    expect(calls).toEqual([['p1', 'p2', 'p3'], ['p4'], ['p3']])
+    await w.deleteMany({ scope: 'p1' })
+    expect(calls).toEqual([['scope:p1', 'scope:p2'], ['scope:p4'], ['scope:p1']])
     await w.updateOne({ _id: 'nope' as any }, { $set: { x: 1 } })
     await w.deleteMany({ _id: 'nope' as any })
     expect(calls).toHaveLength(3)
@@ -703,14 +716,14 @@ describe('tracked', () => {
     await expect(w.insertOne({ scope: 'p1' })).rejects.toMatchObject({ code: 'bad_request' })
   })
 
-  it('stamps updatedAt but writes no log without removals or accessField', async () => {
+  it('stamps updatedAt but writes no log without removals or tag rules', async () => {
     const a = setup({ removals: undefined })
     await a.collection.insertOne({ _id: 'a' as any, scope: 'p1' })
     await tracked(a.target).updateOne({}, { $set: { scope: 'p2' } })
     await tracked(a.target).deleteOne({})
     expect(await a.db.collection('sync-removals').countDocuments()).toBe(0)
 
-    const b = setup({ accessField: undefined })
+    const b = setup({ rules: null })
     await tracked(b.target).insertOne({ _id: 'a' as any, scope: 'p1' })
     await tracked(b.target).updateMany({}, { $set: { scope: 'p2' } })
     expect((await b.collection.findOne({}))?.updatedAt).toBeInstanceOf(Date)

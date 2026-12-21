@@ -160,13 +160,11 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     if ((this as any)._prefix || (Meteor as any).server?.method_handlers?.[`/${name}/insertAsync`]) {
       throw new Error(`Sync.Collection(${name}): publish() needs defineMutationMethods: false`)
     }
-    if (rules.access?.field?.includes('.')) {
-      throw new Error(`Sync.Collection(${name}): publish() needs a top-level access.field, not '${rules.access.field}'`)
-    }
     const published = server().publish({ name, scope: this.def.scope }, rules)
     this.#published = published
     this.#boundWrites(published.source.options.numbers.writeTimeoutMs)
-    register(name, published, rules.access?.values)
+    const tagRules = published.source.rules
+    register(name, published, tagRules ? (ctx) => tagRules.userTags(ctx) : undefined)
     return this
   }
 
