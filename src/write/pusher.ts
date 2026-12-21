@@ -1,12 +1,12 @@
 import type Dexie from 'dexie'
 import { isHeld, withLock } from '../lock'
-import { SyncError, SyncRejected, type PushResponse, type Reason, type Transport } from '../protocol'
+import { SyncError, SyncRejected, type PushResponse, type Reason, type ClientTransport } from '../protocol'
 import { timed } from '../timed'
 import { withTruth, type OnlineOutcome, type OutboxRow, type RejectedRow, type WriteDeps } from './overlay'
 
 export type PushContext = {
   write: WriteDeps
-  transport: Transport
+  transport: ClientTransport
   clientId: string
   /** A push request that takes longer than this (ms) counts as a network failure. */
   requestTimeout: number

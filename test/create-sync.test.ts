@@ -55,6 +55,25 @@ const checkpointOf = (call: { streams: { scope: string | null; checkpoint: unkno
   call?.streams.find((s) => s.scope === scope)?.checkpoint
 
 describe('createSync', () => {
+  it('local queries still answer after upgrade_required', async () => {
+    const tasks = memorySource<Ctx, Note>({ visible: (ctx, _scope, doc) => doc.owner === ctx.user })
+    let allowed = true
+    const server = createSyncServer<Ctx>({ identify: (ctx) => ctx.user, sources: { tasks }, minApp: () => allowed })
+    const transport = inProcessTransport(server, { user: 'u1' })
+    tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
+    const sync = createSync({ name: uniqueName(), collections, transport, engine: mingoEngine(), autoStart: false, app: '1.0.0' })
+    await sync.pull()
+    expect(sync.status.current.upgrade).toBe(false)
+    allowed = false
+    tasks.put({ _id: 't2', owner: 'u1', scope: null, n: 2 })
+    await expect(sync.pull()).rejects.toMatchObject({ code: 'upgrade_required' })
+    expect(sync.status.current).toMatchObject({ upgrade: true, syncing: false, error: { code: 'upgrade_required' } })
+    // What was synced before is still read.
+    expect(ids(await sync.collections.tasks.find().fetchAsync())).toEqual(['t1'])
+    expect(await sync.collections.tasks.findOneAsync({ _id: 't1' })).toMatchObject({ n: 1 })
+    await sync.close()
+  })
+
   it('syncs an unscoped collection on pull() and serves it through find()', async () => {
     const { tasks, transport, make } = setup()
     tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 1 })
@@ -63,7 +82,7 @@ describe('createSync', () => {
     expect(await sync.collections.tasks.find().fetchAsync()).toEqual([])
     await sync.pull()
     expect(transport.calls[0].streams).toEqual([{ collection: 'tasks', scope: null, checkpoint: null }])
-    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 1 }])
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 1, _n: 1 }])
     await sync.close()
   })
 
@@ -104,7 +123,7 @@ describe('createSync', () => {
     tasks.put({ _id: 't1', owner: 'u1', scope: null, n: 10 })
     tasks.remove('t2')
     await sync.pull()
-    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 10 }])
+    expect(await sync.collections.tasks.find().fetchAsync()).toEqual([{ _id: 't1', owner: 'u1', scope: null, n: 10, _n: 3 }])
     await sync.close()
   })
 
@@ -114,7 +133,7 @@ describe('createSync', () => {
     const sync = make()
     const seen: StatusValue[] = []
     const unsubscribe = sync.status.subscribe((v) => seen.push(v))
-    expect(sync.status.current).toEqual({ online: true, syncing: false, lastSyncedAt: null, error: null, pending: 0 })
+    expect(sync.status.current).toEqual({ online: true, syncing: false, lastSyncedAt: null, error: null, pending: 0, upgrade: false })
     await sync.pull()
     expect(seen.some((v) => v.syncing)).toBe(true)
     expect(sync.status.current.syncing).toBe(false)
@@ -483,7 +502,7 @@ describe('createSync', () => {
     await a.pull() // march delivers x again: the doubt is gone
     await a.close()
     await b.pull()
-    expect(await b.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'march', n: 2 }])
+    expect(await b.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'march', n: 2, _n: 2 }])
     const march = (await streamRows(name))['notes|march']
     expect(march.dirty).toBeFalsy()
     expect(march.gen).toBe(gen)
@@ -553,7 +572,7 @@ describe('createSync', () => {
     await sync.pull() // round 2: march reports x gone, december's claim dates from round 1
     sync.scopes('notes').set(['march'])
     await sync.pull()
-    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'december', n: 2 }])
+    expect(await sync.collections.notes.find({}).fetchAsync()).toEqual([{ _id: 'x', owner: 'u1', scope: 'december', n: 2, _n: 2 }])
     expect((await streamRows(name))['notes|december'].dirty).toBeFalsy()
     sync.scopes('notes').set(['march', 'december'])
     const before = transport.calls.length

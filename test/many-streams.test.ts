@@ -43,7 +43,7 @@ function setup() {
     autoStart: false,
   })
   sync.scopes('messages').set(threads)
-  return { sync, transport, responses }
+  return { sync, transport, responses, messages, threads }
 }
 
 let close: (() => Promise<void>) | undefined
@@ -74,5 +74,32 @@ describe('many streams', { timeout: 30_000 }, () => {
     const changes = responses.slice(answered).flatMap((r) => r.streams.flatMap((s) => s.changes))
     expect(changes).toEqual([])
     expect(await sync.collections.messages.find({}).countAsync()).toBe(SCOPES * PER_SCOPE)
+  })
+
+  it('every row carries its server number, and a resync of every stream finds nothing to repair', async () => {
+    const { sync, transport, messages, threads } = setup()
+    close = () => sync.close()
+    await sync.pull()
+    // A few docs move on after the pull: the next pull brings their newer numbers.
+    for (const t of [0, 150, 299]) messages.put({ _id: `thread-${t}-3`, owner: 'u1', thread: `thread-${t}`, n: 100 })
+    await sync.pull()
+    const rows = (await sync.collections.messages.find({}).fetchAsync()) as (Message & { _n?: number })[]
+    expect(rows.every((r) => typeof r._n === 'number')).toBe(true)
+    const server = new Map<string, number>()
+    for (const thread of threads) {
+      for (const c of (await messages.pull({ user: 'u1' }, { scope: thread, checkpoint: null, limit: 1e9 })).changes) {
+        if ('doc' in c) server.set(c.id, c.doc._n as number)
+      }
+    }
+    expect(server.size).toBe(SCOPES * PER_SCOPE)
+    expect(rows.filter((r) => r._n !== server.get(r._id))).toEqual([])
+    const pulls = transport.calls.length
+    const digests = transport.digestCalls.length
+    await sync.resync('messages')
+    // One total per stream, all matching: no bucket or id request, no reset, so no page brings a doc again.
+    const asked = transport.digestCalls.slice(digests)
+    expect(asked.length).toBe(SCOPES)
+    expect(asked.every((c) => c.want === 'total' && c.token !== undefined)).toBe(true)
+    expect(transport.calls.slice(pulls).flatMap((c) => c.streams).every((s) => s.checkpoint !== null)).toBe(true)
   })
 })

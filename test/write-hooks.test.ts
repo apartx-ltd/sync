@@ -2,34 +2,60 @@ import { describe, expect, it } from 'vitest'
 import { ObjectId, type Collection } from 'mongodb'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { mongoSource } from '../src/server-mongo/mongo-source'
-import { writeHooks, type WriteHooks } from '../src/server-mongo/write-hooks'
+import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
+import { writeHooks, type WriteHooks, type WriteTicket } from '../src/server-mongo/write-hooks'
 import type { Doc } from '../src/protocol'
-import { useMongo } from './support/mongo'
+import { useMongoReplSet } from './support/mongo'
 
-const freshDb = useMongo()
+const freshDb = useMongoReplSet()
 const START = Date.UTC(2026, 0, 1)
 
 type Ctx = { user: string }
 
-/** A write layer the way an application would build one on the raw driver collection. */
+/**
+ * A write layer the way an application would build one on the raw driver collection: a number, the doc read,
+ * its departure logged first, the write conditional on the number read, the number released.
+ */
 function hooked(raw: Collection<any>, hooks: WriteHooks) {
+  /** Reads the doc and writes it conditionally until the write matches; `write` answers whether it did. */
+  const one = async (id: string, leaves: boolean, write: (filter: object, ticket: WriteTicket) => Promise<boolean>) => {
+    const ticket = await hooks.begin()
+    try {
+      for (;;) {
+        const before = (await raw.findOne({ _id: id }, { projection: hooks.projection })) as Doc | null
+        if (!before) return null
+        await ticket.ahead([before])
+        if (leaves) await hooks.leaving([before], ticket)
+        ticket.assertAlive([id])
+        if (await write({ _id: id, ...hooks.unchanged(before) }, ticket)) return before
+      }
+    } finally {
+      await ticket.release()
+    }
+  }
   return {
     async insert(doc: Doc) {
-      const stamped = hooks.insert(doc)
-      await raw.insertOne(stamped)
-      hooks.inserted(stamped)
+      const ticket = await hooks.begin()
+      try {
+        const stamped = hooks.insert(doc, ticket)
+        ticket.assertAlive([stamped._id])
+        await raw.insertOne(stamped)
+        hooks.inserted(stamped)
+      } finally {
+        await ticket.release()
+      }
     },
     async update(id: string, modifier: Record<string, unknown>) {
-      const stamped = hooks.update(modifier)
-      const before = (await raw.find({ _id: id }, { projection: hooks.projection }).toArray()) as Doc[]
-      await raw.updateOne({ _id: id }, stamped as any)
-      const after = (await raw.find({ _id: id }, { projection: hooks.projection }).toArray()) as Doc[]
-      await hooks.updated(before, after)
+      let after: Doc | null = null
+      const before = await one(id, hooks.moves(modifier), async (filter, ticket) => {
+        after = (await raw.findOneAndUpdate(filter, hooks.update(modifier, ticket) as any, { projection: hooks.projection, returnDocument: 'after' })) as Doc | null
+        return after !== null
+      })
+      if (before) hooks.updated([before], after ? [after] : [])
     },
     async delete(id: string) {
-      const docs = (await raw.find({ _id: id }, { projection: hooks.projection }).toArray()) as Doc[]
-      await raw.deleteOne({ _id: id })
-      await hooks.removed(docs)
+      const before = await one(id, true, async (filter) => (await raw.deleteOne(filter)).deletedCount === 1)
+      if (before) hooks.removed([before])
     },
   }
 }
@@ -47,6 +73,7 @@ async function setup() {
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
     removals,
+    numbers: steppableNumbers(db),
     now: () => clock.now,
   })
   for (const key of source.requiredIndexes()) await raw.createIndex(key)
@@ -110,22 +137,52 @@ describe('writeHooks', () => {
     expect(signals.flat().sort()).toEqual(['u1', 'u2'])
   })
 
-  it('updated with a shorter after does not log a move', async () => {
+  it('updated signals the keys before and after and logs nothing', async () => {
     const { hooks, source, signals } = await setup()
-    await hooks.updated([note('a'), note('b')], [note('b')])
-    expect(signals.flat()).toEqual(['u1'])
-    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
+    hooks.updated([note('a'), note('b')], [{ _id: 'a', owner: 'u2', scope: 's1' }])
+    expect(signals).toEqual([['u1', 'u2']])
+    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual([])
   })
 
-  it('updated logs a move of a doc with an ObjectId _id', async () => {
-    const { hooks, source } = await setup()
+  it("leaving logs a doc with an ObjectId _id under the ticket's number", async () => {
+    const { hooks, raw } = await setup()
     const hex = '65a1b2c3d4e5f60718293a4b'
     const before = { _id: new ObjectId(hex), owner: 'u1', scope: 's1' } as unknown as Doc
-    const after = { _id: new ObjectId(hex), owner: 'u1', scope: 's2' } as unknown as Doc
-    await hooks.updated([before], [after])
-    const logged = await source.options.removals!.read('notes', ['u1'], { after: null, untilMs: START + 1e9, limit: 10 })
-    expect(logged.ids).toEqual([hex])
+    const ticket = await hooks.begin()
+    await hooks.leaving([before], ticket)
+    await ticket.release()
+    expect(await raw.db.collection('sync-removals').find().toArray()).toEqual([expect.objectContaining({ id: hex, access: 'u1', n: ticket.n })])
+  })
+
+  it('a ticket takes a fresh number only when a doc read carries its number or a higher one', async () => {
+    const { hooks, raw } = await setup()
+    const record = () => raw.db.collection('sync-numbers').findOne({ _id: 'notes' as any })
+    const ticket = await hooks.begin()
+    const first = ticket.n
+    await ticket.ahead([{ _id: 'a', _n: first - 1 }, { _id: 'b' }])
+    expect(ticket.n).toBe(first)
+    await ticket.ahead([{ _id: 'a', _n: first + 5 }])
+    expect(ticket.n).toBeGreaterThan(first + 5)
+    expect((await record())!.pending.map((p: { n: number }) => p.n)).toEqual([ticket.n])
+    await ticket.release()
+    await ticket.release()
+    expect((await record())!.pending).toEqual([])
+  })
+
+  it('stamps updatedAt and the number; unchanged filters on the number read', async () => {
+    const { hooks } = await setup()
+    const t = { n: 7 }
+    expect(hooks.insert({ _id: 'a', _n: 1 }, t)).toEqual({ _id: 'a', _n: 7, updatedAt: new Date(START) })
+    expect(hooks.update({ $set: { x: 1 }, $setOnInsert: { _n: 1, updatedAt: 0, y: 2 } }, t)).toEqual({
+      $set: { x: 1, updatedAt: new Date(START), _n: 7 },
+      $setOnInsert: { y: 2 },
+    })
+    expect(hooks.update({ $inc: { x: 1 }, $setOnInsert: { updatedAt: 0 } }, t)).toEqual({ $inc: { x: 1 }, $set: { updatedAt: new Date(START), _n: 7 } })
+    expect(hooks.replace({ x: 1 }, t)).toEqual({ x: 1, updatedAt: new Date(START), _n: 7 })
+    expect(hooks.unchanged({ _id: 'a', _n: 3 })).toEqual({ _n: 3 })
+    expect(hooks.unchanged({ _id: 'a' })).toEqual({ _n: null })
+    expect(hooks.projection).toEqual({ _id: 1, _n: 1, owner: 1, scope: 1 })
   })
 
   it('removed and updated log the access and membership values of the doc before the write', async () => {
@@ -149,13 +206,21 @@ describe('writeHooks', () => {
 
   it('update rejects a replacement document', async () => {
     const { hooks } = await setup()
-    expect(() => hooks.update({ title: 'x' })).toThrow('operator update required')
-    expect(() => hooks.update({})).toThrow('operator update required')
+    expect(() => hooks.update({ title: 'x' }, { n: 1 })).toThrow('operator update required')
+    expect(() => hooks.update({}, { n: 1 })).toThrow('operator update required')
   })
 
   it('moves: only modifiers that can reach an access or membership field', () => {
     const target = {
-      options: { collection: {} as any, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope', 'place'], now: () => 0 },
+      options: {
+        collection: {} as any,
+        accessField: 'owner',
+        updatedAt: 'updatedAt',
+        membershipFields: ['scope', 'place'],
+        numbers: {} as Numbers,
+        numberField: '_n',
+        now: () => 0,
+      },
     }
     const hooks = writeHooks(target)
     const m = (mod: Record<string, unknown>) => hooks.moves(mod)
@@ -176,7 +241,17 @@ describe('writeHooks', () => {
   it('touched signals the access values of the docs once, without logging', async () => {
     const signals: string[][] = []
     const hooks = writeHooks(
-      { options: { collection: {} as any, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: [], now: () => 0 } },
+      {
+        options: {
+          collection: {} as any,
+          accessField: 'owner',
+          updatedAt: 'updatedAt',
+          membershipFields: [],
+          numbers: {} as Numbers,
+          numberField: '_n',
+          now: () => 0,
+        },
+      },
       { signal: (k) => signals.push(k) },
     )
     hooks.touched([{ _id: 'a', owner: 'u1' }, { _id: 'b', owner: 'u1' }, { _id: 'c', owner: 'u2' }, { _id: 'd' }])

@@ -9,16 +9,20 @@
  * Nothing here uses `Math.random` or a real timer: idle detection counts the `setImmediate` callbacks that
  * fake-indexeddb schedules, and every clock is a simulated one.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
-import Dexie from 'dexie'
-import type { Collection, Db, Filter } from 'mongodb'
+import Dexie, { type DBCore, type Middleware } from 'dexie'
+import type { Collection, Db, Document, Filter } from 'mongodb'
 import { createSync, type Sync } from '../../src/create-sync'
 import { SyncError, SyncRejected, type DigestRequest, type DigestResponse, type PullRequest, type PullResponse, type PushRequest, type PushResponse } from '../../src/protocol'
 import { createSyncServer, memoryJournal, type Journal, type MutationHandler, type Outcome, type Source, type SyncServer } from '../../src/server/index'
 import { crudHandlers } from '../../src/server/crud'
 import { memorySource } from '../../src/server/memory-source'
 import { mongoJournal, mongoRemovals, mongoSource, tracked, writeHooks, type MongoSource, type Removals } from '../../src/server-mongo/index'
+import { steppableNumbers, type Liveness, type Numbers, type SteppableNumbers } from '../../src/server-mongo/numbers'
+import type { TrackedTarget } from '../../src/server-mongo/tracked'
+import { HOLD_ATTEMPTS } from '../../src/server-mongo/write-hooks'
 import { ACCESS_CHUNK } from '../../src/server-mongo/merge'
 import { decode } from '../../src/wire'
 import { inProcessTransport } from './in-process-transport'
@@ -82,6 +86,106 @@ export type SimOptions = {
     | 'skip-guest-pull'
     | 'leak-removals'
     | 'skip-move-read'
+  /** MongoDB: the mix of the gated writes (`SimProfile`); unset fields, and gate points of `park`, keep their defaults. */
+  profile?: Partial<Omit<SimProfile, 'park'>> & { park?: Partial<SimProfile['park']> }
+  /**
+   * MongoDB: parts of the write path and of the device store replaced for one run, to prove a broken variant is
+   * caught. Each factory gets the real part (per process for the numbers, removals and collection) and returns
+   * what the library uses instead; the simulator's gates wrap the result. `store` is a Dexie middleware added to
+   * every client database of the run.
+   */
+  substitute?: {
+    numbers?(real: Numbers, sim: SimView): Numbers
+    removals?(real: Removals, sim: SimView): Removals
+    collection?(real: Collection<any>, sim: SimView): Collection<any>
+    store?: Middleware<DBCore>
+  }
+}
+
+/**
+ * Where a gated call can park: after a number is taken or a departure recorded, before a doc write, a release or
+ * a writer's own beat (the repair of a late write), before a stream is read.
+ */
+export type GatePoint = 'take' | 'record' | 'write' | 'release' | 'beat' | 'pull'
+
+/** MongoDB: how the gated writes are mixed into a run. */
+export type SimProfile = {
+  /**
+   * The chance that a call parks at each gate point. `beat` parks a resumed writer too (its other gates pass so
+   * that it runs to its end in the resume step): the process may stall again, or die, in the middle of a repair.
+   */
+  park: Record<GatePoint, number>
+  /** Step weights: a push, a new server write, opening a parked call, a process crash, the reaper's clock moving. */
+  push: number
+  serverWrites: number
+  /** The chance a server write moves a doc a parked pull has read to a scope the pull reads next. */
+  chase: number
+  openPark: number
+  crash: number
+  reaper: number
+  /**
+   * Step weight of a stall: a server process holding parked writers pauses (it neither beats nor runs its calls)
+   * while the others' clock moves past the liveness window, so the reaper removes its numbers; a later step
+   * resumes it (its heartbeat first, then its writers). Default 0.
+   */
+  stall: number
+  /** Server writes pick among the first `hot` docs of an owner (0: any of them), for writers on the same docs. */
+  hot: number
+  /**
+   * The chance that a server write's take commits and its reply is lost (a failover): the driver throws
+   * (`SimTransient`), and the number is in flight with nobody holding it. Default 0.
+   */
+  lostTake: number
+  /**
+   * The chance that each step of a server write's repair of a late write (its fresh take, its beat, its stamp)
+   * fails as in a failover (`SimTransient`); a stamp fails before or after it landed. The repair then waits for its
+   * process's heartbeat. Default 0.
+   */
+  repairFault: number
+  /** Where `repairFault` applies; default all three. */
+  repairFaultAt: ('take' | 'beat' | 'stamp')[]
+  /**
+   * The chance that the stamp of a queued repair's attempt (run by its process's heartbeat) fails before it
+   * lands: the repair waits for the next tick, its numbers held meanwhile. Default 0.
+   */
+  deferredFault: number
+}
+
+const DEFAULT_PROFILE: SimProfile = {
+  park: { take: 0.25, record: 0.3, write: 0.3, release: 0.6, beat: 0.5, pull: 0.15 },
+  push: 10,
+  serverWrites: 8,
+  chase: 0,
+  openPark: 8,
+  crash: 1,
+  reaper: 1,
+  stall: 0,
+  hot: 0,
+  lostTake: 0,
+  repairFault: 0,
+  repairFaultAt: ['take', 'beat', 'stamp'],
+  deferredFault: 0,
+}
+
+/** A driver error of a failover the simulator injects (`SimProfile.lostTake`, `repairFault`): a server write may end in it. */
+export class SimTransient extends Error {
+  override name = 'MongoNetworkError'
+  constructor(what: string) {
+    super(`sim: ${what} (connection lost)`)
+  }
+}
+
+/** What a substitute (`SimOptions.substitute`) may look at. */
+export type SimView = {
+  /** The database of the run. */
+  db: Db
+  /**
+   * The writer the current call belongs to (one object per writer): `n` is the change number it holds now, `kind`
+   * `server` for a server write (one a process may end in an error).
+   */
+  writer(): { readonly n?: number; readonly kind: string } | undefined
+  /** The numbers held by parked writers whose doc write has not landed under them yet. */
+  unwritten(): number[]
 }
 
 export type SimResult = { steps: string[]; stats: Record<string, number> }
@@ -245,6 +349,8 @@ type Client = {
   lost: Set<string>
   /** O1: the queue row each mutation of a step got (by seq), until it leaves the queue for good. */
   queued: Map<number, { name: string; args: string; online: boolean }>
+  /** N2: the highest number the client ever held of each doc. */
+  heldN: Map<string, number>
 }
 
 /** `version`: the memory source's checkpoint at the finish (null on MongoDB); `order`: the history position. */
@@ -263,6 +369,11 @@ export async function runSim(o: SimOptions): Promise<SimResult> {
   const stats: Record<string, number> = {}
   const count = (k: string, by = 1) => (stats[k] = (stats[k] ?? 0) + by)
   console.warn = () => count('warnings')
+  const store = o.substitute?.store
+  const addon = (db: Dexie) => {
+    if (store && db.name.startsWith('sim-')) db.use(store)
+  }
+  if (store) Dexie.addons.push(addon)
   const steps: string[] = []
   const sim = new Simulation(o, steps, count)
   try {
@@ -272,10 +383,12 @@ export async function runSim(o: SimOptions): Promise<SimResult> {
     const message = error instanceof Error ? error.message : String(error)
     const tail = steps.slice(-60).join('\n')
     const wrapped = new Error(`sim seed ${o.seed} failed at step ${steps.length}: ${message}\n--- last steps ---\n${tail}`)
-    ;(wrapped as Error & { steps: string[] }).steps = steps
+    // `violation`: an invariant broke (anything else is a defect of the simulator or of the run).
+    Object.assign(wrapped, { steps, violation: error instanceof Violation })
     throw wrapped
   } finally {
     await sim.dispose().catch(() => {})
+    if (store) Dexie.addons.splice(Dexie.addons.indexOf(addon), 1)
     console.warn = warn
     uninstall()
   }
@@ -332,7 +445,10 @@ function memoryBackend(clock: { t: number }): Backend {
 
 /** Server time of the MongoDB backend: far ahead of the real clock, so no TTL index ever expires a record. */
 const MONGO_EPOCH = Date.UTC(2100, 0, 1)
-/** mongoSource's default `lagMs`. */
+/**
+ * The old `lagMs` of mongoSource (0.8), which ordered reads by time. Reads go by change number now and the clock
+ * orders nothing; the clock steps and skews built on it are kept so seed histories stay as they are.
+ */
 const LAG = 10_000
 
 type StoredNote = Note & { updatedAt: Date }
@@ -347,15 +463,22 @@ function wideAccess(owner: string): string[] {
   return list
 }
 
+/** What a process writes through: its numbers, the removal log and the notes collection, each gated. */
+type Parts = { numbers: Numbers; removals: Removals; collection: Collection<StoredNote> }
+
 /**
  * `mongoSource` in access mode (`owner`), scopes by filter with `snapshotIndex: { scope: 1, title: 1 }` (a title
  * is a string or a number), the removal log narrowed by `membershipFields: ['scope']`, `mongoJournal`, CRUD writes,
  * every clock the simulator's. Writes go through `tracked()`, or through `writeHooks` around driver calls when
  * `hooked()` says so; `raw` bypasses both. `wide`: the owner whose access list is `wideAccess`, read in chunks.
  * `narrowed(n)` counts removal events a read left out because of its `match`; `leak` reads the log without it.
+ * The source writes (CRUD) through the parts of the app process `app`; `put` and `remove` through those of the
+ * process the current writer runs on (`parts()`, null for the app process).
  */
 function mongoBackend(
   db: Db,
+  raw: Collection<StoredNote>,
+  log: Removals,
   clock: { t: number },
   hooked: () => boolean,
   o: {
@@ -366,14 +489,12 @@ function mongoBackend(
     writeRand: () => number
     skipMoveRead: boolean
     count(k: string): void
+    app: Parts
+    parts(): Parts | null
   },
 ): MongoBackend {
-  const raw = db.collection<StoredNote>('notes')
-  const log = mongoRemovals(db, { now: () => clock.t })
   const removals: Removals = {
-    ttlDays: log.ttlDays,
-    record: (collection, entries) => log.record(collection, entries),
-    ensureIndexes: () => log.ensureIndexes(),
+    ...o.app.removals,
     async read(collection, access, r) {
       const { match, roots: _roots, ...unmatched } = r
       if (o.leak) return log.read(collection, access, unmatched)
@@ -385,8 +506,9 @@ function mongoBackend(
       return page
     },
   }
+  const numbers = o.app.numbers
   const source = mongoSource<Ctx, Note>({
-    collection: raw,
+    collection: o.app.collection,
     accessField: 'owner',
     access: (ctx) => (ctx.owner === o.wide ? wideAccess(ctx.owner) : [ctx.owner]),
     scope: (s) => {
@@ -394,14 +516,21 @@ function mongoBackend(
       return { scope: s }
     },
     snapshotIndex: { scope: 1, title: 1 },
-    fields: { updatedAt: 0 },
+    // `_n` left out by `fields` still reaches the clients: rows apply by it.
+    fields: { updatedAt: 0, _n: 0 },
     membershipFields: ['scope'],
     removals,
+    numbers,
     now: () => clock.t,
     writes: { allow: () => true },
   })
   const journalCollection = db.collection('sync-journal')
   const journal = mongoJournal(journalCollection, { now: () => clock.t })
+  /** The source as the current writer's process writes through it. */
+  const target = (): TrackedTarget => {
+    const parts = o.parts()
+    return parts ? { ...source, options: { ...source.options, ...parts } } : source
+  }
   return {
     source,
     journal,
@@ -410,51 +539,73 @@ function mongoBackend(
       for (const key of source.requiredIndexes()) await raw.createIndex(key)
       await journalCollection.createIndexes(journal.requiredIndexes())
       await log.ensureIndexes()
+      await numbers.ensureIndexes()
     },
     async docs() {
       const docs = new Map<string, Note>()
+      // As the clients get them: without `updatedAt` (left out by `fields`), with `_n`.
       for (const d of await raw.find({}).sort({ _id: 1 }).toArray()) {
-        const { updatedAt: _, ...doc } = d
+        const { updatedAt: _, ...doc } = d as StoredNote
         docs.set(doc._id, doc as Note)
       }
       return docs
     },
     async put(doc) {
       const { _id, ...rest } = doc
+      const t = target()
       if (hooked()) {
-        // An application's own write layer: driver calls on `raw`, with the `tracked()` rules as hooks around them.
-        const hooks = writeHooks(source)
-        const before = await raw.findOne(byId(_id), { projection: hooks.projection })
-        if (!before) {
-          const stamped = hooks.insert(doc)
-          await raw.insertOne(stamped as StoredNote)
-          hooks.inserted(stamped)
-          return
+        // An application's own write layer: driver calls on the collection, with the `tracked()` rules as hooks
+        // around them: a number, the doc read, its departure logged first, the write conditional on the number read.
+        const hooks = writeHooks(t)
+        const coll = t.options.collection as Collection<StoredNote>
+        const modifier = { $set: rest }
+        const ticket = await hooks.begin()
+        try {
+          for (;;) {
+            const before = await coll.findOne(byId(_id), { projection: hooks.projection })
+            if (!before) {
+              const stamped = hooks.insert(doc, ticket)
+              ticket.assertAlive([_id])
+              await coll.insertOne(stamped as StoredNote)
+              hooks.inserted(stamped)
+              return
+            }
+            await ticket.ahead([before as Note])
+            if (hooks.moves(modifier)) await hooks.leaving([before as Note], ticket)
+            ticket.assertAlive([_id])
+            const after = await coll.findOneAndUpdate({ ...byId(_id), ...hooks.unchanged(before as Note) }, hooks.update(modifier, ticket), {
+              projection: hooks.projection,
+              returnDocument: 'after',
+            })
+            if (!after) continue
+            hooks.updated([before as Note], [after as Note])
+            return
+          }
+        } finally {
+          await ticket.release()
         }
-        const after = await raw.findOneAndUpdate(byId(_id), hooks.update({ $set: rest }), { projection: hooks.projection, returnDocument: 'after' })
-        await hooks.updated([before as Note], after ? [after as Note] : [])
-        return
       }
       // A quarter the plain update-or-insert, the rest equally replace, upsert, findOneAndUpdate, bulkWrite.
       const kind = Math.floor(o.writeRand() * 16)
       if (kind < 4) {
-        const w = tracked(source)
+        const w = tracked(t)
         if ((await w.updateOne(byId(_id), { $set: rest })) === 0) await w.insertOne(doc)
         return
       }
       if (kind < 7) {
         o.count('replaceWrite')
-        const w = tracked(source)
+        const w = tracked(t)
         if ((await w.replaceOne(byId(_id), doc)) === 0) await w.insertOne(doc)
         return
       }
       // The upsert kinds' writer: with `skip-move-read`, a copy of the source that knows no membership field, so a
       // scope move looks harmless to `moves`, the re-read is skipped and the move is never logged. Pulls are still
       // served by the real source.
-      const writer = o.skipMoveRead ? tracked({ ...source, options: { ...source.options, membershipFields: [] } }) : tracked(source)
+      const writer = o.skipMoveRead ? tracked({ ...t, options: { ...t.options, membershipFields: [] } }) : tracked(t)
       // An upsert: a tracked field (`owner`, `scope`) the write keeps goes into the filter (an insert takes it from
       // there) and out of `$set`, so a write that moves nothing has a modifier `moves` lets skip the re-read.
-      // The simulator's server writes to one doc never interleave, so this read and the upsert after it cannot race.
+      // Another writer may move the doc between this read and the upsert: the upsert then fails on the duplicate
+      // `_id` (as the driver would), and the simulator counts a failed server write.
       const before = await raw.findOne(byId(_id), { projection: { owner: 1, scope: 1 } })
       const filter: Record<string, unknown> = { _id }
       const set: Record<string, unknown> = { ...rest }
@@ -464,7 +615,7 @@ function mongoBackend(
         delete set[f]
       }
       const modifier = { $set: set }
-      if (before && !writeHooks(source).moves(modifier)) o.count('skippedRead')
+      if (before && !writeHooks(t).moves(modifier)) o.count('skippedRead')
       if (kind < 10) {
         o.count('upsertWrite')
         await writer.updateOne(filter, modifier, { upsert: true })
@@ -479,13 +630,27 @@ function mongoBackend(
       await writer.bulkWrite([{ updateOne: { filter, update: modifier, upsert: true } }])
     },
     async remove(id) {
+      const t = target()
       if (hooked()) {
-        const hooks = writeHooks(source)
-        const gone = await raw.findOneAndDelete(byId(id), { projection: hooks.projection })
-        if (gone) await hooks.removed([gone as Note])
-        return
+        const hooks = writeHooks(t)
+        const coll = t.options.collection as Collection<StoredNote>
+        const ticket = await hooks.begin()
+        try {
+          for (;;) {
+            const before = await coll.findOne(byId(id), { projection: hooks.projection })
+            if (!before) return
+            await ticket.ahead([before as Note])
+            await hooks.leaving([before as Note], ticket)
+            ticket.assertAlive([id])
+            if ((await coll.deleteOne({ ...byId(id), ...hooks.unchanged(before as Note) })).deletedCount === 0) continue
+            hooks.removed([before as Note])
+            return
+          }
+        } finally {
+          await ticket.release()
+        }
       }
-      await tracked(source).deleteOne(byId(id))
+      await tracked(t).deleteOne(byId(id))
     },
     async version() {
       return null
@@ -498,6 +663,118 @@ function mongoBackend(
 
 /** The doc ids a mutation's args name. */
 const idsOf = (a: Args): string[] => [a?.id, a?.doc?._id].filter((id): id is string => typeof id === 'string')
+
+// ---------------------------------------------------------------------------------------------------------
+// Gated writes (MongoDB): every write runs as a task the simulator steps
+
+/**
+ * A chain of server work the simulator drives: a released client call (a pull, a push whose handler writes), or a
+ * server write. Only one task runs at a time; it runs until it parks at a gate or ends (`wake`), so every gate
+ * draw and every write happens in an order the seed decides.
+ */
+type Task = {
+  id: number
+  label: string
+  /** `server`: a server write on a process that may die; `handler`: a push whose handler runs; `call`: any other call. */
+  kind: 'server' | 'handler' | 'call'
+  proc: Proc | null
+  done: Promise<void>
+  finished: boolean
+  /** Called once when the task parks or ends: the step that set it goes on. */
+  wake: (() => void) | null
+  /** The change number its writer holds now, and the one its last doc write landed under. */
+  n?: number
+  landedN?: number
+  /** The history position of its first landing. */
+  firstLanding?: number
+  /** The numbers it took since a repair of its late write started (round), with the liveness at each take. */
+  repairTakes?: { n: number; live: Liveness }[]
+  /** The docs it writes: a server write's target, a handler's mutation's docs. No server write lands on a handler's docs while it runs. */
+  ids: string[]
+  /** A server bulk removal: its docs are found as it goes. */
+  bulk?: true
+  /** Handler: `client:seq`, and whether its first write landed (its slot in the history log). */
+  key?: string
+  slotted?: boolean
+  /** A write that parks nowhere: it lands whole in its step (a write chasing a pull, see `SimProfile.chase`). */
+  steady?: true
+  /** A delivered call: the rebase its answer runs on the client (see `release`), in the step the task ends. */
+  rebase?: string
+}
+
+/**
+ * A server process writing through its own change numbers (`steppableNumbers` with its own process id) on the
+ * simulator's monotonic clock. Process 0 runs the app (pulls, handlers) and never dies; the others run the server
+ * writes and may crash with writers parked inside them.
+ */
+type Proc = {
+  id: number
+  real: SteppableNumbers
+  parts: Parts
+  dead: boolean
+  crashable: boolean
+  /** Its process id in the numbers record, learnt when it dies with numbers in flight; `reaped` once they are gone. */
+  by?: string
+  reaped: boolean
+  /** Paused (see `SimProfile.stall`): it does not beat, and its parked calls stay parked until it resumes. */
+  stalled: boolean
+}
+
+type Park = { task: Task; point: GatePoint; stamp: number; step: number; open(): void; fail(e: Error): void }
+
+/** A process that died: its calls fail from now on, its numbers stay in flight until the reaper removes them. */
+class Crashed extends Error {
+  constructor() {
+    super('sim: the process crashed')
+  }
+}
+
+/** The task each call runs in (unset outside the simulator's tasks: setup, checks, quiescence probes). */
+const tasks = new AsyncLocalStorage<Task>()
+/** Set inside an attempt of a queued repair (run by a process's heartbeat, outside any task). */
+const deferredRuns = new AsyncLocalStorage<true>()
+
+/** The numbers' liveness window on the simulator's monotonic clock. */
+const DEAD_AFTER = 30_000
+/** The processes' heartbeat: the clock moves by at most this between two beats of a process that is not stalled. */
+const HEARTBEAT = DEAD_AFTER / 4
+
+/** Collection methods that write: each parks at the `write` gate before it runs and is recorded once it landed. */
+const WRITE_METHODS = new Set([
+  'insertOne', 'insertMany', 'updateOne', 'updateMany', 'replaceOne', 'deleteOne', 'deleteMany',
+  'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete', 'bulkWrite',
+])
+
+/** The `_id`s a write filter pins (`_id: v`, `_id: { $in }`, through `$and`); null when it pins none. */
+function pinnedIds(filter: unknown): string[] | null {
+  if (!filter || typeof filter !== 'object') return null
+  const f = filter as Document
+  const own = typeof f._id === 'string' ? [f._id] : Array.isArray(f._id?.$in) ? (f._id.$in as unknown[]).filter((v): v is string => typeof v === 'string') : null
+  if (own) return own
+  if (!Array.isArray(f.$and)) return null
+  for (const part of f.$and) {
+    const ids = pinnedIds(part)
+    if (ids) return ids
+  }
+  return null
+}
+
+/** The doc ids a driver write may change; null when it does not pin them. */
+function writtenIds(method: string, args: unknown[]): string[] | null {
+  if (method === 'insertOne') return [String((args[0] as Document)._id)]
+  if (method === 'insertMany') return (args[0] as Document[]).map((d) => String(d._id))
+  if (method === 'bulkWrite') {
+    const ids: string[] = []
+    for (const op of args[0] as Document[]) {
+      const [kind, spec] = Object.entries(op)[0] as [string, Document]
+      const pinned = kind === 'insertOne' ? [String(spec.document._id)] : pinnedIds(spec.filter)
+      if (!pinned) return null
+      ids.push(...pinned)
+    }
+    return ids
+  }
+  return pinnedIds(args[0])
+}
 
 class Simulation {
   rand: () => number
@@ -579,6 +856,47 @@ class Simulation {
   /** Every tab runs its core in a worker (`SimOptions.worker`). */
   workerMode: boolean
 
+  // MongoDB: the gated writes
+  profile: SimProfile = DEFAULT_PROFILE
+  /** Draws at the gates (whether to park, the order streams are read in), apart from the main stream. */
+  gateRand: () => number
+  /** Draws the order a stalled process resumes in, apart from the main stream (it keeps the seeds' runs as they were). */
+  resumeRand: () => number
+  /** Draws whether a writer's own beat parks, apart from `gateRand` (it keeps the seeds' runs as they were). */
+  beatRand: () => number
+  /** Draws the failover faults (`SimProfile.lostTake`, `repairFault`), apart from the others; never with both at 0. */
+  faultRand: () => number
+  /** Off: no call parks (setup, quiescence). */
+  gatesOn = true
+  /** Calls parked at a gate, oldest first. */
+  parks: Park[] = []
+  procs: Proc[] = []
+  /** The monotonic clock of every process's numbers: their liveness and the reaper go by it. */
+  mono = { t: 1_000 }
+  taskCounter = 0
+  /** Handlers running now (parked inside): no server write lands on their docs meanwhile. */
+  handlerTasks = new Set<Task>()
+  /** The highest number a doc write landed under, for `lateWrite`. */
+  maxLanded = 0
+  /**
+   * Queued repairs of late writes (`Numbers.defer`). `h`: the last fresh number the repair took in its last round
+   * before it was queued (none: every take failed); `from`..`to`: the history positions of the landing and
+   * of the repair done (open while queued); `checking`: whether H still holds it (see `checkHolds`).
+   */
+  repairs: { proc: Proc; ids: string[]; h?: number; from: number; to: number; attempts: number; checking: boolean }[] = []
+  /** S1: the highest `_n` each server doc had. */
+  serverN = new Map<string, number>()
+  /** A failure inside a task that is no broken invariant, thrown by the next `checkStep`. */
+  pendingError: Error | null = null
+  /** N2: the highest number each pull response delivered per doc, until the step's checks. */
+  deliveries: { client: Client; key: string; checkpoint: string; docs: Map<string, number> }[] = []
+  /** The pulls between stream reads: what they read so far, the scopes left (the profile's `chase`). */
+  chases = new Map<Ctx, { ids: Set<string>; to: Set<string> }>()
+  db: Db | null = null
+  raw: Collection<StoredNote> | null = null
+  removalLog: Removals | null = null
+  view: SimView
+
   constructor(
     public o: SimOptions,
     public steps: string[],
@@ -587,9 +905,19 @@ class Simulation {
     this.rand = mulberry32(o.seed)
     this.bulkRand = mulberry32(o.seed ^ 0x5bd1e995)
     this.writeRand = mulberry32(o.seed ^ 0x2545f491)
+    this.gateRand = mulberry32(o.seed ^ 0x7f4a7c15)
+    this.resumeRand = mulberry32(o.seed ^ 0x1b873593)
+    this.beatRand = mulberry32(o.seed ^ 0x85ebca6b)
+    this.faultRand = mulberry32(o.seed ^ 0xc2b2ae35)
     this.workerMode = o.worker ?? (process.env.SYNC_WORKER === '1' || o.seed % 2 === 0)
+    this.view = {
+      db: null as unknown as Db,
+      writer: () => tasks.getStore(),
+      unwritten: () => this.parks.filter((p) => p.task.n !== undefined && p.task.landedN !== p.task.n).map((p) => p.task.n!),
+    }
     if (o.backend === 'mongo') {
       this.serverClock.t = MONGO_EPOCH
+      this.profile = { ...DEFAULT_PROFILE, ...o.profile, park: { ...DEFAULT_PROFILE.park, ...o.profile?.park } }
       // Every other seed, the first client reads through 250 access values.
       this.wide = o.seed % 2 === 0 ? 'u0' : null
       const hooked = () => {
@@ -597,14 +925,23 @@ class Simulation {
         this.count('hookedWrite')
         return true
       }
-      this.mongo = mongoBackend(o.mongo!(), this.serverClock, hooked, {
+      const db = o.mongo!()
+      this.db = this.view.db = db
+      this.raw = db.collection<StoredNote>('notes')
+      this.removalLog = mongoRemovals(db, { now: () => this.serverClock.t })
+      const app = this.makeProc(false)
+      this.mongo = mongoBackend(db, this.raw, this.removalLog, this.serverClock, hooked, {
         wide: this.wide,
         leak: o.breakage === 'leak-removals',
         narrowed: (n) => this.count('narrowedRemoval', n),
         writeRand: this.writeRand,
         skipMoveRead: o.breakage === 'skip-move-read',
         count: (k) => this.count(k),
+        app: app.parts,
+        parts: () => tasks.getStore()?.proc?.parts ?? null,
       })
+      this.makeProc(true)
+      this.makeProc(true)
       this.backend = this.mongo
     } else this.backend = memoryBackend(this.serverClock)
     this.inner = this.backend.journal
@@ -613,6 +950,428 @@ class Simulation {
 
   get source(): Source<Ctx> {
     return this.backend.source
+  }
+
+  // ---- gated writes (MongoDB) ----
+
+  /** A process with its own numbers, and its parts (as substituted, see `SimOptions.substitute`) gated. */
+  makeProc(crashable: boolean): Proc {
+    const db = this.profile.lostTake > 0 ? this.lossyTakes(this.db!) : this.db!
+    const real = steppableNumbers(db, { monotonic: () => this.mono.t, deadAfterMs: DEAD_AFTER, heartbeatMs: HEARTBEAT, now: () => this.serverClock.t })
+    const sub = this.o.substitute
+    const proc = { id: this.procs.length, real, dead: false, crashable, reaped: false, stalled: false } as Proc
+    proc.parts = {
+      numbers: this.gatedNumbers(proc, sub?.numbers ? sub.numbers(real, this.view) : real),
+      removals: this.gatedRemovals(proc, sub?.removals ? sub.removals(this.removalLog!, this.view) : this.removalLog!),
+      collection: this.gatedCollection(proc, sub?.collection ? sub.collection(this.raw!, this.view) : this.raw!),
+    }
+    this.procs.push(proc)
+    return proc
+  }
+
+  /** Inside a server write, with chance `p` (`faultRand`): a failover fault of kind `what` happens now (counted). */
+  fault(what: string, p: number): boolean {
+    if (p <= 0 || tasks.getStore()?.kind !== 'server' || this.faultRand() >= p) return false
+    this.count(what)
+    return true
+  }
+
+  /** The chance of a repair fault at `point` (`SimProfile.repairFault`, `repairFaultAt`). */
+  repairFault(point: 'take' | 'beat' | 'stamp'): number {
+    return this.profile.repairFaultAt.includes(point) ? this.profile.repairFault : 0
+  }
+
+  /** `db` whose numbers record's `findOneAndUpdate` (a take) may commit and lose its reply (`SimProfile.lostTake`). */
+  lossyTakes(db: Db): Db {
+    const sim = this
+    return new Proxy(db, {
+      get(d, key) {
+        const v = Reflect.get(d, key)
+        if (key !== 'collection') return typeof v === 'function' ? v.bind(d) : v
+        return (name: string, ...rest: unknown[]) => {
+          const c = d.collection(name, ...(rest as []))
+          if (name !== 'sync-numbers') return c
+          return new Proxy(c, {
+            get(cc, k) {
+              const f = Reflect.get(cc, k)
+              if (typeof f !== 'function') return f
+              if (k !== 'findOneAndUpdate') return f.bind(cc)
+              return async (...args: unknown[]) => {
+                const r = await (f as (...a: unknown[]) => Promise<unknown>).apply(cc, args)
+                if (sim.fault('lostTake', sim.profile.lostTake)) throw new SimTransient('the reply of a take')
+                return r
+              }
+            },
+          })
+        }
+      },
+    })
+  }
+
+  /**
+   * `take` parks after the number is taken; `release` before the number goes (a dead process never releases);
+   * `beat` (a writer's own, repairing a late write) before it is sent, and fails if the process died meanwhile.
+   * With `SimProfile.repairFault`, the repair's take (one after the writer's doc landed) and its beat may fail.
+   */
+  gatedNumbers(proc: Proc, inner: Numbers): Numbers {
+    return {
+      writeTimeoutMs: inner.writeTimeoutMs,
+      safe: (collection, o) => inner.safe(collection, o),
+      assertAlive: (epoch) => {
+        if (proc.dead) throw new Crashed()
+        inner.assertAlive(epoch)
+      },
+      epoch: () => inner.epoch(),
+      liveness: () => inner.liveness(),
+      lost: (mark) => {
+        const lost = inner.lost(mark)
+        // A repair starts (or goes another round): the writer's takes from here are its fresh numbers.
+        const task = tasks.getStore()
+        if (lost && task && !deferredRuns.getStore()) task.repairTakes = []
+        return lost
+      },
+      beat: async () => {
+        this.count('repairBeat')
+        await this.gate('beat', proc)
+        if (this.fault('repairBeatFailed', this.repairFault('beat'))) throw new SimTransient('a repair beat')
+        await inner.beat()
+      },
+      register: (collection, top) => inner.register(collection, top),
+      defer: (job) => {
+        this.count('repairQueued')
+        // The docs of the late write, as its task found them (a bulk removal's as it went).
+        const task = tasks.getStore()
+        const last = task?.repairTakes?.at(-1)
+        // A number taken before this process may have been declared dead may be reaped already (the documented limit).
+        const checking = !!last && !inner.lost(last.live) && !proc.dead
+        const repair = { proc, ids: task?.ids ?? [], h: last?.n, from: task?.firstLanding ?? this.order, to: Infinity, attempts: 0, checking }
+        this.repairs.push(repair)
+        // Handed over by a writer its process's crash woke: it dies with it (see `crashProc`).
+        if (proc.dead) {
+          for (const id of repair.ids) this.rawIds.add(id)
+          this.count('repairDiedWithProcess')
+        }
+        if (task) task.repairTakes = undefined
+        inner.defer({
+          what: job.what,
+          // Only a substitute abandons a job before the run ends: the repair is dropped, its docs left as they are.
+          abandon: () => {
+            if (repair.to === Infinity) repair.to = this.order
+            repair.checking = false
+            return job.abandon?.() ?? Promise.resolve()
+          },
+          run: async () => {
+            repair.attempts++
+            const done = await deferredRuns.run(true, () => job.run())
+            // The library's bound: after it the repair holds no number.
+            if (repair.attempts >= HOLD_ATTEMPTS) repair.checking = false
+            if (done) {
+              this.count('repairDeferredDone')
+              repair.to = this.order
+              repair.checking = false
+            }
+            return done
+          },
+        })
+      },
+      start: () => inner.start(),
+      stop: () => inner.stop(),
+      ensureIndexes: () => inner.ensureIndexes(),
+      take: async (collection, o) => {
+        if (proc.dead) throw new Crashed()
+        const writer = tasks.getStore()
+        if (writer?.landedN !== undefined && !writer.bulk && this.fault('repairTakeFailed', this.repairFault('take'))) throw new SimTransient('a repair take')
+        const n = await inner.take(collection, o)
+        const task = tasks.getStore()
+        if (task) task.n = n
+        if (task?.repairTakes && !deferredRuns.getStore()) task.repairTakes.push({ n, live: inner.liveness() })
+        await this.gate('take', proc)
+        return n
+      },
+      release: async (collection, n) => {
+        if (proc.dead) return
+        try {
+          await this.gate('release', proc)
+        } catch {
+          return // the process died while parked: its number stays in flight
+        }
+        await inner.release(collection, n)
+      },
+    }
+  }
+
+  /** `record` parks once the departure is logged. */
+  gatedRemovals(proc: Proc, inner: Removals): Removals {
+    return {
+      ttlDays: inner.ttlDays,
+      read: (collection, access, o) => inner.read(collection, access, o),
+      ensureIndexes: () => inner.ensureIndexes(),
+      record: async (collection, entries, o) => {
+        if (proc.dead) throw new Crashed()
+        await inner.record(collection, entries, o)
+        await this.gate('record', proc)
+      },
+    }
+  }
+
+  /** Every write method parks before it runs; what it changed is recorded once it landed (`landed`). */
+  gatedCollection(proc: Proc, inner: Collection<any>): Collection<StoredNote> {
+    const sim = this
+    return new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target)
+        if (typeof value !== 'function') return value
+        if (typeof prop !== 'string' || !WRITE_METHODS.has(prop)) return value.bind(target)
+        return async (...args: unknown[]) => {
+          await sim.gate('write', proc)
+          // A late write stamped again: only the number is set, on docs still carrying the late one.
+          const set = (args[1] as { $set?: object } | undefined)?.$set
+          const restamp = prop === 'updateMany' && !!set && Object.keys(set).join() === '_n'
+          if (restamp) sim.count('restamped')
+          const task = tasks.getStore()
+          // A repair's stamp failing in a failover: before it landed, or after, its reply lost.
+          const failed = restamp && sim.fault('restampFailed', sim.repairFault('stamp'))
+          const afterLanding = failed && sim.faultRand() < 0.5
+          if (failed && !afterLanding) throw new SimTransient('a repair stamp')
+          if (restamp && deferredRuns.getStore() && sim.profile.deferredFault > 0 && sim.faultRand() < sim.profile.deferredFault) {
+            sim.count('deferredStampFailed')
+            throw new SimTransient('a queued repair stamp')
+          }
+          try {
+            return await value.apply(target, args)
+          } finally {
+            await sim.landed(task, writtenIds(prop, args))
+            if (afterLanding) throw new SimTransient('the reply of a repair stamp')
+          }
+        }
+      },
+    }) as Collection<StoredNote>
+  }
+
+  /**
+   * A gate inside the current task: with the profile's chance it parks until a step opens it (`openPark`) or its
+   * process dies (`Crashed`). Outside a task, or with the gates off, it passes; in a steady task too, but for
+   * `beat` (see `SimProfile.park`).
+   */
+  async gate(point: GatePoint, proc: Proc | null): Promise<void> {
+    if (proc?.dead) throw new Crashed()
+    const task = tasks.getStore()
+    if (!task || !this.gatesOn || (task.steady && point !== 'beat')) return
+    if ((point === 'beat' ? this.beatRand() : this.gateRand()) >= this.profile.park[point]) return
+    await new Promise<void>((open, fail) => {
+      this.parks.push({ task, point, stamp: ++this.stamp, step: this.stepIndex, open, fail })
+      if (point === 'pull') this.count('pullParked')
+      if (point === 'beat') this.count('beatParked')
+      if (task.kind === 'handler') this.count('handlerParked')
+      const wake = task.wake
+      task.wake = null
+      wake?.()
+    })
+    if (proc?.dead) throw new Crashed()
+  }
+
+  /** Runs `fn` as a task until it parks or ends. */
+  async runTask(o: { kind: Task['kind']; label: string; proc?: Proc | null; ids?: string[]; bulk?: true; steady?: true }, fn: () => Promise<unknown>): Promise<Task> {
+    const task: Task = { id: ++this.taskCounter, kind: o.kind, label: o.label, proc: o.proc ?? null, ids: o.ids ?? [], done: Promise.resolve(), finished: false, wake: null }
+    if (o.bulk) task.bulk = true
+    if (o.steady) task.steady = true
+    const ready = this.untilParked(task)
+    task.done = tasks
+      .run(task, fn)
+      .then(
+        () => {},
+        (e: unknown) => {
+          this.pendingError ??= new Error(`task ${task.label} failed: ${errText(e)}`, { cause: e })
+        },
+      )
+      .finally(() => {
+        task.finished = true
+        const wake = task.wake
+        task.wake = null
+        wake?.()
+      })
+    await ready
+    return task
+  }
+
+  /** Resolves when `task` next parks or ends. */
+  untilParked(task: Task): Promise<void> {
+    if (task.finished) return Promise.resolve()
+    return new Promise<void>((resolve) => (task.wake = resolve))
+  }
+
+  async openPark(p: Park, why = 'open'): Promise<void> {
+    this.parks.splice(this.parks.indexOf(p), 1)
+    this.note(`${why} ${p.task.label} at ${p.point}`)
+    const ready = this.untilParked(p.task)
+    p.open()
+    await ready
+    if (p.task.finished && p.task.rebase) this.rebaseKinds.add(p.task.rebase)
+  }
+
+  /**
+   * After a write: the versions of the docs it pinned (every doc when it pinned none), read back by id, enter the
+   * history where they changed; a server write's also enter the Q5 log as puts and removals, a handler's first
+   * write places its mutation's slot there. S1: a server doc's number never goes down.
+   */
+  async landed(task: Task | undefined, ids: string[] | null): Promise<void> {
+    const raw = this.raw!
+    const list = ids ?? (await raw.find({}, { projection: { _id: 1 } }).toArray()).map((d) => d._id as string)
+    let changed = false
+    for (const id of [...new Set(list)].sort()) {
+      const stored = await raw.findOne(byId(id))
+      let doc: Note | null = null
+      if (stored) {
+        const { updatedAt: _, ...rest } = stored as StoredNote
+        doc = rest as Note
+      }
+      const last = this.history.get(id)?.at(-1)?.doc ?? null
+      if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `landed ${task?.label ?? '-'} n=${task?.n} ${id}: ${canon(last)} → ${canon(doc)}\n`)
+      if (canon(last) === canon(doc)) continue
+      changed = true
+      const n = (doc as { _n?: unknown } | null)?._n
+      // A removed doc's lifetime ends: one inserted again under its id may carry a lower number (a writer that
+      // took it earlier), which stays in flight until it lands, so no reader passes it.
+      if (!doc) this.serverN.delete(id)
+      if (typeof n === 'number') {
+        const was = this.serverN.get(id)
+        if (was !== undefined && n < was) this.pendingViolation ??= new Violation(`S1 doc ${id} went from _n ${was} down to ${n} on the server (${task?.label ?? 'no task'})`)
+        this.serverN.set(id, Math.max(was ?? n, n))
+      }
+      this.recordVersion(id, doc)
+      if (task?.kind !== 'handler') this.log.push(doc ? { kind: 'put', doc: structuredClone(doc) } : { kind: 'remove', id })
+    }
+    if (!changed || !task) return
+    if (task.n !== undefined) {
+      if (task.n < this.maxLanded) this.count('lateWrite')
+      this.maxLanded = Math.max(this.maxLanded, task.n)
+      task.landedN = task.n
+      task.firstLanding ??= this.order
+    }
+    if (task.kind === 'handler' && !task.slotted) {
+      task.slotted = true
+      this.log.push({ kind: 'slot', key: task.key! })
+    }
+  }
+
+  /**
+   * Before a handler runs: the parked server writes on its docs (and the bulk removals) go to their end, so no
+   * server write lands on a doc between the handler's read and its write.
+   */
+  async drainFor(ids: string[]): Promise<void> {
+    for (;;) {
+      const p = this.parks.find((q) => q.task.kind === 'server' && (q.task.bulk || q.task.ids.some((id) => ids.includes(id))))
+      if (!p) return
+      this.count('handlerWaited')
+      // A stalled process resumes first: its writers go on with its heartbeat behind them.
+      if (p.task.proc?.stalled) {
+        await this.resumeProc(p.task.proc)
+        continue
+      }
+      await this.openPark(p, 'drain')
+    }
+  }
+
+  /** Docs no server write may pick now: those of the handlers running. */
+  busyIds(): Set<string> {
+    return new Set([...this.handlerTasks].flatMap((t) => t.ids))
+  }
+
+  /**
+   * The source as the sync server reads it: the streams of one request are read one at a time, in an order the
+   * gate draws decide, each after the `pull` gate. A stream read after a parked one sees the writes made meanwhile.
+   */
+  servedSource(): Source<Ctx> {
+    const source = this.source
+    type Item = { req: Parameters<Source<Ctx>['pull']>[1]; ctx: Ctx; resolve(v: Awaited<ReturnType<Source<Ctx>['pull']>>): void; reject(e: unknown): void }
+    /** The stream reads of the request being gathered: they all arrive in one turn. */
+    const gathering: { items: Item[] | null } = { items: null }
+    const run = async (items: Item[]) => {
+      const order = [...items]
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(this.gateRand() * (i + 1))
+        ;[order[i], order[j]] = [order[j], order[i]]
+      }
+      for (const item of order) {
+        // With the profile's `chase`: the docs a request's reads delivered, for a server write to move to a scope
+        // it reads later (its stream reads may come in several turns; the request's context ties them).
+        const chase = this.chases.get(item.ctx)
+        try {
+          await this.gate('pull', null)
+          const page = await source.pull(item.ctx, item.req)
+          for (const c of page.changes) if ('doc' in c) chase?.ids.add(c.id)
+          item.resolve(page)
+        } catch (e) {
+          item.reject(e)
+        } finally {
+          chase?.to.delete(item.req.scope as string)
+          if (chase?.to.size === 0) this.chases.delete(item.ctx)
+        }
+      }
+    }
+    return {
+      ...source,
+      pull: (ctx, req) =>
+        new Promise((resolve, reject) => {
+          let items = gathering.items
+          if (!items) {
+            const started: Item[] = []
+            items = gathering.items = started
+            queueMicrotask(() => {
+              gathering.items = null
+              void run(started)
+            })
+          }
+          items.push({ ctx, req, resolve, reject })
+          const chase = this.chases.get(ctx) ?? { ids: new Set<string>(), to: new Set<string>() }
+          chase.to.add(req.scope as string)
+          this.chases.set(ctx, chase)
+        }),
+    }
+  }
+
+  /** The parked calls of `proc` fail: it died. Its writers stop for good; their numbers stay in flight. */
+  async crashProc(proc: Proc): Promise<void> {
+    proc.dead = true
+    const victims = this.parks.filter((p) => p.task.proc === proc)
+    this.note(`process p${proc.id} crashes (${victims.map((p) => `${p.task.label} at ${p.point}`).join(', ') || 'idle'})`)
+    this.count('writerCrash', victims.length)
+    // Its process id, as its numbers in flight carry it: the reaper's work is seen by them going.
+    const held = new Set(victims.map((p) => p.task.n).filter((n) => n !== undefined))
+    const record = await this.db!.collection<{ _id: string; pending?: { n: number; by: string }[] }>('sync-numbers').findOne({ _id: 'notes' })
+    proc.by = record?.pending?.find((p) => held.has(p.n))?.by
+    // A queued repair dies with its process (the documented limit): its late docs wait for reconciliation.
+    for (const r of this.repairs) {
+      if (r.proc !== proc || r.to !== Infinity) continue
+      for (const id of r.ids) this.rawIds.add(id)
+      r.checking = false
+      this.count('repairDiedWithProcess')
+    }
+    for (const p of victims) {
+      this.parks.splice(this.parks.indexOf(p), 1)
+      const ready = this.untilParked(p.task)
+      p.fail(new Crashed())
+      await ready
+    }
+    this.makeProc(true)
+  }
+
+  /**
+   * The processes' clock moves by `by`, a heartbeat at a time: at each, every live process that is not stalled
+   * beats and runs its reaper pass. A stalled one neither beats nor reaps.
+   */
+  async reap(by: number): Promise<void> {
+    for (let left = by; left > 0; left -= HEARTBEAT) {
+      this.mono.t += Math.min(left, HEARTBEAT)
+      for (const proc of this.procs) if (!proc.dead && !proc.stalled) await proc.real.tick()
+    }
+    // A dead process with numbers in flight is reaped once none of them is left.
+    const holders = new Set(await this.db!.collection('sync-numbers').distinct('pending.by'))
+    for (const proc of this.procs) {
+      if (!proc.dead || proc.reaped || proc.by === undefined || holders.has(proc.by)) continue
+      proc.reaped = true
+      this.count('reaped')
+    }
   }
 
   /** Records what changed on the server between two views as new versions in the history. */
@@ -650,15 +1409,32 @@ class Simulation {
     return this.backend.docs()
   }
 
-  /** A server write the clients learn about by pulling. */
+  /** MongoDB: the server docs of `ids`, as `serverDocs` gives them. */
+  async docsById(ids: string[]): Promise<Map<string, Note>> {
+    const docs = new Map<string, Note>()
+    for (const d of await this.raw!.find({ _id: { $in: ids } }).sort({ _id: 1 }).toArray()) {
+      const { updatedAt: _, ...doc } = d as StoredNote
+      docs.set(doc._id, doc as Note)
+    }
+    return docs
+  }
+
+  /**
+   * A server write the clients learn about by pulling, with its version (the doc as stored, with the `_n` the write
+   * took) and its Q5 log entry. On MongoDB the write records both itself as it lands (`landed`).
+   */
   async serverPut(doc: Note): Promise<void> {
     await this.backend.put(doc)
-    this.recordVersion(doc._id, doc)
+    if (this.mongo) return
+    this.recordVersion(doc._id, (await this.serverDocs()).get(doc._id) ?? null)
+    this.log.push({ kind: 'put', doc: structuredClone(doc) })
   }
 
   async serverRemove(id: string): Promise<void> {
     await this.backend.remove(id)
+    if (this.mongo) return
     this.recordVersion(id, null)
+    this.log.push({ kind: 'remove', id })
   }
 
   buildServer(): void {
@@ -696,7 +1472,7 @@ class Simulation {
     const own: Record<string, MutationHandler<Ctx>> = {}
     for (const name of ['rename', 'bump', 'add', 'drop', 'move', 'strict', 'claim']) {
       own[name] = async (ctx, args, info) => {
-        const docs = await this.serverDocs()
+        const docs = this.mongo ? await this.docsById(idsOf(args as Args)) : await this.serverDocs()
         const before = new Map(docs)
         serverEffect(docs, ctx.owner, name, args as Args)
         if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `handler ${name} ${canon(args)} ${canon(ctx)} → ${canon(docs.get((args as Args).id))} before ${canon(before.get((args as Args).id))}\n`)
@@ -714,8 +1490,16 @@ class Simulation {
           this.count('handlerCrashes')
           throw new Error('sim: handler crashed')
         }
-        // The handler's writes (the CRUD ones are the library's) enter the history as a diff.
-        const before = await this.serverDocs()
+        // MongoDB: the handler's writes enter the history as they land, its first one places its slot in the log;
+        // no server write lands on its docs while it runs. In memory they enter the history as a diff.
+        const task = this.mongo ? tasks.getStore() : undefined
+        if (task) {
+          const ids = idsOf(args as Args)
+          await this.drainFor(ids)
+          Object.assign(task, { kind: 'handler', key, ids, slotted: false })
+          this.handlerTasks.add(task)
+        }
+        const before = this.mongo ? null : await this.serverDocs()
         this.startOrder.set(key, this.order)
         // Behind by 500 ms to half the lag window: before docs that pages past the horizon already sent.
         const skew = this.skewNextHandler ? 500 + Math.floor(this.rand() * (LAG / 2 - 500 + 1)) : 0
@@ -727,16 +1511,17 @@ class Simulation {
           result = await handler(ctx, args, info)
         } finally {
           this.serverClock.t += skew
-          this.recordDiff(before, await this.serverDocs())
+          if (task) this.handlerTasks.delete(task)
+          if (before) this.recordDiff(before, await this.serverDocs())
         }
         this.successes.set(key, (this.successes.get(key) ?? 0) + 1)
-        this.log.push({ kind: 'slot', key })
+        if (!task?.slotted) this.log.push({ kind: 'slot', key })
         return result
       }
     }
     this.server = createSyncServer<Ctx>({
       identify: (ctx) => ctx.owner,
-      sources: { notes: this.source },
+      sources: { notes: this.mongo ? this.servedSource() : this.source },
       journal,
       mutations: this.handlers,
       onError: () => {},
@@ -749,6 +1534,10 @@ class Simulation {
           throw error
         })
         for (const stream of res.streams) {
+          // A page read past the safe mark (a write in flight had written its doc) goes on from a volatile keyset.
+          const cp = stream.checkpoint as { v?: unknown; vr?: unknown } | null
+          if (cp && typeof cp === 'object' && (cp.v || cp.vr)) this.count('volatilePage')
+          if (!stream.hasMore && stream.ackCap !== undefined) this.count('volatileDrain')
           if (!stream.hasMore && stream.ackCap !== undefined && stream.ackCap < res.ackedThrough) this.count('ackCapped')
         }
         return this.o.breakage === 'under-ack' ? { ...res, ackedThrough: Math.max(0, res.ackedThrough - 1) } : res
@@ -785,44 +1574,100 @@ class Simulation {
   }
 
   async serverWrite(): Promise<void> {
+    if (this.mongo) return this.serverWriteTask()
     const docs = await this.serverDocs()
     const owner = `u${Math.floor(this.rand() * this.o.clients)}`
     const ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner)
-    if (this.mongo && this.bulkRand() < 0.1) {
-      // A bulk removal through `tracked()`, in batches of two: every batch logs its removals and signals.
-      const scope = SCOPES[Math.floor(this.bulkRand() * SCOPES.length)]
-      const gone = [...docs.values()].filter((d) => d.owner === owner && d.scope === scope).map((d) => d._id)
-      const removed = await tracked(this.mongo.source).deleteMany({ owner, scope }, { batch: 2 })
-      if (removed !== gone.length) throw new Error(`bulk removal count ${removed} != ${gone.length}`)
-      for (const id of gone) {
-        this.recordVersion(id, null)
-        this.log.push({ kind: 'remove', id })
-      }
-      this.note(`server bulk remove ${owner}/${scope} (${gone.length})`)
-      this.count('bulkRemove', gone.length)
-      return
-    }
-    if (this.mongo && this.chance(0.2)) return this.rawWrite(docs, owner, ids)
     const r = this.rand()
     if (ids.length === 0 || r < 0.3) {
       const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('server'), n: Math.floor(this.rand() * 4) }
       await this.serverPut(doc)
-      this.log.push({ kind: 'put', doc: structuredClone(doc) })
       this.note(`server put ${doc._id} ${owner}/${doc.scope}`)
       return
     }
     const id = this.pick(ids)
     if (r < 0.45) {
       await this.serverRemove(id)
-      this.log.push({ kind: 'remove', id })
       this.note(`server remove ${id}`)
       return
     }
     const d = docs.get(id)!
     const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: this.serverTitle(`s${this.idCounter}`) }
     await this.serverPut(next)
-    this.log.push({ kind: 'put', doc: structuredClone(next) })
     this.note(`server update ${id} → ${next.scope}/n${next.n}/${next.title}`)
+  }
+
+  /**
+   * MongoDB: a server write as a task on a process that may die, running until it parks. It picks among docs no
+   * running handler holds (with the profile's `hot`, among the first few of the owner's), so it may write a doc
+   * another server write in flight also writes. Its writes enter the history and the Q5 log as they land.
+   */
+  async serverWriteTask(): Promise<void> {
+    const docs = await this.serverDocs()
+    const owner = `u${Math.floor(this.rand() * this.o.clients)}`
+    const busy = this.busyIds()
+    let ids = [...docs.keys()].filter((id) => docs.get(id)!.owner === owner && !busy.has(id))
+    if (this.profile.hot > 0) ids = ids.slice(0, this.profile.hot)
+    // A stalled process starts nothing.
+    const running = this.procs.filter((p) => p.crashable && !p.dead && !p.stalled)
+    if (running.length === 0) return this.note('no server write: every server process stalls')
+    const proc = this.pick(running)
+    const label = `w${this.taskCounter + 1}`
+    const run = (what: string, ids: string[], write: () => Promise<unknown>, bulk?: true) => {
+      this.note(`server ${what} (${label} on p${proc.id})`)
+      return this.runTask({ kind: 'server', label, proc, ids, ...(bulk ? { bulk } : {}) }, () => write().catch((e: unknown) => this.serverWriteFailed(label, e)))
+    }
+    // The profile's `chase`: a doc a parked pull has read moves to a scope the pull reads next.
+    const chase = this.profile.chase > 0 && this.chance(this.profile.chase) ? [...this.chases.values()].find((c) => c.to.size > 0 && c.ids.size > 0) : undefined
+    const chased = chase && [...chase.ids].find((id) => docs.has(id) && !busy.has(id) && [...chase.to].some((s) => s !== docs.get(id)!.scope))
+    if (chase && chased) {
+      const d = docs.get(chased)!
+      chase.ids.delete(chased)
+      const next: Note = { ...d, scope: this.pick([...chase.to].filter((s) => s !== d.scope)) }
+      this.count('chased')
+      this.note(`server update ${chased} → ${next.scope}, chasing a pull (${label} on p${proc.id})`)
+      await this.runTask({ kind: 'server', label, proc, ids: [chased], steady: true }, () => this.backend.put(next).catch((e: unknown) => this.serverWriteFailed(label, e)))
+      return
+    }
+    if (this.bulkRand() < 0.1) {
+      // A bulk removal through `tracked()`, in batches of two: every batch logs its removals and signals.
+      const scope = SCOPES[Math.floor(this.bulkRand() * SCOPES.length)]
+      const gone = [...docs.values()].filter((d) => d.owner === owner && d.scope === scope && !busy.has(d._id)).map((d) => d._id)
+      const source = this.mongo!.source
+      const writer = tracked({ ...source, options: { ...source.options, ...proc.parts } })
+      await run(`bulk remove ${owner}/${scope} (${gone.length})`, gone, async () => this.count('bulkRemove', await writer.deleteMany({ owner, scope, _id: { $nin: [...busy] } } as Filter<any>, { batch: 2 })), true)
+      return
+    }
+    if (this.chance(0.2)) return this.rawWrite(docs, owner, ids)
+    const r = this.rand()
+    if (ids.length === 0 || r < 0.3) {
+      const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('server'), n: Math.floor(this.rand() * 4) }
+      await run(`put ${doc._id} ${owner}/${doc.scope}`, [doc._id], () => this.backend.put(doc))
+      return
+    }
+    const id = this.pick(ids)
+    if (r < 0.45) {
+      await run(`remove ${id}`, [id], () => this.backend.remove(id))
+      return
+    }
+    const d = docs.get(id)!
+    const next: Note = r < 0.65 ? { ...d, scope: this.pick(SCOPES) } : r < 0.85 ? { ...d, n: d.n + 1 } : { ...d, title: this.serverTitle(`s${this.idCounter}`) }
+    await run(`update ${id} → ${next.scope}/n${next.n}/${next.title}`, [id], () => this.backend.put(next))
+  }
+
+  /**
+   * A server write that ended in an error a write may end in: its process died, its doc kept changing
+   * (`retry`), an upsert met the doc another writer moved (a duplicate `_id`), or a failover fault the simulator
+   * injected (`SimTransient`). Anything else is a defect.
+   */
+  serverWriteFailed(label: string, e: unknown): void {
+    if (e instanceof Crashed) return
+    if (e instanceof SyncError || e instanceof SimTransient || (e as { code?: unknown }).code === 11000) {
+      this.count('failedServerWrite')
+      this.note(`${label} failed: ${errText(e)}`)
+      return
+    }
+    throw e
   }
 
   /**
@@ -838,6 +1683,7 @@ class Simulation {
       const id = this.pick(ids)
       await raw.deleteOne({ _id: id })
       this.rawIds.add(id)
+      await this.recordRaw(id)
       this.log.push({ kind: 'remove', id })
       this.note(`server raw remove ${id}`)
       return
@@ -848,16 +1694,23 @@ class Simulation {
       this.visible.add(`${owner}|${next.scope}|${id}`)
       await raw.updateOne({ _id: id }, { $set: { scope: next.scope } })
       this.rawIds.add(id)
+      await this.recordRaw(id)
       this.log.push({ kind: 'put', doc: structuredClone(next) })
       this.note(`server raw move ${id} → ${next.scope}`)
       return
     }
     const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('raw'), n: Math.floor(this.rand() * 4) }
     this.visible.add(`${owner}|${doc.scope}|${doc._id}`)
-    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH) })
+    await raw.insertOne({ ...doc, updatedAt: new Date(MONGO_EPOCH), _n: 0 })
     this.rawIds.add(doc._id)
+    await this.recordRaw(doc._id)
     this.log.push({ kind: 'put', doc: structuredClone(doc) })
     this.note(`server raw put ${doc._id} ${owner}/${doc.scope}`)
+  }
+
+  /** A raw write's version enters the history too: a tracked write landing on the doc later compares with it. */
+  async recordRaw(id: string): Promise<void> {
+    this.recordVersion(id, (await this.docsById([id])).get(id) ?? null)
   }
 
   freshId(): string {
@@ -961,6 +1814,16 @@ class Simulation {
       if (++w.requests > 900) w.tainted ??= 'near the request cap of a round'
       w.guests += req.streams.filter((k) => !scopes.includes(k.scope as string)).length
     }
+    // One doc in two streams of a response, an older copy in the later stream: the store keeps the newer (N2).
+    const firstN = new Map<string, number>()
+    for (const st of res.streams) {
+      for (const c of st.changes) {
+        const n = 'doc' in c ? (c.doc as { _n?: unknown })._n : undefined
+        if (typeof n !== 'number') continue
+        if ((firstN.get(c.id) ?? -1) > n) this.count('olderLater')
+        firstN.set(c.id, Math.max(firstN.get(c.id) ?? n, n))
+      }
+    }
     res.streams.forEach((st, i) => {
       const key = req.streams[i]
       if (st.error) {
@@ -973,6 +1836,13 @@ class Simulation {
         this.pendingViolation ??= new Violation(`L1 ${client.name}: stream ${key.scope} got deleted ${c.id}, which the server never showed this client there`)
       }
       if (!this.mongo) return
+      // N2: the highest number the page delivered per doc.
+      const docs = new Map<string, number>()
+      for (const c of st.changes) {
+        const n = 'doc' in c ? (c.doc as { _n?: unknown })._n : undefined
+        if (typeof n === 'number') docs.set(c.id, Math.max(docs.get(c.id) ?? n, n))
+      }
+      if (docs.size > 0) this.deliveries.push({ client, key: `notes|${key.scope}`, checkpoint: canon(st.checkpoint), docs })
       // What the client receives from MongoDB: server resets, snapshot pages, removal events.
       if (st.reset) this.count('serverReset')
       if (st.checkpoint && typeof st.checkpoint === 'object' && 's' in st.checkpoint) this.count('snapshotPage')
@@ -1037,7 +1907,6 @@ class Simulation {
       for (let i = 0; i < 4; i++) {
         const doc: Note = { _id: this.freshId(), owner, scope: this.pick(SCOPES), title: this.serverTitle('seed'), n: Math.floor(this.rand() * 3) }
         await this.serverPut(doc)
-        this.log.push({ kind: 'put', doc: structuredClone(doc) })
       }
     }
     for (let c = 0; c < this.o.clients; c++) {
@@ -1055,6 +1924,7 @@ class Simulation {
         candidates: null,
         lost: new Set(),
         queued: new Map(),
+        heldN: new Map(),
       }
       for (let t = 0; t < this.o.tabsPerClient; t++) {
         const tab: Tab = {
@@ -1153,6 +2023,10 @@ class Simulation {
    */
   async checkStep(): Promise<void> {
     if (this.pendingViolation) throw this.pendingViolation
+    if (this.pendingError) throw this.pendingError
+    const server = await this.serverDocs()
+    if (this.mongo) this.checkS1(server)
+    if (this.mongo) await this.checkHolds()
     for (const client of this.clients) {
       const before = client.last
       const s = await this.snapshot(client)
@@ -1180,9 +2054,12 @@ class Simulation {
       this.checkI3(client, s)
       if (this.mongo) this.checkI3m(client, s)
       await this.checkTable(client, s)
+      this.checkN1(client, s, server)
+      if (this.mongo) this.checkN2(client, s)
       this.checkO1(client, s)
       await this.checkView(client, s)
     }
+    this.deliveries = []
     await this.checkG1()
     this.rebased.clear()
     this.rebaseKinds.clear()
@@ -1215,7 +2092,7 @@ class Simulation {
   async checkView(client: Client, s: Snapshot): Promise<void> {
     const table = canon([...s.table.values()].sort((a, b) => (a._id < b._id ? -1 : 1)))
     for (const tab of this.openTabs(client).filter((t) => t.ready)) {
-      const docs = (await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()) as Note[]
+      const docs = await tab.sync!.collections.notes.find({}, { sort: { _id: 1 } }).fetchAsync()
       if (canon(docs) !== table) throw new Violation(`V1 ${tab.label}: find() shows ${canon(docs)}, the table holds ${table}`)
     }
   }
@@ -1232,6 +2109,75 @@ class Simulation {
       `  meta acked: ${String(s.meta.get('acked'))}`,
       `  tabs: ${client.tabs.map((t) => `${t.label}${t.sync ? '' : '(closed)'}[${t.scopes}]@${t.clock.t}`).join(' ')}; candidates: ${canon([...(client.candidates ?? [])])}`,
     ].join('\n')
+  }
+
+  /**
+   * N1 (rules 7 and 14): a row never runs ahead of the server. The server version a client holds of a doc (the
+   * `_base` copy, else the row) carries a number no larger than the server doc's now; numbers only grow, so a
+   * larger one would be a version the server never had, or a row that went back and forth. That an up-to-date
+   * row carries exactly the server's `_n` is Q2, which compares whole docs, `_n` included.
+   */
+  checkN1(client: Client, s: Snapshot, server: Map<string, Note>): void {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const numberOf = (d: Note | null | undefined) => (d as { _n?: unknown } | null | undefined)?._n
+    for (const id of new Set([...s.table.keys(), ...baseOf.keys()])) {
+      const held = numberOf(baseOf.has(id) ? baseOf.get(id) : s.table.get(id))
+      const now = numberOf(server.get(id))
+      if (typeof held !== 'number' || typeof now !== 'number') continue
+      this.count('n1Checked')
+      if (held > now) throw new Violation(`N1 ${client.name}: doc ${id} is held at _n ${held}, the server has ${now}\n  server: ${canon(server.get(id))}`)
+    }
+  }
+
+  /**
+   * S1 (rule 7): a server doc's number never goes down while the doc lives (a doc removed and inserted again
+   * under its id starts over). `landed` checks every tracked write as it lands; this catches what else changed
+   * the docs between steps.
+   */
+  checkS1(server: Map<string, Note>): void {
+    for (const id of this.serverN.keys()) if (!server.has(id)) this.serverN.delete(id)
+    for (const [id, doc] of server) {
+      const n = (doc as { _n?: unknown })._n
+      if (typeof n !== 'number') continue
+      const was = this.serverN.get(id)
+      if (was !== undefined && n < was) throw new Violation(`S1 doc ${id} went from _n ${was} down to ${n} on the server`)
+      this.serverN.set(id, Math.max(was ?? n, n))
+    }
+  }
+
+  /**
+   * N2 (rules 7 and 14): a row on the device never goes back to a lower number. The number a client holds of a doc
+   * (the `_base` copy, else the row) never drops below one it held before while it holds the doc, and once a pull response is applied
+   * (its stream row carries the response's checkpoint), below the highest number the response delivered for the
+   * doc, whichever stream delivered it. Docs a raw write or a local loss touched are skipped.
+   */
+  checkN2(client: Client, s: Snapshot): void {
+    const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
+    const numberOf = (id: string) => {
+      const d = baseOf.has(id) ? baseOf.get(id) : s.table.get(id)
+      const n = (d as { _n?: unknown } | null | undefined)?._n
+      return typeof n === 'number' ? n : undefined
+    }
+    const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id)
+    const held = new Set([...s.table.keys(), ...baseOf.keys()])
+    // A row gone from the device ends its lifetime there: the doc may come back as one inserted again (S1).
+    for (const id of client.heldN.keys()) if (!held.has(id)) client.heldN.delete(id)
+    for (const id of held) {
+      const n = numberOf(id)
+      if (n === undefined || skip(id)) continue
+      const was = client.heldN.get(id)
+      if (was !== undefined && n < was) throw new Violation(`N2 ${client.name}: doc ${id} went back from _n ${was} to ${n} on the device`)
+      client.heldN.set(id, Math.max(was ?? n, n))
+    }
+    const checkpoints = new Map(s.streams.map((r) => [r.key, canon(r.checkpoint)]))
+    for (const d of this.deliveries) {
+      if (d.client !== client || checkpoints.get(d.key) !== d.checkpoint) continue
+      for (const [id, delivered] of d.docs) {
+        const n = numberOf(id)
+        if (n === undefined || skip(id) || n >= delivered) continue
+        throw new Violation(`N2 ${client.name}: doc ${id} is held at _n ${n} after a response delivered it at ${delivered} (stream ${d.key})`)
+      }
+    }
   }
 
   /**
@@ -1299,19 +2245,42 @@ class Simulation {
   }
 
   /**
+   * H: while a late write's repair is queued, the safe mark stays below the last fresh number the repair took in its
+   * last round before the hand-over: no reader passes a write that began after the landing before the repair lands.
+   * Not past the library's bound on attempts (HOLD_ATTEMPTS), nor once the process stalled (the reaper takes its
+   * numbers) or died, nor when that number was taken under a liveness already `lost()` at the hand-over. Checked
+   * after every step; the docs of a queued repair are what I3m skips (see there).
+   */
+  async checkHolds(): Promise<void> {
+    const active = this.repairs.filter((r) => r.checking)
+    if (active.length === 0) return
+    const record = await this.db!.collection<{ _id: string; seq: number; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' })
+    if (!record) return
+    const pending = (record.pending ?? []).map((p) => p.n)
+    const mark = pending.length > 0 ? Math.min(...pending) - 1 : record.seq
+    for (const r of active) {
+      if (mark >= r.h!) throw new Violation(`H a repair of ${r.ids.join(',')} is queued (attempts ${r.attempts}), but the safe mark ${mark} passed its number ${r.h}`)
+    }
+  }
+
+  /**
    * I3 on MongoDB, where a checkpoint is no counter: what I3 guards, checked on the data.
    * A clean stream with `acked` N (not reset since) holds every doc at least as new as the server had it at N's
    * finish: for each doc, its membership in the stream and its server-truth content (the `_base` copy, else the
    * table) match versions no older than the one current at that finish. Docs a raw write or a local loss touched
-   * are skipped.
+   * are skipped, and so are the docs of a queued repair for finishes between its landing and the repair done
+   * (or dropped): readers may already be past their number (H checks what the hold keeps instead).
    */
   checkI3m(client: Client, s: Snapshot): void {
     const baseOf = new Map(s.base.filter((b) => b.collection === 'notes').map((b) => [b.id, b.doc]))
-    const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id)
     for (const r of s.streams) {
       if (!r.acked || r.sweepPending || r.dirty || r.collection !== 'notes') continue
       const finish = this.finishes.find((f) => f.clientId === client.clientId && f.seq === r.acked)
       if (!finish) continue // I3 already failed
+      // A late doc under a queued repair: readers may already be past its number, and writers that held numbers
+      // below the repair's finish after it; it reaches them once the repair lands (H checks what the hold keeps).
+      const repairing = new Set(this.repairs.filter((q) => q.from <= finish.order && finish.order < q.to).flatMap((q) => q.ids))
+      const skip = (id: string) => this.rawIds.has(id) || client.lost.has(id) || repairing.has(id)
       const held = new Set(s.members.filter((m) => m.collection === 'notes' && m.scope === r.scope).map((m) => m.id))
       for (const [id, versions] of this.history) {
         if (skip(id)) continue
@@ -1380,24 +2349,39 @@ class Simulation {
     // A held finish lives a few steps at most: the claim must not outlive the journal's runTimeout.
     const stale = this.gated.find((g) => this.stepIndex - g.step > 20)
     if (stale) return this.openGate(stale)
+    // So does a handler parked at a gate: it holds the claim too.
+    const parkedHandler = this.parks.find((p) => p.task.kind === 'handler' && this.stepIndex - p.step > 20)
+    if (parkedHandler) return this.openPark(parkedHandler)
+    const handlerRuns = this.handlerTasks.size > 0
+    const crashable = this.procs.some((p) => p.crashable && !p.dead && this.parks.some((q) => q.task.proc === p))
+    // A stalled process's parked calls wait for it to resume.
+    const openable = this.parks.filter((p) => !p.task.proc?.stalled)
+    const stallable = this.procs.some((p) => p.crashable && !p.dead && !p.stalled && this.parks.some((q) => q.task.proc === p))
     const options: [number, () => Promise<void>][] = [
       [30, () => this.stepMutate()],
       [12, () => this.stepPull()],
-      [4, () => this.stepPush()],
+      [this.mongo ? this.profile.push : 4, () => this.stepPush()],
       [this.parked.length > 0 ? 34 : 0, () => this.stepRelease()],
-      [5, () => this.serverWrite()],
+      [this.mongo ? this.profile.serverWrites : 5, () => this.serverWrite()],
       [4, () => this.stepScopes()],
       [3, () => this.stepCloseOrOpen()],
       [2, () => this.stepCrash()],
       [3, () => this.stepClock()],
       [3, () => this.stepResync()],
-      // A jump past the journal's runTimeout would let a held claim lapse: not while a finish is held.
-      [this.mongo && this.gated.length === 0 ? 1 : 0, () => this.stepServerClock()],
+      // A jump past the journal's runTimeout would let a held claim lapse: not while a finish is held or a handler runs.
+      [this.mongo && this.gated.length === 0 && !handlerRuns ? 1 : 0, () => this.stepServerClock()],
       [this.gated.length > 0 ? 3 : 0, () => this.openGate(this.pick(this.gated))],
       [this.clients.some((c) => (c.last?.rejected.length ?? 0) > 0) ? 4 : 0, () => this.stepRejected()],
       // Worker mode only (a zero weight leaves the draws of one-thread seeds as they were).
       [this.workerMode ? 2 : 0, () => this.stepUnresponsive()],
       [this.workerMode ? 2 : 0, () => this.stepWorkerRestart()],
+      // MongoDB only: the gated writes.
+      [this.mongo && openable.length > 0 ? this.profile.openPark : 0, () => this.openPark(this.pick(openable))],
+      [this.mongo && crashable ? this.profile.crash : 0, () => this.stepProcCrash()],
+      [this.mongo ? this.profile.reaper : 0, () => this.stepReaper()],
+      // Zero weights (the default profile) leave the draws of the other steps as they were.
+      [this.mongo && stallable ? this.profile.stall : 0, () => this.stepStall()],
+      [this.mongo && this.procs.some((p) => p.stalled && !p.dead) ? this.profile.stall * 2 : 0, () => this.stepResume()],
     ]
     const total = options.reduce((a, [w]) => a + w, 0)
     let r = this.rand() * total
@@ -1742,11 +2726,15 @@ class Simulation {
     // drops ghosts in the reconciliation, which runs before the round it precedes claims its leases: that
     // rebase sees the stream rows as they were before the step.
     const name = this.clients[p.client].name
-    if (how === 'deliver') this.rebaseKinds.add(p.op === 'push' ? `${name}|meta` : `${name}|${p.op === 'digest' ? 'before' : 'live'}@${p.tab}`)
+    const rebase = how !== 'deliver' ? undefined : p.op === 'push' ? `${name}|meta` : `${name}|${p.op === 'digest' ? 'before' : 'live'}@${p.tab}`
     // MongoDB: 500 per call, so the lag window spans twenty; once quiet, every call moves the clock past it, so
     // the last writes reach every pull.
     this.serverClock.t += !this.mongo ? 10 : this.quiet ? LAG + 1 : 500
-    await p.transport.release(p.id, how)
+    // MongoDB: the call runs as a task until it ends or parks at a gate (a handler's write, a stream's read). A
+    // parked call's answer arrives, and is rebased with, in the step that lets it end (`openPark`).
+    const task = await this.runTask({ kind: 'call', label: `c${p.client} ${p.label}` }, () => p.transport.release(p.id, how))
+    if (rebase && (task.finished || !this.mongo)) this.rebaseKinds.add(rebase)
+    else if (rebase) task.rebase = rebase
     this.failNextHandler = false
   }
 
@@ -1854,6 +2842,64 @@ class Simulation {
     this.note(`${tab.label} resync${lost ? ` after losing ${lost} locally` : ''}`)
   }
 
+  /** MongoDB: a server process with writers parked inside it dies; a new one takes its place. */
+  async stepProcCrash(): Promise<void> {
+    await this.crashProc(this.pick(this.procs.filter((p) => p.crashable && !p.dead && this.parks.some((q) => q.task.proc === p))))
+  }
+
+  /**
+   * MongoDB: the processes' monotonic clock moves (up to the liveness window) and every live process beats and
+   * runs its reaper pass: the numbers of a process dead for longer than the window are removed.
+   */
+  async stepReaper(): Promise<void> {
+    const by = 1 + Math.floor(this.rand() * DEAD_AFTER)
+    this.note(`reaper clock +${by}`)
+    await this.reap(by)
+  }
+
+  /**
+   * MongoDB: a server process holding parked writers stalls (a long GC pause, a frozen VM): it stops beating while
+   * the clock of the others moves past the liveness window, and their reaper removes its numbers and its process
+   * record. Its writers stay parked, still holding their tickets, while other steps run (devices read past the
+   * reaped numbers) until `stepResume`.
+   */
+  async stepStall(): Promise<void> {
+    const proc = this.pick(this.procs.filter((p) => p.crashable && !p.dead && !p.stalled && this.parks.some((q) => q.task.proc === p)))
+    proc.stalled = true
+    const held = this.parks.filter((q) => q.task.proc === proc)
+    this.note(`process p${proc.id} stalls (${held.map((p) => `${p.task.label} at ${p.point}`).join(', ')})`)
+    this.count('stalled')
+    // Its numbers, a queued repair's hold included, are reaped: H no longer holds them (the documented limit).
+    for (const r of this.repairs) if (r.proc === proc) r.checking = false
+    await this.reap(DEAD_AFTER + 2 * HEARTBEAT)
+  }
+
+  /** MongoDB: a stalled process resumes. */
+  async stepResume(): Promise<void> {
+    await this.resumeProc(this.pick(this.procs.filter((p) => p.stalled && !p.dead)))
+  }
+
+  /**
+   * A stalled process resumes, in an order drawn from `resumeRand`: its heartbeat timer fires first and its beat
+   * lands, then each of its parked writers goes on; or its writers go on first (what they awaited returns before
+   * the timer fires) and the tick runs after them. Each writer runs to its end in this step, except at the repair
+   * beat of a late write (the `beat` gate parks even a steady writer): other steps may run between the late write
+   * and its repair.
+   */
+  async resumeProc(proc: Proc): Promise<void> {
+    proc.stalled = false
+    const tickFirst = this.resumeRand() < 0.5
+    this.note(`process p${proc.id} resumes${tickFirst ? '' : ', its writers before its heartbeat'}`)
+    this.count('resumed')
+    if (!tickFirst) this.count('resumedWritersFirst')
+    if (tickFirst) await proc.real.tick()
+    for (const p of this.parks.filter((q) => q.task.proc === proc)) {
+      p.task.steady = true
+      await this.openPark(p, 'resume')
+    }
+    if (!tickFirst) await proc.real.tick()
+  }
+
   /**
    * MongoDB only: the server clock jumps a month. Every checkpoint is now older than the removal log keeps
    * (`ttlDays - 1`), so the next pull of each stream is answered with `reset` and the stream loads again.
@@ -1908,6 +2954,12 @@ class Simulation {
       await settle()
       if (this.gated.length > 0) {
         await this.openGate(this.gated[0])
+        await settle()
+        await this.checkStep()
+        continue
+      }
+      if (this.parks.length > 0) {
+        await this.openPark(this.parks[0])
         await settle()
         await this.checkStep()
         continue
@@ -1986,7 +3038,6 @@ class Simulation {
         // A doc for A alone to hold.
         const doc: Note = { _id: this.freshId(), owner: client.owner, scope: this.pick(a.scopes.filter((x) => !b.scopes.includes(x))), title: this.serverTitle('ghost'), n: 0 }
         await this.serverPut(doc)
-        this.log.push({ kind: 'put', doc: structuredClone(doc) })
         this.note(`ghost probe: server put ${doc._id} ${client.owner}/${doc.scope}`)
       }
       await pulled(client, a)
@@ -2001,12 +3052,10 @@ class Simulation {
       await this.crash(a)
       const moved: Note = { ...docs.get(id)!, scope: this.pick(b.scopes.filter((x) => !a.scopes.includes(x))) }
       await this.serverPut(moved)
-      this.log.push({ kind: 'put', doc: structuredClone(moved) })
       this.note(`ghost probe: server move ${id} → ${moved.scope}`)
       await this.checkStep()
       await pulled(client, b)
       await this.serverRemove(id)
-      this.log.push({ kind: 'remove', id })
       this.note(`ghost probe: server remove ${id}`)
       await this.checkStep()
       await pulled(client, b)
@@ -2017,6 +3066,20 @@ class Simulation {
   async quiesce(): Promise<void> {
     this.quiet = true
     this.note('--- quiescence ---')
+    if (this.mongo) {
+      // Nothing parks from now on; the writes in flight end, and the numbers of the dead processes are reaped
+      // (a first pass sees their beats, a later one past the liveness window removes them).
+      this.gatesOn = false
+      for (const proc of this.procs) if (proc.stalled && !proc.dead) await this.resumeProc(proc)
+      await this.drive(Promise.resolve())
+      await this.checkStep()
+      for (let i = 0; i < 3; i++) await this.reap(DEAD_AFTER + 1)
+      if (this.procs.some((p) => p.dead && p.by !== undefined && !p.reaped)) throw new Violation('quiescence: a dead process keeps numbers in flight past the reaper')
+      // Progress: every write ended and every repair a live process kept was done on its ticks: nothing in flight.
+      const left = (await this.db!.collection<{ _id: string; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' }))?.pending ?? []
+      if (left.length > 0) throw new Violation(`quiescence: numbers ${left.map((p) => p.n).join(', ')} stay in flight after every write ended`)
+      await this.checkStep()
+    }
     await this.ghostProbe()
     // Crashed instances go for good: their online rows (no longer held by a live instance) can be cancelled.
     await this.drive(Promise.all(this.crashed.splice(0).map((sync) => sync.close().catch(() => {}))))
@@ -2136,8 +3199,14 @@ class Simulation {
       }
     }
     const ids = new Set([...model.keys(), ...server.keys()])
+    // The log replays effects, not numbers: only the server hands out `_n`, so content is compared without it.
+    const content = (d: Note | undefined) => {
+      if (!d) return null
+      const { _n: _, ...rest } = d as Note & { _n?: number }
+      return rest
+    }
     for (const id of [...ids].sort()) {
-      if (canon(model.get(id) ?? null) !== canon(server.get(id) ?? null)) {
+      if (canon(content(model.get(id))) !== canon(content(server.get(id)))) {
         throw new Violation(`Q5: doc ${id} on the server is ${canon(server.get(id) ?? null)}, the model says ${canon(model.get(id) ?? null)}`)
       }
     }
@@ -2146,6 +3215,13 @@ class Simulation {
 
   async dispose(): Promise<void> {
     Dexie.on('storagemutated').unsubscribe(this.onMutated)
+    // A run that failed may leave calls parked at gates: they fail, so their chains end before the database goes.
+    this.gatesOn = false
+    for (const p of this.parks.splice(0)) {
+      const ready = this.untilParked(p.task)
+      p.fail(new Crashed())
+      await ready
+    }
     const closing = [
       ...this.clients.flatMap((c) => c.tabs.map((t) => t.sync?.close().catch(() => {}))),
       ...this.crashed.map((sync) => sync.close().catch(() => {})),
@@ -2161,6 +3237,7 @@ class Simulation {
       await settle().catch(() => {})
       await Dexie.delete(client.name).catch(() => {})
     }
+    for (const proc of this.procs) if (!proc.dead) await proc.real.stop().catch(() => {})
     await this.backend.dispose()
   }
 }

@@ -75,7 +75,8 @@ describe('reconcileStream', () => {
     const before = await ids(ctx.db)
     at(1000)
     expect(await reconcileStream(ctx, key('s1'))).toBe('match')
-    expect(transport.digestCalls).toEqual([{ collection: 'notes', scope: 's1', want: 'total' }])
+    const [state] = await readStreams(ctx.db, [key('s1')])
+    expect(transport.digestCalls).toEqual([{ collection: 'notes', scope: 's1', want: 'total', token: state.checkpoint }])
     expect(await ids(ctx.db)).toEqual(before)
     expect((await readStreams(ctx.db, [key('s1')]))[0].lastDigestAt).toBe(T + 1000)
   })
@@ -234,6 +235,69 @@ describe('reconcileStream', () => {
     expect((await readStreams(ctx.db, [key('s1')]))[0].lastDigestAt).toBe(T + 5000)
     expect(warn).not.toHaveBeenCalled()
     warn.mockRestore()
+  })
+
+  it('reconcile finds a stale row with the right id', async () => {
+    const { notes, transport, seed, make } = setup()
+    seed('s1', 5)
+    const ctx = await make()
+    await runRound(ctx, [key('s1')])
+    const row = () => ctx.db.table('notes').get('s1-3') as Promise<Note & { _n: number }>
+    const old = (await row())._n
+    // A newer version on the server that no pull has delivered yet (the device holds an older number).
+    notes.put({ _id: 's1-3', owner: 'u1', scope: 's1', n: 33 })
+    expect(await reconcileStream(ctx, key('s1'))).toBe('suspect')
+    expect(transport.digestCalls.map((c) => c.want)).toEqual(['total', 'buckets', { ids: [bucketOf('s1-3')] }])
+    expect((await readStreams(ctx.db, [key('s1')]))[0].suspects).toEqual(['s1-3'])
+    // Nothing is dropped: the row is in the server's set.
+    expect(await ids(ctx.db)).toEqual(['s1-0', 's1-1', 's1-2', 's1-3', 's1-4'])
+
+    expect(await reconcileStream(ctx, key('s1'), 'immediate')).toBe('reset')
+    await runRound(ctx, [key('s1')])
+    const now = await row()
+    expect(now.n).toBe(33)
+    expect(now._n).toBeGreaterThan(old)
+    expect(await reconcileStream(ctx, key('s1'))).toBe('match')
+  })
+
+  it('a row newer than the server read is neither a suspect nor dropped', async () => {
+    const { transport, seed, make } = setup()
+    seed('s1', 3)
+    const ctx = await make()
+    await runRound(ctx, [key('s1')])
+    const stored = (await ctx.db.table('notes').get('s1-1')) as Note & { _n: number }
+    await ctx.db.table('notes').put({ ...stored, _n: stored._n + 100 })
+    expect(await reconcileStream(ctx, key('s1'))).toBe('swept')
+    expect(transport.digestCalls.map((c) => c.want)).toEqual(['total', 'buckets', { ids: [bucketOf('s1-1')] }])
+    const [state] = await readStreams(ctx.db, [key('s1')])
+    expect(state.suspects).toBeUndefined()
+    expect(state.checkpoint).not.toBeNull()
+    expect(await ids(ctx.db)).toEqual(['s1-0', 's1-1', 's1-2'])
+  })
+
+  it("the digest of a member hashes the server version's number, not a queued local edit's", async () => {
+    const { seed, make } = setup()
+    seed('s1', 3)
+    const ctx = await make()
+    await runRound(ctx, [key('s1')])
+    // A queued mutation edited the row locally: `_base` holds the server version.
+    const stored = (await ctx.db.table('notes').get('s1-1')) as Note & { _n: number }
+    await ctx.db.table('_base').put({ collection: 'notes', id: 's1-1', doc: stored })
+    await ctx.db.table('notes').put({ ...stored, _n: stored._n + 1, n: 99 })
+    expect(await reconcileStream(ctx, key('s1'))).toBe('match')
+  })
+
+  it('every digest request carries the stream checkpoint as its consistency token', async () => {
+    const { transport, seed, make } = setup()
+    seed('s1', 3)
+    const ctx = await make()
+    await runRound(ctx, [key('s1')])
+    await ctx.db.table('notes').delete('s1-1')
+    await reconcileStream(ctx, key('s1'))
+    const [state] = await readStreams(ctx.db, [key('s1')])
+    expect(state.checkpoint).not.toBeNull()
+    expect(transport.digestCalls.length).toBe(3)
+    for (const call of transport.digestCalls) expect(call.token).toEqual(state.checkpoint)
   })
 })
 

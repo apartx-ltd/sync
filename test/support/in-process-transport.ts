@@ -1,4 +1,6 @@
 import type { SyncServer } from '../../src/server/index'
+import { PROTOCOL } from '../../src/protocol'
+import type { Bare } from './server'
 import type {
   DigestRequest,
   DigestResponse,
@@ -7,7 +9,6 @@ import type {
   PushRequest,
   PushResponse,
   Signal,
-  Transport,
 } from '../../src/protocol'
 import { decode, encode } from '../../src/wire'
 
@@ -26,8 +27,11 @@ type Parked = { op: Op; id: number; settle(how: How): Promise<void> }
 export function inProcessTransport<Ctx>(
   server: SyncServer<Ctx>,
   ctx: Ctx,
-): Transport & {
-  push(req: PushRequest): Promise<PushResponse>
+): {
+  pull(req: Bare<PullRequest>): Promise<PullResponse>
+  push(req: Bare<PushRequest>): Promise<PushResponse>
+  digest(req: Bare<DigestRequest>): Promise<DigestResponse>
+  onSignal(cb: (signal?: Signal) => void): () => void
   signal(s?: Signal): void
   failAt(pullCallNumber: number): void
   /** While on, every pull and push fails with a network error. */
@@ -38,9 +42,9 @@ export function inProcessTransport<Ctx>(
   pending(): { op: Op; id: number }[]
   /** Settles a parked call as `how` says; resolves once the caller's promise is settled. */
   release(id: number, how: How): Promise<void>
-  calls: PullRequest[]
-  digestCalls: DigestRequest[]
-  pushCalls: PushRequest[]
+  calls: Bare<PullRequest>[]
+  digestCalls: Bare<DigestRequest>[]
+  pushCalls: Bare<PushRequest>[]
   /** Every pull, push and digest call in order. */
   sequence: Op[]
 } {
@@ -50,9 +54,9 @@ export function inProcessTransport<Ctx>(
   let holding = false
   let nextId = 1
   const parked: Parked[] = []
-  const calls: PullRequest[] = []
-  const digestCalls: DigestRequest[] = []
-  const pushCalls: PushRequest[] = []
+  const calls: Bare<PullRequest>[] = []
+  const digestCalls: Bare<DigestRequest>[] = []
+  const pushCalls: Bare<PushRequest>[] = []
   const sequence: Op[] = []
 
   /** Runs `run` now, or parks it while held. */
@@ -82,23 +86,23 @@ export function inProcessTransport<Ctx>(
     digestCalls,
     pushCalls,
     sequence,
-    async pull(req: PullRequest): Promise<PullResponse> {
+    async pull(req: Bare<PullRequest>): Promise<PullResponse> {
       calls.push(req)
       sequence.push('pull')
       const n = calls.length
       if (always || failing.delete(n)) throw new Error('network')
-      return gate('pull', async () => wire(await server.pull(ctx, wire(req))))
+      return gate('pull', async () => wire(await server.pull(ctx, wire({ v: PROTOCOL, ...req }))))
     },
-    async push(req: PushRequest): Promise<PushResponse> {
+    async push(req: Bare<PushRequest>): Promise<PushResponse> {
       pushCalls.push(req)
       sequence.push('push')
       if (always) throw new Error('network')
-      return gate('push', async () => wire(await server.push(ctx, wire(req))))
+      return gate('push', async () => wire(await server.push(ctx, wire({ v: PROTOCOL, ...req }))))
     },
-    async digest(req): Promise<DigestResponse> {
+    async digest(req: Bare<DigestRequest>): Promise<DigestResponse> {
       digestCalls.push(req)
       sequence.push('digest')
-      return gate('digest', async () => wire(await server.digest(ctx, wire(req))))
+      return gate('digest', async () => wire(await server.digest(ctx, wire({ v: PROTOCOL, ...req }))))
     },
     onSignal(cb) {
       listeners.add(cb)

@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ObjectId, type Document } from 'mongodb'
 import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { compareIds } from '../src/server-mongo/merge'
 import { tracked } from '../src/server-mongo/tracked'
-import { createSyncServer } from '../src/server/index'
+import { createSyncServer } from './support/server'
 import { createSync } from './support/create-sync'
 import { defineCollection } from '../src/define'
 import { mingoEngine } from '../src/engine-mingo'
@@ -19,7 +20,6 @@ type Note = { _id: string; owner: string; scope: string; n: number } & Record<st
 
 const freshDb = useMongo()
 const START = Date.UTC(2026, 0, 1)
-const LAG = 10_000
 const DAY = 86400_000
 
 const throwInvalidScope = (): never => {
@@ -40,6 +40,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     scope: scopeFilter,
     membershipFields: ['scope'],
     removals,
+    numbers: steppableNumbers(db),
     now: () => clock.now,
     ...over,
   })
@@ -50,8 +51,9 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
     if (await collection.findOne({ _id: _id as any })) return void (await w.updateOne({ _id: _id as any }, { $set: rest }))
     await w.insertOne(doc)
   }
+  // Every tracked write has finished when it returns: settling only moves the wall clock on.
   const settle = () => {
-    clock.now += LAG + 1
+    clock.now += 1000
   }
   return { db, clock, collection, removals, source, w, put, settle }
 }
@@ -82,31 +84,18 @@ const pull = (source: Awaited<ReturnType<typeof setup>>['source'], checkpoint: u
 
 describe('mongoSource', () => {
 
-  it('a doc updated inside the lag window is delivered immediately and once more on the next pull, then never again', async () => {
-    const { source, put, clock } = await setup()
+  it('a finished write is delivered once, then never again', async () => {
+    const { source, put } = await setup()
     await put(note('d1'))
-    clock.now += 1000
     const first = await pull(source, null)
     expect(live(first.changes)).toEqual(['d1'])
-    clock.now += LAG
     const second = await pull(source, first.checkpoint)
-    expect(live(second.changes)).toEqual(['d1'])
+    expect(second.changes).toEqual([])
+    expect((await pull(source, second.checkpoint)).changes).toEqual([])
+    await put(note('d1', 1))
     const third = await pull(source, second.checkpoint)
-    expect(third.changes).toEqual([])
-    clock.now += LAG
+    expect(live(third.changes)).toEqual(['d1'])
     expect((await pull(source, third.checkpoint)).changes).toEqual([])
-  })
-
-  it('a write committed late with an older updatedAt is not skipped', async () => {
-    const { source, put, settle, clock, collection } = await setup()
-    await put(note('d1'))
-    settle()
-    const first = await pull(source, null)
-    expect(live(first.changes)).toEqual(['d1'])
-    await collection.insertOne({ ...note('late'), updatedAt: new Date(clock.now - 1000) } as Document)
-    settle()
-    const next = await pull(source, first.checkpoint)
-    expect(live(next.changes)).toEqual(['late'])
   })
 
   it('resets when the access list changes, in both directions', async () => {
@@ -132,16 +121,16 @@ describe('mongoSource', () => {
       scope: scopeFilter,
       membershipFields: ['scope'],
       removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
+      numbers: steppableNumbers(db),
       now: () => clock.now,
     })
     await source.options.removals!.ensureIndexes()
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
     await tracked(source).insertOne(note('d1'))
-    clock.now += LAG + 1
     const first = await pull(source, null)
-    clock.now += 9 * DAY - LAG - 1
+    clock.now += 9 * DAY
     expect((await pull(source, first.checkpoint)).reset).toBeUndefined()
-    clock.now += LAG + 2
+    clock.now += 1
     expect((await pull(source, first.checkpoint)).reset).toBe(true)
   })
 
@@ -173,7 +162,7 @@ describe('mongoSource', () => {
     // the incremental phase starts at the snapshot's t0, after b's last write: b is not re-read
     expect(deleted(next.changes)).toEqual(['a'])
     expect(live(next.changes)).toEqual([])
-    const visible: string[] = []
+    const visible: unknown[] = []
     for await (const id of source.ids(ctx, { scope: 's1' })) visible.push(id)
     expect(visible).toEqual([])
   })
@@ -216,15 +205,31 @@ describe('mongoSource', () => {
     await inclusion.put({ ...note('a', 7), secret: 's' })
     inclusion.settle()
     const res = await pull(inclusion.source, null)
-    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 7 } }])
+    // `_n` reaches the device whatever the projection: rows apply by it and reconciliation compares it.
+    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 7, _n: expect.any(Number) } }])
     expect((await pull(inclusion.source, res.checkpoint)).changes).toEqual([])
 
     const exclusion = await setup({ fields: { secret: 0, updatedAt: 0 } })
     await exclusion.put({ ...note('a', 7), secret: 's' })
     exclusion.settle()
     const ex = await pull(exclusion.source, null)
-    expect(ex.changes).toEqual([{ id: 'a', doc: { _id: 'a', owner: 'u1', scope: 's1', n: 7 } }])
+    expect(ex.changes).toEqual([{ id: 'a', doc: { _id: 'a', owner: 'u1', scope: 's1', n: 7, _n: expect.any(Number) } }])
     expect((await pull(exclusion.source, ex.checkpoint)).changes).toEqual([])
+  })
+
+  it('a number kept in another field reaches the device as _n, and ids() lists it', async () => {
+    const { source, put, settle, collection } = await setup({ numberField: 'ver', fields: { ver: 0 } })
+    await put(note('a', 1))
+    await put(note('a', 2))
+    settle()
+    const stored = (await collection.findOne({ _id: 'a' as any }))!
+    expect(stored.ver).toBeTypeOf('number')
+    expect(stored._n).toBeUndefined()
+    const res = await pull(source, null)
+    expect(res.changes).toEqual([{ id: 'a', doc: { _id: 'a', owner: 'u1', scope: 's1', n: 2, updatedAt: expect.any(Date), _n: stored.ver } }])
+    const listed: unknown[] = []
+    for await (const item of source.ids({ user: 'u1' }, { scope: 's1' })) listed.push(item)
+    expect(listed).toEqual([{ id: 'a', n: stored.ver }])
   })
 
   it('calls access() once per request across several streams, again on the next request with the same ctx', async () => {
@@ -267,19 +272,29 @@ describe('mongoSource', () => {
     await put(note('a'))
     settle()
     const { checkpoint } = await pull(source, null)
-    const good = checkpoint as { t: number; id: string; r: { at: number; id: string }; a: string }
+    const good = checkpoint as { n: number; id: string | null; r: { n: number; id: string }; a: string; ts: number }
     const bad: unknown[] = [
       42,
       'x',
       [],
-      { ...good, t: 'x' },
-      { ...good, t: Infinity },
+      { ...good, n: 'x' },
+      { ...good, n: -1 },
+      { ...good, n: 1.5 },
+      { ...good, n: Infinity },
       { ...good, id: 1 },
       { ...good, a: null },
+      { ...good, ts: 'x' },
+      { ...good, ts: undefined },
+      { ...good, t: good.ts },
       { ...good, r: 5 },
-      { ...good, r: { at: NaN, id: good.r.id } },
-      { ...good, r: { at: good.r.at, id: 'zz' } },
-      { ...good, r: { at: good.r.at, id: 'FFFFFFFFFFFFFFFFFFFFFFFF' } },
+      { ...good, r: { n: NaN, id: good.r.id } },
+      { ...good, r: { at: good.ts, id: good.r.id } },
+      { ...good, r: { n: good.r.n, id: 'zz' } },
+      { ...good, r: { n: good.r.n, id: 'FFFFFFFFFFFFFFFFFFFFFFFF' } },
+      { ...good, v: { n: 'x', id: 'a' } },
+      { ...good, v: { n: 1, id: null } },
+      { ...good, vr: { n: 1, id: 'zz' } },
+      { ...good, c: { t: 'x', i: 1 } },
     ]
     const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
     for (const cp of bad) expect(await pull(source, cp)).toEqual(reset)
@@ -313,43 +328,52 @@ describe('mongoSource', () => {
 
   it('validates the access options at creation', () => {
     const collection = freshDb().collection('notes')
-    expect(() => mongoSource<Ctx, Note>({ collection })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, accessField: 'owner' })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, filter: { a: 1 }, accessVersion: () => 'v' })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, filter: () => ({}) })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: () => [], filter: () => ({}), accessVersion: () => 'v', removals: undefined })).not.toThrow()
-    expect(() => mongoSource<Ctx, Note>({ collection, filter: () => ({}), accessVersion: () => 'v', access: () => [] })).toThrow(Error)
+    const numbers = steppableNumbers(collection.db)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner' })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: { a: 1 }, accessVersion: () => 'v' })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}) })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [], filter: () => ({}), accessVersion: () => 'v', removals: undefined })).not.toThrow()
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', access: () => [] })).toThrow(Error)
   })
 
-  it('requiredIndexes() reflects accessField and updatedAt', () => {
+  it('requiredIndexes() reflects accessField and the number field, never updatedAt', () => {
     const collection = freshDb().collection('notes')
-    expect(mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: () => [] }).requiredIndexes()).toEqual([
-      { owner: 1, updatedAt: 1, _id: 1 },
+    const numbers = steppableNumbers(collection.db)
+    expect(mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [] }).requiredIndexes()).toEqual([
+      { owner: 1, _n: 1, _id: 1 },
       { owner: 1, _id: 1 },
     ])
     expect(
-      mongoSource<Ctx, Note>({ collection, filter: () => ({}), accessVersion: () => 'v', updatedAt: 'mtime' }).requiredIndexes(),
-    ).toEqual([{ mtime: 1, _id: 1 }])
-    const keyed = mongoSource<Ctx, Note>({ collection, filter: () => ({}), accessVersion: () => 'v', indexKeys: { team: 1, kind: 1 } })
-    expect(Object.entries(keyed.requiredIndexes()[0])).toEqual([['team', 1], ['kind', 1], ['updatedAt', 1], ['_id', 1]])
-    const both = mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: () => [], indexKeys: { team: 1 } })
-    expect(Object.entries(both.requiredIndexes()[0])).toEqual([['team', 1], ['owner', 1], ['updatedAt', 1], ['_id', 1]])
+      mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', updatedAt: 'mtime' }).requiredIndexes(),
+    ).toEqual([{ _n: 1, _id: 1 }])
+    expect(
+      mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', numberField: 'ver' }).requiredIndexes(),
+    ).toEqual([{ ver: 1, _id: 1 }])
+    const keyed = mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', indexKeys: { team: 1, kind: 1 } })
+    expect(Object.entries(keyed.requiredIndexes()[0])).toEqual([['team', 1], ['kind', 1], ['_n', 1], ['_id', 1]])
+    const both = mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [], indexKeys: { team: 1 } })
+    expect(Object.entries(both.requiredIndexes()[0])).toEqual([['team', 1], ['owner', 1], ['_n', 1], ['_id', 1]])
   })
 
   it('requiredIndexes() lists the snapshot index next to the incremental one', () => {
     const collection = freshDb().collection('notes')
-    const base = { collection, accessField: 'owner', access: () => [] }
+    const numbers = steppableNumbers(collection.db)
+    const base = { collection, numbers, accessField: 'owner', access: () => [] }
     const dayed = mongoSource<Ctx, Note>({ ...base, snapshotIndex: { day: 1, kind: 1 } }).requiredIndexes()
     expect(dayed.map((ix) => Object.entries(ix))).toEqual([
-      [['owner', 1], ['updatedAt', 1], ['_id', 1]],
+      [['owner', 1], ['_n', 1], ['_id', 1]],
       [['owner', 1], ['day', 1], ['kind', 1], ['_id', 1]],
     ])
   })
 
-  it('rejects a snapshotIndex naming the updatedAt or removedAt field', () => {
+  it('rejects a snapshotIndex naming the updatedAt, number or removedAt field', () => {
     const collection = freshDb().collection('notes')
-    const base = { collection, accessField: 'owner', access: () => [] }
+    const numbers = steppableNumbers(collection.db)
+    const base = { collection, numbers, accessField: 'owner', access: () => [] }
     expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { updatedAt: 1 } })).toThrow(/snapshotIndex/)
+    expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { _n: 1 } })).toThrow(/snapshotIndex/)
+    expect(() => mongoSource<Ctx, Note>({ ...base, numberField: 'ver', snapshotIndex: { ver: 1 } })).toThrow(/snapshotIndex/)
     expect(() => mongoSource<Ctx, Note>({ ...base, updatedAt: 'mtime', snapshotIndex: { mtime: 1 } })).toThrow(/snapshotIndex/)
     expect(() => mongoSource<Ctx, Note>({ ...base, updatedAt: 'mtime', snapshotIndex: { updatedAt: 1 } })).not.toThrow()
     expect(() => mongoSource<Ctx, Note>({ ...base, removedAt: 'gone', snapshotIndex: { gone: 1 } })).toThrow(/snapshotIndex/)
@@ -357,19 +381,20 @@ describe('mongoSource', () => {
 
   it('validates snapshotIndex at creation', () => {
     const collection = freshDb().collection('notes')
-    const base = { collection, accessField: 'owner', access: () => [] }
+    const numbers = steppableNumbers(collection.db)
+    const base = { collection, numbers, accessField: 'owner', access: () => [] }
     for (const snapshotIndex of [{ day: -1 }, { day: '1' }, { day: true }, { _id: 1 }, { owner: 1 }, { 'a.b': 1 }, { $x: 1 }, [1]]) {
       expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: snapshotIndex as Document })).toThrow(/snapshotIndex/)
     }
-    expect(() => mongoSource<Ctx, Note>({ collection, filter: () => ({}), accessVersion: () => 'v', snapshotIndex: { day: 1 } })).toThrow(
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', snapshotIndex: { day: 1 } })).toThrow(
       /snapshotIndex/,
     )
     expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { day: 1, kind: 1 } })).not.toThrow()
   })
 
   it('more removal events than one read keeps hasMore true until drained', async () => {
-    const { source, put, settle, w } = await setup()
-    for (let i = 0; i < 1001; i++) await put(note(`d${String(i).padStart(4, '0')}`))
+    const { source, settle, w } = await setup()
+    await w.insertMany(Array.from({ length: 1001 }, (_, i) => note(`d${String(i).padStart(4, '0')}`)))
     settle()
     let res: StreamResponse = await pull(source, null, 's1', ctx, 2000)
     expect(res.changes).toHaveLength(1001)
@@ -381,13 +406,30 @@ describe('mongoSource', () => {
     res = await pull(source, res.checkpoint, 's1', ctx, 2000)
     expect(deleted(res.changes)).toEqual(['d1000'])
     expect(res.hasMore).toBe(false)
-  })
+  }, 30_000)
+
+  it('a removal log read cut by the limit keeps the age of the checkpoint: the unread events may expire', async () => {
+    const { source, w, clock } = await setup()
+    await w.insertMany(Array.from({ length: 1001 }, (_, i) => note(`d${String(i).padStart(4, '0')}`)))
+    let res: StreamResponse = await pull(source, null, 's1', ctx, 2000)
+    res = await pull(source, res.checkpoint, 's1', ctx, 2000)
+    expect(res.hasMore).toBe(false)
+    const read = (res.checkpoint as { ts: number }).ts
+    await w.deleteMany({ owner: 'u1' })
+    clock.now += 20 * DAY
+    const cut = await pull(source, res.checkpoint, 's1', ctx, 2000)
+    expect(deleted(cut.changes)).toHaveLength(1000)
+    expect(cut.hasMore).toBe(true)
+    expect((cut.checkpoint as { ts: number }).ts).toBe(read)
+    clock.now = read + 29 * DAY + 1
+    expect((await pull(source, cut.checkpoint, 's1', ctx, 2000)).reset).toBe(true)
+  }, 30_000)
 
   it('the incremental query walks the index in order: no blocking SORT stage', async () => {
     const { source, collection } = await setup()
     for (const ix of source.requiredIndexes()) await collection.createIndex(ix)
     const docs = ['u1', 'u2', 'u3'].flatMap((owner) =>
-      Array.from({ length: 50 }, (_, i) => ({ ...note(`${owner}-${i}`, i, i % 2 ? 's1' : 's2', owner), updatedAt: new Date(START + i) })),
+      Array.from({ length: 50 }, (_, i) => ({ ...note(`${owner}-${i}`, i, i % 2 ? 's1' : 's2', owner), _n: i + 1 })),
     )
     await collection.insertMany(docs as Document[])
     const cursors: any[] = []
@@ -401,13 +443,15 @@ describe('mongoSource', () => {
         }
       },
     })
-    const s2 = mongoSource<Ctx, Note>({ collection: spy, accessField: 'owner', access: (c) => c.groups!, scope: scopeFilter, now: () => START + 100 * LAG })
+    const s2 = mongoSource<Ctx, Note>({ collection: spy, numbers: steppableNumbers(spy.db), accessField: 'owner', access: (c) => c.groups!, scope: scopeFilter, now: () => START })
     const c3 = { user: 'u1', groups: ['u1', 'u2', 'u3'] }
     // Drain the snapshot phase, then pull incrementally from a position inside the data.
     let cp: unknown = null
     while (!(cp && typeof cp === 'object' && 'id' in cp)) cp = (await s2.pull(c3, { scope: 's1', checkpoint: cp, limit: 10 })).checkpoint
     // The planner's choice depends on the limit: the old `$or` form sorted in memory at limit 501, not at 5.
-    await s2.pull(c3, { scope: 's1', checkpoint: { ...(cp as object), t: START + 3, id: 'u1-3' }, limit: 500 })
+    const res = await s2.pull(c3, { scope: 's1', checkpoint: { ...(cp as object), n: 4, id: 'u1-3' }, limit: 500 })
+    // s1 holds the odd i; from number 4 on, the doc at the cursor (u1-3) skipped: 3 * 24 - 1
+    expect(res.changes).toHaveLength(71)
     // explain exactly what the source ran: filter, hint, sort and limit
     const plan = (await cursors.at(-1).clone().explain()) as Document
     const stages: string[] = []
@@ -423,48 +467,35 @@ describe('mongoSource', () => {
     expect(stages).not.toContain('SORT')
   })
 
-  it('never moves the durable checkpoint past the horizon; a full page inside the lag window pages on past it', async () => {
-    const { source, put, clock, collection } = await setup()
+  it('a full page above the safe mark pages on from the volatile keyset; the page that ends the stream drops it', async () => {
+    const { source, put } = await setup()
+    // A write in flight from before the snapshot: the incremental phase re-reads every doc above it.
+    const held = await source.options.numbers.take('notes')
     await put(note('a'))
     await put(note('b'))
     await put(note('c'))
-    const stampedAt = clock.now
-    clock.now += 1000
     const snap1 = await pull(source, null, 's1', ctx, 2)
     const snap2 = await pull(source, snap1.checkpoint, 's1', ctx, 2)
     expect([...ids(snap1.changes), ...ids(snap2.changes)]).toEqual(['a', 'b', 'c'])
-    expect(snap2.hasMore).toBe(true)
-    // the incremental phase starts at t0 = now - lag, before the writes: it re-reads them inside the lag window
+    expect(snap2.checkpoint).toMatchObject({ n: held - 1, id: null })
     const first = await pull(source, snap2.checkpoint, 's1', ctx, 2)
     expect(ids(first.changes)).toEqual(['a', 'b'])
     expect(first.hasMore).toBe(true)
-    expect(first.checkpoint).toMatchObject({ t: clock.now - LAG, v: { t: stampedAt, id: 'b' } })
-    // The page that ends the stream returns the durable position only.
+    expect(first.checkpoint).toMatchObject({ n: held - 1, id: null, v: { n: held + 2, id: 'b' } })
     const second = await pull(source, first.checkpoint, 's1', ctx, 2)
     expect(ids(second.changes)).toEqual(['c'])
     expect(second.hasMore).toBe(false)
-    expect(second.checkpoint).toMatchObject({ t: clock.now - LAG })
+    expect(second.checkpoint).toMatchObject({ n: held - 1, id: null })
     expect(second.checkpoint).not.toHaveProperty('v')
     expect(second.checkpoint).not.toHaveProperty('vr')
-    await collection.insertOne({ ...note('late'), updatedAt: new Date(stampedAt - 500) } as Document)
-    clock.now += LAG
-    const seen: string[] = []
-    let cp = second.checkpoint
-    for (let i = 0; i < 5; i++) {
-      const res = await pull(source, cp, 's1', ctx, 2)
-      seen.push(...live(res.changes))
-      cp = res.checkpoint
-      if (!res.hasMore) break
-    }
-    expect(seen.sort()).toEqual(['a', 'b', 'c', 'late'])
   })
 
   it('caps the ack of pages read from the volatile keyset at the ack read before the page that set it', async () => {
-    const { source, put, clock } = await setup()
+    const { source, put } = await setup()
+    await source.options.numbers.take('notes') // in flight: every write below is above the safe mark
     await put(note('a'))
     await put(note('b'))
     await put(note('c'))
-    clock.now += 1000
     let cp: unknown = null
     for (let i = 0; i < 5; i++) {
       const res = await source.pull(ctx, { scope: 's1', checkpoint: cp, limit: 2, ackedThrough: 1 })
@@ -486,21 +517,20 @@ describe('mongoSource', () => {
     expect(forged.reset).toBe(true)
   })
 
-  it('throws a plain Error naming the doc when updatedAt is not a Date; ids() is unaffected', async () => {
-    const { source, collection } = await setup()
-    await collection.insertOne({ ...note('old'), updatedAt: '2020-01-01' } as Document)
-    const err = await pull(source, null).catch((e: unknown) => e)
-    expect(err).toBeInstanceOf(Error)
-    expect(err).not.toBeInstanceOf(SyncError)
-    expect((err as Error).message).toMatch(/notes\/old: updatedAt must be a Date/)
-    const visible: string[] = []
-    for await (const id of source.ids(ctx, { scope: 's1' })) visible.push(id)
-    expect(visible).toEqual(['old'])
+  it('updatedAt orders nothing: a doc whose updatedAt is not a Date is delivered by the load and by its next write', async () => {
+    const { source, collection, w } = await setup()
+    await collection.insertOne({ ...note('old'), updatedAt: '2020-01-01', _n: 0 } as Document)
+    const first = await pull(source, null)
+    expect(live(first.changes)).toEqual(['old'])
+    await w.updateOne({ _id: 'old' as any }, { $set: { n: 2 } })
+    await collection.updateOne({ _id: 'old' as any }, { $set: { updatedAt: 'never' } })
+    const next = await pull(source, first.checkpoint)
+    expect(next.changes).toEqual([{ id: 'old', doc: expect.objectContaining({ n: 2, updatedAt: 'never' }) }])
   })
 
   it('throws a plain Error for a non-string _id', async () => {
     const { source, collection } = await setup()
-    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START) })
+    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START), _n: 0 })
     const err = await pull(source, null).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(Error)
     expect(err).not.toBeInstanceOf(SyncError)
@@ -517,20 +547,24 @@ describe('mongoSource', () => {
 
   it('rejects fields with operators or non-number values at creation', () => {
     const collection = freshDb().collection('notes')
-    const base = { collection, accessField: 'owner', access: () => [] }
+    const numbers = steppableNumbers(collection.db)
+    const base = { collection, numbers, accessField: 'owner', access: () => [] }
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { tags: { $slice: 2 } } })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { list: { $elemMatch: { a: 1 } } } })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { n: true } })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { n: 1 } })).not.toThrow()
   })
 
-  it('resets on checkpoint times outside the Date range', async () => {
+  it('resets on checkpoint times outside the Date range and numbers that are not safe integers', async () => {
     const { source, put, settle } = await setup()
     await put(note('a'))
     settle()
-    const good = (await pull(source, null)).checkpoint as { t: number; r: { at: number; id: string } }
-    expect((await pull(source, { ...good, t: 8.64e15 + 1 })).reset).toBe(true)
-    expect((await pull(source, { ...good, r: { ...good.r, at: -8.64e15 - 1 } })).reset).toBe(true)
+    const good = (await pull(source, null)).checkpoint as { ts: number; r: { n: number; id: string } }
+    expect((await pull(source, { ...good, ts: 8.64e15 + 1 })).reset).toBe(true)
+    expect((await pull(source, { ...good, ts: -8.64e15 - 1 })).reset).toBe(true)
+    expect((await pull(source, { ...good, n: 2 ** 53 })).reset).toBe(true)
+    expect((await pull(source, { ...good, r: { ...good.r, n: 2 ** 53 } })).reset).toBe(true)
+    expect((await pull(source, good)).reset).toBeUndefined()
   })
 
   it('filter mode advances the removal position, so an active client is never reset by age', async () => {
@@ -545,11 +579,11 @@ describe('mongoSource', () => {
     settle()
     let res = await pull(source, null)
     for (let i = 0; i < 3; i++) {
-      const before = (res.checkpoint as { r: { at: number } }).r.at
+      const before = (res.checkpoint as { ts: number }).ts
       clock.now += 20 * DAY
       res = await pull(source, res.checkpoint)
       expect(res.reset).toBeUndefined()
-      expect((res.checkpoint as { r: { at: number } }).r.at).toBeGreaterThan(before)
+      expect((res.checkpoint as { ts: number }).ts).toBeGreaterThan(before)
     }
   })
 
@@ -558,7 +592,7 @@ describe('mongoSource', () => {
     await put(note('a', 3))
     settle()
     const first = await pull(source, null)
-    expect(first.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 3 } }])
+    expect(first.changes).toEqual([{ id: 'a', doc: { _id: 'a', n: 3, _n: expect.any(Number) } }])
     await w.updateOne({ _id: 'a' as any }, { $set: { removedAt: new Date() } })
     settle()
     expect((await pull(source, first.checkpoint)).changes).toEqual([{ id: 'a', deleted: true }])
@@ -619,6 +653,7 @@ describe('mongoSource snapshot phase', () => {
     const m = explained(collection)
     const source = mongoSource<Ctx, Note>({
       collection: m.proxy,
+      numbers: steppableNumbers(db),
       accessField: 'owner',
       access: (c) => c.groups ?? [c.user],
       scope: (s) => (s === 'jan' ? JAN : throwInvalidScope()),
@@ -626,7 +661,7 @@ describe('mongoSource snapshot phase', () => {
       ...over,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
-    if (docs.length > 0) await collection.insertMany(docs.map((d) => ({ updatedAt: new Date(START), ...d })))
+    if (docs.length > 0) await collection.insertMany(docs.map((d) => ({ updatedAt: new Date(START), _n: 0, ...d })))
     return { source, m, collection }
   }
 
@@ -849,8 +884,9 @@ describe('mongoSource snapshot phase', () => {
 
   it('fails clearly when the snapshot index does not exist', async () => {
     const collection = freshDb().collection('notes')
-    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START) } as Document)
-    const source = mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: (c) => [c.user], snapshotIndex: { n: 1 } })
+    const numbers = steppableNumbers(collection.db)
+    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START), _n: 0 } as Document)
+    const source = mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: (c) => [c.user], snapshotIndex: { n: 1 } })
     await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/requiredIndexes/)
   })
 
@@ -965,12 +1001,14 @@ describe('mongoSource snapshot phase', () => {
     expect(incremental).toEqual([{ id: 'c', doc: expect.objectContaining({ n: 9 }) }])
   })
 
-  describe('a long access list in the incremental phase', () => {
+  // 300 tracked writes each take about 3 s alone: past the default 5 s under the load of the whole suite.
+  describe('a long access list in the incremental phase', { timeout: 30_000 }, () => {
     const owners = Array.from({ length: 450 }, (_, i) => `o${pad(i)}`)
 
     /**
      * 450 owners with 4 docs each, ids spread across owners; then 300 docs of 300 owners are edited through
-     * `tracked()` in an order that interleaves the chunks of the access list, three edits per millisecond.
+     * `tracked()` in an order that interleaves the chunks of the access list, three edits at once. A number
+     * taken first stays in flight, so the edits are all above the safe mark and the incremental phase reads them.
      */
     async function edited() {
       const clock = { now: START + DAY }
@@ -978,11 +1016,12 @@ describe('mongoSource snapshot phase', () => {
         [0, 1, 2, 3].map((k) => ({ _id: `n${pad(((o * 4 + k) * 7919) % 1800)}`, owner, n: 0 })),
       )
       const s = await seeded(docs, { now: () => clock.now })
+      await s.source.options.numbers.take('notes')
       const w = tracked(s.source)
-      for (let i = 0; i < 300; i++) {
-        const o = (i * 101) % 300
-        if (i % 3 === 0) clock.now += 1
-        await w.updateOne({ _id: docs[o * 4]._id as any }, { $set: { n: i + 1 } })
+      // Three edits per clock tick, of three different docs, written at once.
+      for (let i = 0; i < 300; i += 3) {
+        clock.now += 1
+        await Promise.all([i, i + 1, i + 2].map((j) => w.updateOne({ _id: docs[((j * 101) % 300) * 4]._id as any }, { $set: { n: j + 1 } })))
       }
       return { ...s, clock, docs }
     }
@@ -1003,8 +1042,8 @@ describe('mongoSource snapshot phase', () => {
     const sorted = async (s: Awaited<ReturnType<typeof edited>>, groups: string[], cp: unknown) =>
       (
         await s.collection
-          .find({ owner: { $in: groups }, updatedAt: { $gte: new Date((cp as { t: number }).t) } })
-          .sort({ updatedAt: 1, _id: 1 })
+          .find({ owner: { $in: groups }, _n: { $gt: (cp as { n: number }).n } })
+          .sort({ _n: 1, _id: 1 })
           .toArray()
       ).map((d) => String(d._id))
 
@@ -1043,21 +1082,21 @@ describe('mongoSource snapshot phase', () => {
       expect(plain.flatMap((p) => p.ids)).toEqual(await sorted(s, list, cp))
     })
 
-    it('ids of one millisecond in two chunks merge in MongoDB order (UTF-8 bytes), not JavaScript order', async () => {
+    it('ids of one number in two chunks merge in MongoDB order (UTF-8 bytes), not JavaScript order', async () => {
       // JavaScript puts U+1F600 (surrogates D83D DE00) before U+E000; UTF-8 puts U+E000 (EE..) before it (F0..)
       expect('\u{1F600}' < '').toBe(true)
-      const clock = { now: START + DAY }
-      const s = await seeded([], { now: () => clock.now })
+      const s = await seeded([])
       const groups = owners.slice(0, 101)
       const { cp } = await load(s, { user: 'x', groups }, null, 10)
-      const at = new Date(clock.now - LAG + 1)
-      // one owner in each chunk of the access list
+      // One write of two docs, one owner in each chunk of the access list.
+      const numbers = s.source.options.numbers
+      const number = await numbers.take('notes')
       await s.collection.insertMany([
-        { _id: '\u{1F600}', owner: groups[0], n: 0, updatedAt: at },
-        { _id: '', owner: groups[100], n: 0, updatedAt: at },
+        { _id: '\u{1F600}', owner: groups[0], n: 0, _n: number },
+        { _id: '', owner: groups[100], n: 0, _n: number },
       ] as any[])
-      clock.now += 2 * LAG
-      const mongoOrder = (await s.collection.find({}).sort({ updatedAt: 1, _id: 1 }).toArray()).map((d) => String(d._id))
+      await numbers.release('notes', number)
+      const mongoOrder = (await s.collection.find({}).sort({ _n: 1, _id: 1 }).toArray()).map((d) => String(d._id))
       expect(mongoOrder).toEqual(['', '\u{1F600}'])
       const seen: string[] = []
       let checkpoint: unknown = cp
@@ -1135,7 +1174,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
   it('a static filter reading a field outside membershipFields fails at creation, naming the field', () => {
     const db = freshDb()
     const removals = mongoRemovals(db)
-    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'], membershipFields: ['day'] }
+    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'], membershipFields: ['day'] }
     expect(() => mongoSource<Ctx, Note>({ ...base, removals, filter: { kind: 'public' } })).toThrow(
       'notes: scope or filter reads kind, add it to membershipFields',
     )
@@ -1145,9 +1184,9 @@ describe('mongoSource removal log narrowed to the scope', () => {
 
   it('a pull without the required indexes fails, pointing at requiredIndexes() and keeping the server error', async () => {
     const db = freshDb()
-    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] })
+    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'] })
     // on a collection that does not exist yet any hint passes
-    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START) } as any)
+    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START), _n: 0 } as any)
     const err = await source.pull(ctx, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
     expect((err as Error).message).toMatch(/^notes: index .* is missing, create requiredIndexes\(\)$/)
     expect((err as Error).cause).toMatchObject({ name: 'MongoServerError', code: 2 })
@@ -1155,7 +1194,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
 
   it('a dotted membershipFields entry fails at creation, naming it', () => {
     const db = freshDb()
-    const base = { collection: db.collection('notes'), accessField: 'owner', access: () => ['u1'] }
+    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'] }
     expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place.city'] })).toThrow(
       'mongoSource: membershipFields entry place.city must be a top-level field',
     )
@@ -1171,9 +1210,11 @@ describe('mongoSource removal log narrowed to the scope', () => {
   })
 
   it('an event of the old format, without fields, reaches every scope', async () => {
-    const got = await twoMonths(async ({ db, clock }) => {
+    const got = await twoMonths(async ({ db, clock, source }) => {
+      const n = await source.options.numbers.take('notes')
+      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', n, at: new Date(clock.now) })
       await db.collection('notes').deleteOne({ _id: 'm' as any })
-      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', at: new Date(clock.now) })
+      await source.options.numbers.release('notes', n)
     })
     expect(got.mar).toEqual([{ id: 'm', deleted: true }])
     expect(got.dec).toEqual([{ id: 'm', deleted: true }])

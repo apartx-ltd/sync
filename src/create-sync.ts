@@ -44,6 +44,11 @@ export interface SyncOptions<C extends Record<string, CollectionDef<any>>, M ext
   now?(): number
   /** Default true. */
   autoStart?: boolean
+  /**
+   * The app's own version, sent with every request; the server's `minApp` may refuse it with `upgrade_required`
+   * (then `status.upgrade` turns true and syncing stops until the page reloads).
+   */
+  app?: string
   /** Mutations by the key `mutate` calls them with; they need a transport with `push`. */
   mutations?: M
   /** Server errors a queued mutation may get before it is rejected as `server_error`. Default 5. */
@@ -188,6 +193,7 @@ export function createSync<C extends Record<string, CollectionDef<any>>, M exten
     pushAttempts,
     autoStart: options.autoStart !== false,
   }
+  if (options.app !== undefined) config.app = options.app
   const events: CoreEvents = {
     status: (patch) => status.set(patch),
     stale() {

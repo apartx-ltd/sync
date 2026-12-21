@@ -1,5 +1,5 @@
 allow-deny@2.1.2
-apartx:sync@0.8.0
+apartx:sync@0.9.0
 autoupdate@2.0.2
 babel-compiler@7.15.2
 babel-runtime@1.5.2

@@ -47,13 +47,14 @@ function cloned(core: Core): Core {
   return out as unknown as Core
 }
 
-function setup() {
+function setup(serverOptions: { minApp?(app: string | undefined): boolean } = {}) {
   const source = memorySource<Ctx, Note>({ visible: (ctx, scope, doc) => doc.owner === ctx.user && doc.scope === scope })
   const server = createSyncServer<Ctx>({
     identify: (ctx) => ctx.user,
     sources: { notes: source },
     journal: memoryJournal(),
     onError: () => {},
+    ...serverOptions,
     mutations: {
       async 'notes/insert'(_ctx, args) {
         source.put((args as { doc: Note }).doc)
@@ -84,8 +85,8 @@ function setup() {
     pushAttempts: 5,
     autoStart: false,
   } satisfies CoreConfig)
-  const make = () => {
-    const core = createCore(config, { transport, applier: localApplier(byName, defs, mingoEngine()), now: Date.now }, events)
+  const make = (app?: string) => {
+    const core = createCore(app === undefined ? config : { ...config, app }, { transport, applier: localApplier(byName, defs, mingoEngine()), now: Date.now }, events)
     return { core, api: cloned(core), db: () => coreDatabase(core)! }
   }
   return { source, transport, patches, make }
@@ -99,6 +100,49 @@ afterEach(async () => {
 })
 
 describe('createCore', () => {
+  it('the client stops rounds and pushes, keeps the outbox, reports status upgrade', async () => {
+    const { make, patches, transport } = setup({ minApp: (app) => app === '2.0.0' })
+    const { core, api, db } = make('1.0.0')
+    open.push(core)
+    await api.ready()
+    const doc = (n: number) => ({ _id: `n${n}`, owner: 'u1', scope: 's1', title: `t${n}` })
+    await api.mutate('notes/insert', { doc: doc(1) })
+    await expect(api.pull()).rejects.toMatchObject({ code: 'upgrade_required' })
+    expect(patches.at(-1)).toMatchObject({ syncing: false, upgrade: true, error: { code: 'upgrade_required' } })
+    // Only the first push went out: no row was counted a failed attempt or rejected, and no round was run.
+    expect(transport.sequence).toEqual(['push'])
+    expect(transport.pushCalls[0]).toMatchObject({ v: 2, app: '1.0.0' })
+
+    await expect(api.pull()).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(api.push()).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(api.mutateOnline('notes/pay', { amount: 1 })).rejects.toMatchObject({ code: 'upgrade_required' })
+    // Writing goes on into the queue; the scheduler stays stopped even when told to start or to run.
+    await api.mutate('notes/insert', { doc: doc(2) })
+    api.start()
+    api.kick(true)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(transport.sequence).toEqual(['push'])
+    const rows = await (await db()).table('_outbox').toArray()
+    expect(rows.map((r) => [r.seq, r.name, r.sent, r.attempts])).toEqual([
+      [1, 'notes/insert', undefined, undefined],
+      [2, 'notes/insert', undefined, undefined],
+    ])
+    expect(await (await db()).table('_rejected').count()).toBe(0)
+  })
+
+  it('a pull the server turns away stops the rounds and says so in the status', async () => {
+    const { make, patches, transport } = setup({ minApp: () => false })
+    const { core, api } = make()
+    open.push(core)
+    await api.ready()
+    await api.setScopes('notes', ['s1'])
+    await expect(api.pull()).rejects.toMatchObject({ code: 'upgrade_required' })
+    expect(patches.some((p) => p.upgrade === true)).toBe(true)
+    expect(transport.sequence).toEqual(['pull'])
+    await expect(api.pull()).rejects.toMatchObject({ code: 'upgrade_required' })
+    expect(transport.sequence).toEqual(['pull'])
+  })
+
   it('mutate queues the mutation, applies it locally and answers with seq and applied', async () => {
     const { make } = setup()
     const { core, api, db } = make()

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mongoSyncServer, type MongoSyncServerOptions } from '../src/server-mongo/mongo-sync-server'
-import { SyncRejected, type PullRequest, type PushRequest } from '../src/protocol'
+import { PROTOCOL, SyncRejected, type PullRequest, type PushRequest } from '../src/protocol'
 import { encode, decode } from '../src/wire'
 import { useMongo } from './support/mongo'
 
@@ -12,11 +12,17 @@ const notesDef = { name: 'notes', scope: true }
 const ctx: Ctx = { userId: 'u1', projects: ['p1', 'p2'] }
 
 let seq = 0
-const push = (name: string, args: unknown): PushRequest => ({ clientId: 'c1', seq: ++seq, name, args })
+const push = (name: string, args: unknown): PushRequest => ({ v: PROTOCOL, clientId: 'c1', seq: ++seq, name, args })
 const pullOf = (scope: string, checkpoint: unknown = null): PullRequest => ({
+  v: PROTOCOL,
   clientId: 'c1',
   limit: 100,
   streams: [{ collection: 'notes', scope, checkpoint }],
+})
+
+const running: { stop(): Promise<void> }[] = []
+afterEach(async () => {
+  await Promise.all(running.splice(0).map((s) => s.stop()))
 })
 
 function setup(over: Partial<MongoSyncServerOptions<Ctx>> = {}) {
@@ -31,12 +37,20 @@ function setup(over: Partial<MongoSyncServerOptions<Ctx>> = {}) {
     now: () => clock.now,
     ...over,
   })
+  running.push(sync)
   return { db, clock, signals, sync }
 }
 
 const accessRules = { access: { field: 'projectId', values: (c: Ctx) => c.projects }, scope: 'projectId' } as const
 
 describe('mongoSyncServer', () => {
+  it('minApp false is answered upgrade_required through the facade', async () => {
+    const { sync } = setup({ minApp: (app) => app === 'new' })
+    sync.publish<Note>(notesDef, accessRules)
+    await expect(sync.pull(ctx, { ...pullOf('p1'), app: 'old' })).rejects.toMatchObject({ code: 'upgrade_required' })
+    await expect(sync.pull(ctx, { ...pullOf('p1'), app: 'new' })).resolves.toBeDefined()
+  })
+
   it('a write through the published object reaches a pull', async () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, accessRules)
@@ -118,9 +132,67 @@ describe('mongoSyncServer', () => {
     const keys = async (name: string) => (await db.collection(name).indexes()).map((i) => i.key)
     expect(await keys('notes')).toEqual(expect.arrayContaining(Notes.source.requiredIndexes()))
     expect(await keys('sync-removals')).toEqual(
-      expect.arrayContaining([{ collection: 1, access: 1, at: 1, _id: 1 }, { at: 1 }]),
+      expect.arrayContaining([{ collection: 1, access: 1, n: 1, _id: 1 }, { at: 1 }]),
     )
     expect(await keys('sync-journal')).toEqual(expect.arrayContaining([{ seenAt: 1 }]))
+    expect(await keys('sync-numbers')).toEqual(expect.arrayContaining([{ 'pending.by': 1 }]))
+    expect((await db.listCollections({ name: 'sync-processes' }).toArray()).length).toBe(1)
+  })
+
+  it('publish wires one numbers instance into every source', async () => {
+    const { sync } = setup({ numbers: { collectionName: 'nums', processesName: 'procs' } })
+    const Notes = sync.publish<Note>(notesDef, accessRules)
+    const Tasks = sync.publish<Note>({ name: 'tasks', scope: true }, accessRules)
+    expect(Notes.source.options.numbers).toBe(Tasks.source.options.numbers)
+    await Notes.insertOne({ _id: 'n1', projectId: 'p1', title: 't' })
+    await Tasks.insertOne({ _id: 't1', projectId: 'p1', title: 't' })
+    const { db } = Notes.collection
+    expect(await db.collection('nums').find({}, { projection: { _id: 1, seq: 1 } }).sort({ _id: 1 }).toArray()).toEqual([
+      { _id: 'notes', seq: 1 },
+      { _id: 'tasks', seq: 1 },
+    ])
+    expect((await db.collection('notes').findOne({ _id: 'n1' as any }))?._n).toBe(1)
+  })
+
+  it('the first request starts the heartbeat', async () => {
+    const { sync, db } = setup({ numbers: { heartbeatMs: 10 } })
+    sync.publish<Note>(notesDef, accessRules)
+    await sync.ensureIndexes()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(await db.collection('sync-processes').countDocuments()).toBe(0)
+    await sync.pull(ctx, pullOf('p1'))
+    await vi.waitFor(async () => expect((await db.collection('sync-processes').findOne({}))?.beat).toBeGreaterThanOrEqual(3))
+  })
+
+  it('start() is idempotent and a write before any request starts the numbers too', async () => {
+    const { sync, db } = setup({ numbers: { heartbeatMs: 10 } })
+    const Notes = sync.publish<Note>(notesDef, accessRules)
+    sync.start()
+    sync.start()
+    await vi.waitFor(async () => expect(await db.collection('sync-processes').countDocuments()).toBe(1))
+    const other = setup({ numbers: { heartbeatMs: 10 } })
+    const Others = other.sync.publish<Note>(notesDef, accessRules)
+    await Others.insertOne({ _id: 'n1', projectId: 'p1', title: 't' })
+    await vi.waitFor(async () => expect((await other.db.collection('sync-processes').findOne({}))?.beat).toBeGreaterThanOrEqual(3))
+    expect(Notes.source.options.numbers).toBeDefined()
+  })
+
+  it('stop() ends it and releases nothing it does not own', async () => {
+    const { sync, db } = setup({ numbers: { heartbeatMs: 10 } })
+    const Notes = sync.publish<Note>(notesDef, accessRules)
+    await sync.pull(ctx, pullOf('p1'))
+    // Another process's number in flight.
+    await db.collection<any>('sync-numbers').insertOne({ _id: 'notes', seq: 7, pending: [{ n: 7, by: 'someone-else' }] })
+    await vi.waitFor(async () => expect((await db.collection('sync-processes').findOne({}))?.beat).toBeGreaterThanOrEqual(2))
+    await sync.stop()
+    const { beat } = (await db.collection('sync-processes').findOne({}))!
+    await new Promise((r) => setTimeout(r, 60))
+    expect((await db.collection('sync-processes').findOne({}))?.beat).toBe(beat)
+    expect((await db.collection('sync-numbers').findOne({ _id: 'notes' as any }))?.pending).toEqual([{ n: 7, by: 'someone-else' }])
+    // A stopped server takes no new numbers until start() is called again.
+    await expect(Notes.insertOne({ _id: 'n1', projectId: 'p1', title: 't' })).rejects.toThrowError('change numbers are not started')
+    sync.start()
+    await Notes.insertOne({ _id: 'n1', projectId: 'p1', title: 't' })
   })
 
   it('custom journal and removal collection names are used', async () => {
@@ -204,7 +276,7 @@ describe('mongoSyncServer', () => {
     expect(Notes.source.options.accessField).toBe('projectId')
     // The scope is the access field: tracked as such, not also as a membership field.
     expect(Notes.source.options.membershipFields).toEqual([])
-    expect(Notes.hooks.projection).toEqual({ _id: 1, projectId: 1 })
+    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, projectId: 1 })
     Notes.hooks.inserted({ _id: 'n1', projectId: 'p9' })
     expect(signals).toEqual([{ collection: 'notes', keys: ['p9'] }])
     for (const m of ['insertMany', 'replaceOne', 'findOneAndUpdate', 'findOneAndDelete', 'bulkWrite', 'deleteMany', 'updateMany']) {
@@ -254,7 +326,7 @@ describe('mongoSyncServer', () => {
     }
     expect(Object.keys(Notes).sort()).toEqual(
       [
-        'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
+        'backfill', 'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
         'insertMany', 'insertOne', 'replaceOne', 'source', 'updateMany', 'updateOne',
       ].sort(),
     )

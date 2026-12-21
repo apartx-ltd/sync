@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
-import { createSyncServer, memoryJournal, type Journal, type Source, type SyncServerOptions } from '../src/server/index'
+import { memoryJournal, type Journal, type Source, type SyncServerOptions } from '../src/server/index'
+import { createSyncServer, type Bare } from './support/server'
 import { memorySource } from '../src/server/memory-source'
 import { SyncError, SyncRejected, type PushRequest } from '../src/protocol'
 import { inProcessTransport } from './support/in-process-transport'
@@ -28,7 +29,7 @@ function setup(extra: Partial<SyncServerOptions<Ctx>> = {}) {
   return { server, add, calls, journal }
 }
 
-const req = (seq: number, more: Partial<PushRequest> = {}): PushRequest => ({
+const req = (seq: number, more: Partial<PushRequest> = {}): Bare<PushRequest> => ({
   clientId: 'c1',
   seq,
   name: 'add',

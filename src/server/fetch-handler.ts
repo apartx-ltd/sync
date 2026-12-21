@@ -14,6 +14,7 @@ const STATUS = new Map<string, number>([
   ['rejected', 409],
   ['retry', 503],
   ['busy', 503],
+  ['upgrade_required', 426],
   ['internal', 500],
 ])
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type RemovalCursor } from '../src/server-mongo/removals'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongo } from './support/mongo'
@@ -17,6 +18,8 @@ function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 })
       updatedAt: 'updatedAt',
       membershipFields: ['archived'],
       removals,
+      numbers: steppableNumbers(db),
+      numberField: '_n',
       now: () => t.now,
       ...over,
     },
@@ -25,8 +28,8 @@ function setup(over: Partial<TrackedTarget['options']> = {}, t = { now: 1_000 })
 }
 
 describe('mongoRemovals', () => {
-  const read = (r: ReturnType<typeof mongoRemovals>, access: string[], after: RemovalCursor | null, untilMs = 10_000, limit = 10) =>
-    r.read('notes', access, { after, untilMs, limit })
+  const read = (r: ReturnType<typeof mongoRemovals>, access: string[], after: RemovalCursor | null, limit = 10) =>
+    r.read('notes', access, { after, limit })
 
   it('rejects ttlDays below 2, since a source resets streams older than ttlDays - 1 days', () => {
     const db = freshDb()
@@ -36,87 +39,109 @@ describe('mongoRemovals', () => {
     expect(mongoRemovals(db, { ttlDays: 2 }).ttlDays).toBe(2)
   })
 
-  it('record + read returns ids for matching access after the cursor, oldest first', async () => {
-    const t = { now: 1_000 }
-    const { removals } = setup({}, t)
+  it('record + read returns ids for matching access after the cursor, lowest number first', async () => {
+    const { removals } = setup()
     await removals.ensureIndexes()
-    await removals.record('notes', [{ id: 'a', access: 'p1' }])
-    t.now = 2_000
-    await removals.record('notes', [{ id: 'b', access: 'p1' }, { id: 'a', access: 'p1' }])
+    await removals.record('notes', [{ id: 'a', access: 'p1' }], { n: 1 })
+    await removals.record('notes', [{ id: 'b', access: 'p1' }, { id: 'a', access: 'p1' }], { n: 2 })
     const all = await read(removals, ['p1'], null)
     expect(all.ids).toEqual(['a', 'b'])
     expect(all.more).toBe(false)
-    expect(all.next).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
-    const some = await read(removals, ['p1'], null, 10_000, 1)
+    // the cursor stands on the last event read
+    expect(all.next).toMatchObject({ n: 2 })
+    const some = await read(removals, ['p1'], null, 1)
     expect(some).toMatchObject({ ids: ['a'], more: true })
-    expect(some.next?.at).toBe(1_000)
+    expect(some.next?.n).toBe(1)
     expect((await read(removals, ['p1'], some.next)).ids).toEqual(['b', 'a'])
+  })
+
+  it('reads by (n, _id), not by the order of writing: a lower n written later comes first', async () => {
+    const { removals } = setup()
+    await removals.ensureIndexes()
+    await removals.record('notes', [{ id: 'late-high', access: 'p' }], { n: 9 })
+    await removals.record('notes', [{ id: 'early-low', access: 'p' }], { n: 4 })
+    await removals.record('notes', [{ id: 'same-n-first', access: 'p' }, { id: 'same-n-second', access: 'p' }], { n: 4 })
+    expect((await read(removals, ['p'], null)).ids).toEqual(['early-low', 'same-n-first', 'same-n-second', 'late-high'])
+    // the caller's cursor, set before the lower number appeared, picks it up on the next call
+    const first = await read(removals, ['p'], null, 1)
+    expect(first.ids).toEqual(['early-low'])
+    const behind: RemovalCursor = { n: 3, id: '000000000000000000000000' }
+    expect((await read(removals, ['p'], behind)).ids).toEqual(['early-low', 'same-n-first', 'same-n-second', 'late-high'])
+    await removals.record('notes', [{ id: 'inserted-behind', access: 'p' }], { n: 4 })
+    expect((await read(removals, ['p'], first.next)).ids).toEqual(['same-n-first', 'same-n-second', 'inserted-behind', 'late-high'])
+  })
+
+  it('record writes every entry with the given n and rejects an invalid one', async () => {
+    const { db, removals } = setup()
+    await removals.record('notes', [{ id: 'a', access: 'p' }, { id: 'b', access: 'p' }], { n: 7 })
+    expect((await db.collection('sync-removals').find().toArray()).map((d) => [d.id, d.n])).toEqual([['a', 7], ['b', 7]])
+    for (const n of [-1, 1.5, NaN, Infinity]) {
+      await expect(removals.record('notes', [{ id: 'x', access: 'p' }], { n })).rejects.toMatchObject({ code: 'bad_request' })
+    }
   })
 
   it('read never returns events of another access value or collection', async () => {
     const { removals } = setup()
     await removals.ensureIndexes()
-    await removals.record('notes', [{ id: 'a', access: 'p1' }, { id: 'b', access: 'p2' }])
-    await removals.record('tasks', [{ id: 'c', access: 'p1' }])
+    await removals.record('notes', [{ id: 'a', access: 'p1' }, { id: 'b', access: 'p2' }], { n: 1 })
+    await removals.record('tasks', [{ id: 'c', access: 'p1' }], { n: 1 })
     expect((await read(removals, ['p1'], null)).ids).toEqual(['a'])
     expect((await read(removals, ['p1', 'p2'], null)).ids.sort()).toEqual(['a', 'b'])
     expect((await read(removals, [], null)).ids).toEqual([])
   })
 
-  it('drains more than limit events sharing one timestamp without repeats or looping', async () => {
+  it('drains more than limit events sharing one n without repeats or looping', async () => {
     const { removals } = setup()
     await removals.ensureIndexes()
-    await removals.record('notes', [{ id: 'a', access: 'p' }, { id: 'b', access: 'p' }, { id: 'c', access: 'p' }])
+    await removals.record('notes', [{ id: 'a', access: 'p' }, { id: 'b', access: 'p' }, { id: 'c', access: 'p' }], { n: 3 })
     const seen: string[] = []
     let after: RemovalCursor | null = null
     for (let i = 0; i < 5; i++) {
-      const r = await read(removals, ['p'], after, 10_000, 1)
+      const r = await read(removals, ['p'], after, 1)
       seen.push(...r.ids)
       after = r.next
       if (!r.more) break
     }
     expect(seen).toEqual(['a', 'b', 'c'])
-    expect(after).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
+    expect(after?.n).toBe(3)
+    // nothing is left after the last event
+    expect(await read(removals, ['p'], after)).toEqual({ ids: [], next: after, more: false })
   })
 
-  it('does not return events newer than untilMs, a later read with a larger untilMs does', async () => {
-    const t = { now: 1_000 }
-    const { removals } = setup({}, t)
-    await removals.ensureIndexes()
-    await removals.record('notes', [{ id: 'a', access: 'p' }])
-    t.now = 5_000
-    await removals.record('notes', [{ id: 'b', access: 'p' }])
-    const first = await read(removals, ['p'], null, 2_000)
-    expect(first.ids).toEqual(['a'])
-    expect(first.next?.at).toBe(2_000)
-    expect((await read(removals, ['p'], first.next, 6_000)).ids).toEqual(['b'])
-  })
-
-  it('an empty read keeps next when it is already ahead, advances it otherwise', async () => {
+  it('an event is readable as soon as it is recorded: there is no time horizon', async () => {
     const { removals } = setup()
     await removals.ensureIndexes()
-    const ahead = { at: 9_000, id: 'ffffffffffffffffffffffff' }
-    expect((await read(removals, ['p'], ahead, 5_000)).next).toEqual(ahead)
-    expect((await read(removals, ['p'], null, 5_000)).next).toEqual({ at: 5_000, id: 'ffffffffffffffffffffffff' })
+    await removals.record('notes', [{ id: 'a', access: 'p' }], { n: 1 })
+    const first = await read(removals, ['p'], null)
+    expect(first.ids).toEqual(['a'])
+    await removals.record('notes', [{ id: 'b', access: 'p' }], { n: 2 })
+    expect((await read(removals, ['p'], first.next)).ids).toEqual(['b'])
+  })
+
+  it('an empty read gives back the cursor it was given, and null for none', async () => {
+    const { removals } = setup()
+    await removals.ensureIndexes()
+    const ahead = { n: 9_000, id: 'ffffffffffffffffffffffff' }
+    expect((await read(removals, ['p'], ahead)).next).toEqual(ahead)
+    expect((await read(removals, ['p'], null)).next).toBeNull()
+    expect((await read(removals, [], ahead)).next).toEqual(ahead)
   })
 
   it('rejects a limit below 1 or non-integer', async () => {
     const { removals } = setup()
-    await expect(read(removals, ['p'], null, 1, 0)).rejects.toMatchObject({ code: 'bad_request' })
-    await expect(read(removals, ['p'], null, 1, 1.5)).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(read(removals, ['p'], null, 0)).rejects.toMatchObject({ code: 'bad_request' })
+    await expect(read(removals, ['p'], null, 1.5)).rejects.toMatchObject({ code: 'bad_request' })
   })
 
-  it('rejects a malformed cursor or untilMs', async () => {
+  it('rejects a malformed cursor', async () => {
     const { removals } = setup()
     const id = 'ffffffffffffffffffffffff'
-    for (const after of [{ at: NaN, id }, { at: Infinity, id }, { at: 1, id: 'nope' }, { at: 1, id: 7 }] as RemovalCursor[]) {
+    for (const after of [{ n: NaN, id }, { n: Infinity, id }, { n: 1.5, id }, { n: -1, id }, { n: 1, id: 'nope' }, { n: 1, id: 7 }] as RemovalCursor[]) {
       await expect(read(removals, ['p'], after)).rejects.toMatchObject({ code: 'bad_request' })
     }
-    await expect(read(removals, ['p'], null, NaN)).rejects.toMatchObject({ code: 'bad_request' })
-    await expect(read(removals, ['p'], null, Infinity)).rejects.toMatchObject({ code: 'bad_request' })
   })
 
-  it('read with 450 access values is sort-free and keeps (at, _id) order across chunks', async () => {
+  it('read with 450 access values is sort-free and keeps (n, _id) order across chunks', async () => {
     const db = freshDb()
     let m: ReturnType<typeof explained> | undefined
     const measuredDb = new Proxy(db, {
@@ -125,65 +150,62 @@ describe('mongoRemovals', () => {
         return (name: string) => (m ??= explained(d.collection(name))).proxy
       },
     })
-    const t = { now: 1_000 }
-    const removals = mongoRemovals(measuredDb, { now: () => t.now })
+    const removals = mongoRemovals(measuredDb)
     await removals.ensureIndexes()
     const access = Array.from({ length: 450 }, (_, i) => `p${String(i).padStart(3, '0')}`)
-    // 900 events, two per access value, three per write and two writes per millisecond: ties on `at` across chunks
+    // 900 events, two per access value, three per write and two writes per number: ties on `n` across chunks
     for (let b = 0; b < 300; b++) {
-      if (b % 2 === 0) t.now += 1
-      await removals.record('notes', [0, 1, 2].map((k) => ({ id: `x${b * 3 + k}`, access: access[((b * 3 + k) * 7) % 450] })))
+      await removals.record('notes', [0, 1, 2].map((k) => ({ id: `x${b * 3 + k}`, access: access[((b * 3 + k) * 7) % 450] })), {
+        n: 1 + Math.floor(b / 2),
+      })
     }
-    await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'other', access: 'p999', at: new Date(1_100) })
+    await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'other', access: 'p999', n: 50, at: new Date() })
     const all = await db
       .collection('sync-removals')
       .find({ collection: 'notes', access: { $in: access } })
-      .sort({ at: 1, _id: 1 })
+      .sort({ n: 1, _id: 1 })
       .toArray()
     expect(all).toHaveLength(900)
     const seen: string[] = []
     let after: RemovalCursor | null = null
     for (let i = 0; ; i++) {
       m!.begin()
-      const r = await read(removals, access, after, 10_000, 5)
+      const r = await read(removals, access, after, 5)
       const page = m!.pages.at(-1)!
       expect(page.stages.filter((s) => s === 'SORT')).toEqual([])
       expect(page.finds).toBe(5)
-      // limit + 1 per chunk, plus the events of the cursor's millisecond up to the cursor (6 per millisecond here)
+      // limit + 1 per chunk, plus the events of the cursor's number up to the cursor (6 per number here)
       expect(page.docs).toBeLessThanOrEqual(5 * 6 + 6)
       seen.push(...r.ids)
       after = r.next
       if (!r.more) break
       const last = all[i * 5 + 4]
-      expect(r.next).toEqual({ at: last.at.getTime(), id: last._id.toHexString() })
+      expect(r.next).toEqual({ n: last.n, id: last._id.toHexString() })
     }
     expect(seen).toEqual(all.map((d) => d.id))
-    expect(after).toEqual({ at: 10_000, id: 'ffffffffffffffffffffffff' })
-  })
+  }, 30_000)
 
   it('read with match gives the matching events and those without fields; more and next count what it gives', async () => {
-    const t = { now: 1_000 }
-    const { removals } = setup({}, t)
+    const { removals } = setup()
     await removals.ensureIndexes()
     const logged = ['scope', 'day']
     await removals.record('notes', [
       { id: 'm1', access: 'p', fields: { scope: 'p', day: 'mar' }, logged },
       { id: 'd1', access: 'p', fields: { scope: 'p', day: 'dec' }, logged },
       { id: 'old', access: 'p' },
-    ])
-    t.now = 2_000
+    ], { n: 1 })
     await removals.record('notes', [
       { id: 'm2', access: 'p', fields: { scope: 'p', day: 'mar' }, logged },
       { id: 'd2', access: 'p', fields: { day: 'dec' }, logged },
-    ])
+    ], { n: 2 })
     const match = { 'fields.day': 'mar' }
     const roots = ['day']
-    const all = await removals.read('notes', ['p'], { after: null, untilMs: 10_000, limit: 10, match, roots })
-    expect(all).toEqual({ ids: ['m1', 'old', 'm2'], next: { at: 10_000, id: 'ffffffffffffffffffffffff' }, more: false })
-    const first = await removals.read('notes', ['p'], { after: null, untilMs: 10_000, limit: 2, match, roots })
+    const all = await removals.read('notes', ['p'], { after: null, limit: 10, match, roots })
+    expect(all).toMatchObject({ ids: ['m1', 'old', 'm2'], more: false })
+    const first = await removals.read('notes', ['p'], { after: null, limit: 2, match, roots })
     expect(first).toMatchObject({ ids: ['m1', 'old'], more: true })
-    expect(first.next?.at).toBe(1_000)
-    const rest = await removals.read('notes', ['p'], { after: first.next, untilMs: 10_000, limit: 2, match, roots })
+    expect(first.next?.n).toBe(1)
+    const rest = await removals.read('notes', ['p'], { after: first.next, limit: 2, match, roots })
     expect(rest).toMatchObject({ ids: ['m2'], more: false })
     expect((await read(removals, ['p'], null)).ids).toEqual(['m1', 'd1', 'old', 'm2', 'd2'])
   })
@@ -196,8 +218,8 @@ describe('mongoRemovals', () => {
       { id: 'none', access: 'p', fields: { scope: 'p' }, logged },
       { id: 'null', access: 'p', fields: { scope: 'p', f: null }, logged },
       { id: 'set', access: 'p', fields: { scope: 'p', f: 'x' }, logged },
-    ])
-    const r = await removals.read('notes', ['p'], { after: null, untilMs: 10_000, limit: 10, match: { 'fields.f': null }, roots: ['f'] })
+    ], { n: 1 })
+    const r = await removals.read('notes', ['p'], { after: null, limit: 10, match: { 'fields.f': null }, roots: ['f'] })
     expect(r.ids).toEqual(['none', 'null'])
   })
 
@@ -212,9 +234,9 @@ describe('mongoRemovals', () => {
       { id: 'lateX', access: 'p', fields: { scope: 'p', a: 1, b: 'x' }, logged: ['scope', 'a', 'b'] },
       // with fields but without logged: cannot be told apart, so it passes like an event of 0.3
       { id: 'bare', access: 'p', fields: { scope: 'p', a: 1 } },
-    ])
+    ], { n: 1 })
     const read = (match: Record<string, unknown>, roots: string[]) =>
-      removals.read('notes', ['p'], { after: null, untilMs: 10_000, limit: 10, match, roots }).then((r) => r.ids)
+      removals.read('notes', ['p'], { after: null, limit: 10, match, roots }).then((r) => r.ids)
     expect(await read({ 'fields.b': 'x' }, ['b'])).toEqual(['early', 'lateX', 'bare'])
     expect(await read({ 'fields.b': null }, ['b'])).toEqual(['early', 'late', 'bare'])
     // a match on a and b: only events that logged both are narrowed
@@ -228,7 +250,7 @@ describe('mongoRemovals', () => {
     await removals.record('notes', [
       { id: 'a', access: 'p', fields: { scope: 'p', day: 'mar' }, logged: ['scope', 'day'] },
       { id: 'b', access: 'p' },
-    ])
+    ], { n: 1 })
     const docs = await db.collection('sync-removals').find().sort({ id: 1 }).toArray()
     expect(docs.map((d) => d.fields)).toEqual([{ scope: 'p', day: 'mar' }, undefined])
     expect(docs.map((d) => d.logged)).toEqual([['scope', 'day'], undefined])
@@ -243,12 +265,10 @@ describe('mongoRemovals', () => {
         return (name: string) => (m ??= explained(d.collection(name))).proxy
       },
     })
-    const t = { now: 1_000 }
-    const removals = mongoRemovals(measuredDb, { now: () => t.now })
+    const removals = mongoRemovals(measuredDb)
     await removals.ensureIndexes()
     const access = Array.from({ length: 450 }, (_, i) => `p${String(i).padStart(3, '0')}`)
     for (let b = 0; b < 100; b++) {
-      t.now += 1
       await removals.record(
         'notes',
         [0, 1, 2].map((k) => ({
@@ -257,6 +277,7 @@ describe('mongoRemovals', () => {
           fields: { day: k === 0 ? 'mar' : 'dec' },
           logged: ['day'],
         })),
+        { n: b + 1 },
       )
     }
     const match = { $or: [{ 'fields.day': 'mar' }, { 'fields.day': { $gte: 'z' } }] }
@@ -264,7 +285,7 @@ describe('mongoRemovals', () => {
     let after: RemovalCursor | null = null
     for (;;) {
       m!.begin()
-      const r = await removals.read('notes', access, { after, untilMs: 10_000, limit: 7, match, roots: ['day'] })
+      const r = await removals.read('notes', access, { after, limit: 7, match, roots: ['day'] })
       const page = m!.pages.at(-1)!
       expect(page.stages.filter((s) => s === 'SORT')).toEqual([])
       expect(page.finds).toBe(5)
@@ -277,7 +298,7 @@ describe('mongoRemovals', () => {
 
   it('read on a log whose indexes were never created fails, pointing at ensureIndexes()', async () => {
     const { removals } = setup()
-    await removals.record('notes', [{ id: 'a', access: 'p1' }])
+    await removals.record('notes', [{ id: 'a', access: 'p1' }], { n: 1 })
     const err = await read(removals, ['p1'], null).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(Error)
     expect((err as Error).message).toMatch(/^sync-removals: index .* is missing, call ensureIndexes\(\)$/)
@@ -288,7 +309,7 @@ describe('mongoRemovals', () => {
     const { db, removals } = setup()
     await removals.ensureIndexes()
     const idx = await db.collection('sync-removals').indexes()
-    expect(idx.find((i) => i.name === 'collection_1_access_1_at_1__id_1')).toBeTruthy()
+    expect(idx.find((i) => i.name === 'collection_1_access_1_n_1__id_1')).toBeTruthy()
     expect(idx.find((i) => i.name === 'at_1')?.expireAfterSeconds).toBe(30 * 86400)
   })
 })
@@ -336,7 +357,7 @@ describe('tracked', () => {
     expect(await w.updateOne({ _id: 'nope' as any }, { $set: { title: 'z' } })).toBe(0)
   })
 
-  it('deleteMany logs only the docs actually deleted when one changed concurrently', async () => {
+  it('deleteMany logs the batch before deleting it: a doc changed meanwhile is logged, not deleted', async () => {
     const { db, collection, target } = setup()
     await collection.insertMany([
       { _id: 'a' as any, scope: 'p1', kind: 'k' },
@@ -345,16 +366,17 @@ describe('tracked', () => {
     // A concurrent writer changes b between tracked's read and its delete, so b no longer matches.
     const racing = new Proxy(collection, {
       get(c, key) {
-        if (key !== 'deleteMany') return Reflect.get(c, key)
-        return async (filter: object) => {
+        if (key !== 'bulkWrite') return Reflect.get(c, key)
+        return async (ops: any[], opts: any) => {
           await c.updateOne({ _id: 'b' as any }, { $set: { kind: 'other' } })
-          return c.deleteMany(filter)
+          return c.bulkWrite(ops, opts)
         }
       },
     })
     const w = tracked({ options: { ...target.options, collection: racing } })
     expect(await w.deleteMany({ kind: 'k' })).toBe(1)
-    expect((await log(db)).map((d) => d.id)).toEqual(['a'])
+    // The departure of b is logged although b stayed: harmless, a read checks the doc again.
+    expect((await log(db)).map((d) => d.id)).toEqual(['a', 'b'])
     expect((await collection.find().toArray()).map((d) => d._id)).toEqual(['b'])
   })
 
@@ -362,12 +384,12 @@ describe('tracked', () => {
     const seed = (n: number, extra: Record<string, unknown> = { scope: 'p1' }) =>
       Array.from({ length: n }, (_, i) => ({ _id: `d${i}` as any, kind: 'k', ...extra }))
 
-    /** Counts driver calls and records their selectors and result sizes. */
+    /** Counts driver calls and records their first arguments (filter or bulk ops) and result sizes. */
     function counting(collection: any, hook?: (method: string) => Promise<void>) {
-      const calls = { deleteMany: [] as any[], updateMany: [] as any[], find: 0, findSizes: [] as number[], batchSizes: [] as number[] }
+      const calls = { bulkWrite: [] as any[], findOneAndUpdate: [] as any[], find: 0, findSizes: [] as number[], batchSizes: [] as number[] }
       const proxy = new Proxy(collection, {
         get(c, key) {
-          if (key === 'deleteMany' || key === 'updateMany') {
+          if (key === 'bulkWrite' || key === 'findOneAndUpdate') {
             return async (...args: any[]) => {
               await hook?.(key)
               calls[key].push(args[0])
@@ -397,7 +419,8 @@ describe('tracked', () => {
       })
       return { proxy, calls }
     }
-    const idsOf = (selector: any): unknown[] => selector.$and[0]._id.$in
+    /** The `_id`s a bulk of conditional deletes names. */
+    const idsOf = (ops: any[]): unknown[] => ops.map((op) => op.deleteOne.filter.$and[1]._id)
 
     it('deleteMany deletes in batches and logs every doc', async () => {
       const { db, collection, target } = setup()
@@ -407,8 +430,8 @@ describe('tracked', () => {
       expect(await w.deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
       expect(await collection.countDocuments()).toBe(0)
       expect(await log(db)).toHaveLength(5)
-      expect(calls.deleteMany).toHaveLength(3)
-      for (const s of calls.deleteMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      expect(calls.bulkWrite).toHaveLength(3)
+      for (const s of calls.bulkWrite) expect(idsOf(s).length).toBeLessThanOrEqual(2)
       // the cursor fetches one batch at a time; the final check reads at most one batch
       expect(calls.batchSizes).toEqual([2])
       expect(Math.max(...calls.findSizes)).toBeLessThanOrEqual(2)
@@ -434,7 +457,7 @@ describe('tracked', () => {
       expect(calls).toEqual([['p1'], ['p1'], ['p1']])
     })
 
-    it('deleteMany rejects when logging a batch fails; a re-run finishes', async () => {
+    it('deleteMany rejects when logging a batch fails, before deleting it; a re-run finishes', async () => {
       const { db, collection, target, removals } = setup()
       await collection.insertMany(seed(5))
       let n = 0
@@ -444,9 +467,9 @@ describe('tracked', () => {
       } } as typeof removals
       const w = tracked({ options: { ...target.options, removals: failing } })
       await expect(w.deleteMany({ kind: 'k' }, { batch: 2 })).rejects.toThrow('log down')
-      expect(await collection.countDocuments()).toBe(1)
+      expect(await collection.countDocuments()).toBe(3)
       expect(await log(db)).toHaveLength(2)
-      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(1)
+      expect(await tracked(target).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
       expect(await collection.countDocuments()).toBe(0)
     })
 
@@ -455,7 +478,7 @@ describe('tracked', () => {
       await collection.insertMany(seed(4))
       let inserted = false
       const { proxy } = counting(collection, async (method) => {
-        if (method !== 'deleteMany' || inserted) return
+        if (method !== 'bulkWrite' || inserted) return
         inserted = true
         await collection.insertOne({ _id: 'late' as any, kind: 'k', scope: 'p1' })
       })
@@ -472,7 +495,7 @@ describe('tracked', () => {
       expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(3)
       expect(await collection.countDocuments()).toBe(0)
       expect(await log(db)).toHaveLength(0)
-      expect(calls.deleteMany).toHaveLength(2)
+      expect(calls.bulkWrite).toHaveLength(2)
     })
 
     it('deleteMany without removals or without an access field still deletes in batches', async () => {
@@ -483,18 +506,18 @@ describe('tracked', () => {
         expect(await tracked({ options: { ...target.options, collection: proxy } }).deleteMany({ kind: 'k' }, { batch: 2 })).toBe(5)
         expect(await collection.countDocuments()).toBe(0)
         expect(await db.collection('sync-removals').countDocuments()).toBe(0)
-        expect(calls.deleteMany).toHaveLength(3)
+        expect(calls.bulkWrite).toHaveLength(3)
       }
     })
 
-    it('updateOne skips the second read when the modifier cannot move the doc', async () => {
+    it('updateOne reads once and logs nothing when the modifier cannot move the doc', async () => {
       const { db, collection, target } = setup()
       await collection.insertMany(seed(1, { scope: 'u1' }))
       const { proxy, calls } = counting(collection)
       const signals: string[][] = []
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
       expect(await w.updateOne({ _id: 'd0' as any }, { $set: { kind: 'z' } })).toBe(1)
-      expect(calls.find).toBe(0)
+      expect(calls.find).toBe(1)
       expect(signals).toEqual([['u1']])
       expect(await log(db)).toHaveLength(0)
     })
@@ -519,7 +542,9 @@ describe('tracked', () => {
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k].sort()) })
       expect(await w.updateMany({}, { $set: { kind: 'z' } }, { batch: 2 })).toBe(3)
       expect(calls.find).toBe(1)
-      expect(calls.updateMany).toHaveLength(2)
+      // One conditional write per doc, under one number per batch.
+      expect(calls.findOneAndUpdate).toHaveLength(3)
+      expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(2)
       expect(new Set(signals.flat())).toEqual(new Set(['p1', 'p2']))
       expect(await log(db)).toHaveLength(0)
     })
@@ -531,8 +556,8 @@ describe('tracked', () => {
       const signals: string[][] = []
       const w = tracked({ options: { ...target.options, collection: proxy } }, { signal: (k) => signals.push([...k]) })
       expect(await w.updateMany({}, { $set: { scope: 'p2' } }, { batch: 2 })).toBe(5)
-      expect(calls.updateMany).toHaveLength(3)
-      for (const s of calls.updateMany) expect(idsOf(s).length).toBeLessThanOrEqual(2)
+      expect(calls.findOneAndUpdate).toHaveLength(5)
+      expect(new Set((await collection.find().toArray()).map((d) => d._n)).size).toBe(3)
       const entries = await log(db)
       expect(entries).toHaveLength(5)
       expect(entries.every((d) => d.access === 'p1')).toBe(true)
@@ -557,14 +582,22 @@ describe('tracked', () => {
     })
   })
 
-  it('detects a change of a Date-valued membership field, not an equal new Date', async () => {
+  it('a replacement detects a change of a Date-valued membership field, not an equal new Date', async () => {
     const t = { now: 5_000 }
     const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
     await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
     const w = tracked(target)
-    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
+    await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(1_000), title: 'x' })
     expect(await log(db)).toHaveLength(0)
-    await w.updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(2_000) } })
+    await w.replaceOne({ _id: 'a' as any }, { scope: 'p1', archivedAt: new Date(2_000) })
+    expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+  })
+
+  it('an update naming a membership field logs the departure before the write, changed value or not', async () => {
+    const t = { now: 5_000 }
+    const { db, collection, target } = setup({ membershipFields: ['archivedAt'] }, t)
+    await collection.insertOne({ _id: 'a' as any, scope: 'p1', archivedAt: new Date(1_000) })
+    await tracked(target).updateOne({ _id: 'a' as any }, { $set: { archivedAt: new Date(1_000), title: 'x' } })
     expect((await log(db)).map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
   })
 
@@ -578,7 +611,8 @@ describe('tracked', () => {
     const w = tracked(target)
     expect(await w.updateMany({ kind: 'k' }, { $set: { archived: true } })).toBe(2)
     const entries = await log(db)
-    expect(entries.map((d) => [d.id, d.access])).toEqual([['a', 'p1']])
+    // Logged before the write for every doc the modifier may move; b, already archived, does not leave: harmless.
+    expect(entries.map((d) => [d.id, d.access])).toEqual([['a', 'p1'], ['b', 'p2']])
     expect((await collection.findOne({ _id: 'c' as any }))?.updatedAt).toBeUndefined()
     expect((await collection.findOne({ _id: 'b' as any }))?.updatedAt).toBeInstanceOf(Date)
   })
