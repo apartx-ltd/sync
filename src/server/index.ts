@@ -65,7 +65,7 @@ export interface Source<Ctx> {
  * - `update` / `remove`: a doc that is missing or that the caller cannot see → success without effect, the
  *   same answer for both, so a foreign id is never disclosed (and a repeat after execution is harmless).
  * - a write the source's rules forbid → `SyncRejected({ code: 'forbidden' })`.
- * `signal` reports the access keys a write touched (none: the whole collection).
+ * `signal` reports the tags a write touched (none: the whole collection).
  */
 export interface SourceWrite<Ctx> {
   /** Top-level fields an update may not name besides `_id`, e.g. the access field and bookkeeping fields. */
@@ -86,7 +86,7 @@ export type PushInfo = { clientId: string; seq: number }
 export type MutationHandler<Ctx> = (ctx: Ctx, args: unknown, info: PushInfo) => Promise<unknown>
 
 /**
- * What `signal` reports: docs of a collection changed (`keys`: the access keys they touched, none: any), or
+ * What `signal` reports: docs of a collection changed (`keys`: the tags they touched, none: any), or
  * the access of these users changed (`accessChanged`).
  */
 export type SignalEvent = { collection: string; keys?: string[] } | { users: string[] }

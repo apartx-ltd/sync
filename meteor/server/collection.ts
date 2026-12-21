@@ -211,7 +211,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     })) as unknown as MeteorRaw
   }
 
-  /** Stamps `updatedAt` and signals the doc's access value; the `_id` must be a string (Meteor's when absent). */
+  /** Stamps `updatedAt` and signals the doc's tags; the `_id` must be a string (Meteor's when absent). */
   override insertAsync(doc: any, options?: any): Promise<string> {
     return this.#direct(() => this.#insert(doc, options))
   }
@@ -233,8 +233,8 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
   }
 
   /**
-   * Updates or replaces one doc, stamping `updatedAt` and the change number, logging a possible move out of an
-   * access value or scope before the write and signalling; with `upsert`, an inserted doc gets a string `_id` (the
+   * Updates or replaces one doc, stamping `updatedAt` and the change number, logging a possible move out of its
+   * tags or scope before the write and signalling; with `upsert`, an inserted doc gets a string `_id` (the
    * selector's, the inserted doc's, or Meteor's). Returns what `Mongo.Collection#updateAsync` returns. `upsertAsync`
    * is the native one, which calls this.
    */
@@ -300,7 +300,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
 
   /**
    * Removes the docs matching the selector in batches of BATCH, each under one change number: logs every doc of
-   * the batch with the access value and scope it had, then removes those still holding the values read, and
+   * the batch with the tags and scope it had, then removes those still holding the values read, and
    * signals. Returns the count removed.
    */
   override removeAsync(selector: any, options?: any): Promise<number> {

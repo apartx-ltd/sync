@@ -79,7 +79,7 @@ export interface Tracked {
   insertOne(doc: Document, opts?: TrackedInsertOneOptions): Promise<void>
   /**
    * Stamps and inserts the docs `batch` at a time (default 1000), one driver call and one number per batch;
-   * signals each access key once per batch. Every `_id` must be a string. When the driver fails midway (a
+   * signals each tag once per batch. Every `_id` must be a string. When the driver fails midway (a
    * duplicate key), the docs it did insert are signalled before the error is rethrown, and no later batch runs,
    * whatever `ordered` says.
    */
@@ -316,10 +316,11 @@ const stripPaths = (doc: Document | null, paths: string[]) => {
 /**
  * Write wrappers that stamp `updatedAt` and the change number, and log removals and scope moves.
  * - `updatedAt` and the number field supplied by the caller are overwritten.
- * - A write of one doc takes a number, reads the doc, logs its departure when it may leave its access value or
- *   scope, then writes it only if it still carries the number it was read with; when another write got there
- *   first it reads again (up to 20 attempts, then `SyncError('retry')`). A doc's number only grows. The number is
- *   released whatever happens; a departure logged for a write that then failed is harmless.
+ * - A write of one doc takes a number, reads the doc, logs its departure when it may leave its tags or scope
+ *   (as a write over a doc tagged under other rules does: it tags the doc anew), then writes it only if it still
+ *   carries the number and rules version it was read with; when another write got there first it reads again (up
+ *   to 20 attempts, then `SyncError('retry')`). A doc's number only grows. The number is released whatever
+ *   happens; a departure logged for a write that then failed is harmless.
  * - An upsert that finds no doc inserts only (it never updates a doc it did not read); a duplicate key from a
  *   doc inserted meanwhile that the filter matches makes it an update.
  * - `insertMany`, `updateMany` and `deleteMany` work in batches (`batch`, default 1000), one number per batch. A batch's

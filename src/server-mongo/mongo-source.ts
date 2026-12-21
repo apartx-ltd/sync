@@ -114,8 +114,9 @@ export type MongoSource<Ctx extends object, T extends Doc = Doc> = Source<Ctx> &
      * (`~retag`, a writer died between hiding and tagging), `'all'` every doc (a check: it also finds tags a write
      * past the framework spoiled). A doc whose `_tags`/`_tv` differ from what the rules give is stamped
      * conditionally on the number it was read with, its number raised (a device already past it reads it again
-     * under its new tags; `updatedAt` stays), a departure logged under the tags it loses, and the old and the new
-     * tags signalled. A doc whose fields no rule can read is hidden (`~retag`, the current version) and counted in
+     * under its new tags; `updatedAt` stays) and a departure logged under the tags it loses. It signals nothing:
+     * devices get the fixed docs at their next poll; `Published.retag()` runs it and signals the old and the new tags
+     * of each doc it fixed. A doc whose fields no rule can read is hidden (`~retag`, the current version) and counted in
      * `failed`; each `'stale'` pass checks it again. Safe to repeat and to run under load: a doc a write changed
      * meanwhile is read again (up to 20 times, then `SyncError('retry')`). `checked`: the docs read.
      */

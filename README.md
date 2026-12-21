@@ -429,7 +429,8 @@ To roll out new rules, in this order:
 1. raise `rulesVersion` and deploy the code to every process; from then on the collection answers `stale_rules`
    (HTTP 503) to the readers of the new processes;
 2. once no process runs the old rules any more, run `await published.retag()`: every doc is tagged under the
-   newest rules;
+   newest rules, and the tags it changed are signalled (`source.retag()` does the same work but signals nothing:
+   devices get the fixed docs only at their next poll);
 3. the streams go on: every device's stream of the collection resets and loads again under the new tags.
 
 During a mixed-version rollout, a write from a process still on the old rules tags its doc under the old version
@@ -447,7 +448,8 @@ before serving it.
   migration and on a schedule: it also finds the tags a write around the library spoiled.
 - `checked` counts the docs read; `fixed` those whose `_tags`/`_tv` differed and were stamped. A fixed doc gets a
   new change number (`updatedAt` stays), so a device already past its old number reads it under its new tags; the
-  tags it lost are logged as its departure, and its old and new tags are signalled.
+  tags it lost are logged as its departure, and `published.retag()` signals its old and new tags
+  (`source.retag()` signals nothing).
 - `failed` counts the docs whose rule fields cannot be tagged (a value no tag can be made of). They stay hidden
   (`~retag`, under the current version, so they do not hold the collection back) and every `'stale'` pass checks
   them again: fix their fields, then run `retag()`.

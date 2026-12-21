@@ -40,7 +40,7 @@ describe('mongoRemovals', () => {
     expect(mongoRemovals(db, { ttlDays: 2 }).ttlDays).toBe(2)
   })
 
-  it('record + read returns ids for matching access after the cursor, lowest number first', async () => {
+  it('record + read returns ids for matching tags after the cursor, lowest number first', async () => {
     const { removals } = setup()
     await removals.ensureIndexes()
     await removals.record('notes', [{ id: 'a', tags: ['p1'] }], { n: 1 })
@@ -81,7 +81,7 @@ describe('mongoRemovals', () => {
     }
   })
 
-  it('read never returns events of another access value or collection', async () => {
+  it('read never returns events of another tag or collection', async () => {
     const { removals } = setup()
     await removals.ensureIndexes()
     await removals.record('notes', [{ id: 'a', tags: ['p1'] }, { id: 'b', tags: ['p2'] }], { n: 1 })
@@ -142,7 +142,7 @@ describe('mongoRemovals', () => {
     }
   })
 
-  it('read with 450 access values is sort-free and keeps (n, _id) order across chunks', async () => {
+  it('read with 450 tags is sort-free and keeps (n, _id) order across chunks', async () => {
     const db = freshDb()
     let m: ReturnType<typeof explained> | undefined
     const measuredDb = new Proxy(db, {
@@ -154,7 +154,7 @@ describe('mongoRemovals', () => {
     const removals = mongoRemovals(measuredDb)
     await removals.ensureIndexes()
     const access = Array.from({ length: 450 }, (_, i) => `p${String(i).padStart(3, '0')}`)
-    // 900 events, two per access value, three per write and two writes per number: ties on `n` across chunks
+    // 900 events, two per tag, three per write and two writes per number: ties on `n` across chunks
     for (let b = 0; b < 300; b++) {
       await removals.record('notes', [0, 1, 2].map((k) => ({ id: `x${b * 3 + k}`, tags: [access[((b * 3 + k) * 7) % 450]] })), {
         n: 1 + Math.floor(b / 2),
@@ -306,7 +306,7 @@ describe('mongoRemovals', () => {
     expect(docs.map((d) => d.logged)).toEqual([['scope', 'day'], undefined])
   })
 
-  it('read with match and 450 access values stays sort-free, one query per chunk', async () => {
+  it('read with match and 450 tags stays sort-free, one query per chunk', async () => {
     const db = freshDb()
     let m: ReturnType<typeof explained> | undefined
     const measuredDb = new Proxy(db, {

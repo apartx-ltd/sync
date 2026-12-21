@@ -16,7 +16,7 @@ export interface Removals {
   readonly ttlDays: number
   /**
    * Failures reject; see `tracked` for what that means for the write. `tags` are the tags the doc had and is
-   * leaving (an entry with none is skipped: no reader could see it). `fields` are the doc's access and
+   * leaving (an entry with none is skipped: no reader could see it). `fields` are the doc's
    * membership values before the write (only those it had), which `read` matches a scope against; `logged`
    * names the fields the writer kept, present on the doc or not. With `session`, the events are written in it, so
    * they commit or abort with the write they describe. Every entry of the call carries the change number `n`
