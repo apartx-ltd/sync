@@ -522,27 +522,31 @@ the removals, scope moves and lost tags it causes, and signals the tags it touch
   or reconciled. A take whose reply is lost after it committed leaves no number in flight: it is removed at
   once, or on a later heartbeat.
 
-**When the re-read is skipped.** To notice that an update moved a doc to other tags or another scope, an update
-reads the doc before and after the write. That is only needed when the modifier touches a field of the tag rules
-(a field rule's `field`, one of `tags.fields`, `_tags`, `_tv`) or of `membershipFields`. For each operator the
-write takes the top-level segment of each path (`place` for `place.city`; for `$rename` both the source and the
-target) and compares it with those fields. When none is there and every operator is one of `$set`, `$unset`,
-`$inc`, `$mul`, `$min`, `$max`, `$push`, `$pull`, `$pullAll`, `$addToSet`, `$pop`, `$currentDate`, `$bit`,
-`$setOnInsert`, `$rename`, the read after the write is skipped, nothing is logged, and the signal goes to the tags
-read before. An operator not in the list is treated as touching them (and as changing tags), so the re-read
-stays: a wrong guess towards one read too many is harmless, the other way is not.
+**When the departure log is skipped.** An update reads the doc before the write (its tags, scope fields and
+number) and gets the doc after it from the write itself (`findOneAndUpdate` returns it): there is no read after the
+write. Whether the update logs a departure depends on its modifier: only one that touches a **watched field**, a
+field of the tag rules (a field rule's `field`, one of `tags.fields`, `_tags`, `_tv`) or of `membershipFields`,
+can take a doc out of its tags or scope. For each operator the write takes the top-level segment of each path
+(`place` for `place.city`; for `$rename` both the source and the target) and compares it with those fields. When
+none is there and every operator is one of `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$push`, `$pull`,
+`$pullAll`, `$addToSet`, `$pop`, `$currentDate`, `$bit`, `$setOnInsert`, `$rename`, the departure log write is
+skipped and the signal goes to the tags read before. An operator not in the list is treated as touching them (and
+as changing tags), so the log write stays: a departure logged for a doc that did not leave is harmless, the other
+way is not.
 
-| Operation | Queries, modifier touches a scope field | Queries, modifier does not |
+| Operation | Queries, modifier touches a watched field | Queries, modifier does not |
 | --- | --- | --- |
 | `insertOne` | 1 write | 1 write |
 | `updateOne` | 1 read, 1 log write, `findOneAndUpdate` | 1 read, `findOneAndUpdate` |
-| `updateMany` | 1 read before, then per chunk 1 log write, 1 write per doc | 1 read before, then per chunk 1 write per doc |
+| `updateMany` | 1 read before, then per batch 1 log write and 1 write per doc, + 1 read of the docs whose write missed (written again) | 1 read before, then per batch 1 write per doc, + 1 read of the docs whose write missed |
 | `deleteOne` | 1 read, 1 log write, `findOneAndDelete` | same |
-| `deleteMany` | per batch: 1 read, 1 log write, 1 delete, + 1 read when fewer docs were deleted than read; then 1 final read that finds the filter empty | same |
+| `deleteMany` | one cursor over the filter; per batch it brings: 1 log write, 1 bulk delete, + 1 read when fewer docs were deleted than read; then fresh reads until one finds the filter empty | same |
 
-An update whose modifier touches a field of the tag rules adds the tagging step per doc: 1 read and 1 write (see
-"Updates that change tags" under [Access by tags](#access-by-tags)). The table is for a source with tag rules.
-With a filter function instead there is no log and no tagging.
+An update whose modifier touches a field of the tag rules adds the tagging step per doc: usually 1 read and 1
+write, plus a change number taken again when another write overtook the doc (see "Updates that change tags" under
+[Access by tags](#access-by-tags)). A conditional write that missed (the doc changed since the read) is read and
+written again. The table is for a source with tag rules. With a filter function instead there is no log and no
+tagging.
 
 **`trackedCollection(source, { signal })`** is the same writes behind the driver's `Collection` interface and
 result shapes (`insertedIds`, `upsertedId`, `matchedCount`, `deletedCount`...), to put in place of a raw
@@ -814,14 +818,18 @@ and `updatedAt`, the change number `_n` and the tags (`_tags`, `_tv`) are stampe
 | `rawCollection()` | the driver collection with tracked writes (see below) |
 
 Writes through these methods run around Meteor's native ones: an update or remove first reads the docs once
-(the tracked fields only), then writes. A write that can move a doc between scopes or tags (a
-replacement, or a modifier touching those fields) is guarded on the tracked fields' before-values and retried
-when the doc changed in between (up to 5 times, then it throws "the doc kept changing"); one that cannot move
-a doc is guarded on `_id` only. A `multi` update that can move docs writes doc by doc, so it costs a round
-trip per doc; `multi` updates that cannot move docs and removals go in batches of 1000. A batch of a `multi`
-update that cannot move docs keeps the caller's selector next to the `_id`s read, so concurrent claims
-(`updateAsync({ processed: false }, { $set: { processed: true }, $inc: ... }, { multi: true })`) stay exact: a doc
-another writer took out of the selector meanwhile is not written again. When the read after a moving write fails
+(the tracked fields only), then writes. Every write is guarded on what it read: the caller's selector plus the
+doc's change number and every tracked field (`_tags`, the fields of the tag rules, the membership fields), so it
+applies only to a doc nobody changed in between. A single update, moving or not, that misses reads the doc again
+and retries, up to 20 attempts, then throws `SyncError('retry')`. A `multi` update reads the matching docs once,
+then writes them in batches of 1000 under one change number each, every doc on its own guard (16 side by side,
+so a round trip per doc); the docs whose guard missed are read again under the selector and written in another
+pass (up to 20 passes, then `SyncError('retry')`), and a doc that left the selector is dropped. So concurrent
+claims (`updateAsync({ processed: false }, { $set: { processed: true }, $inc: ... }, { multi: true })`) stay
+exact: a doc another writer took out of the selector meanwhile is not written again. `removeAsync` removes in
+batches of 1000, only the docs still holding the number and tracked values read; a doc changed meanwhile is read
+again by the next batch, and after 5 batches in a row that removed nothing while their docs kept changing it
+throws a plain `Error` ("the docs kept changing during the removal"). When the read after a moving write fails
 or finds the doc gone, the move is logged as a removal from the values before the write (safe: a pull drops an id
 still in the caller's scope). A modifier that touches a field of the tag rules hides the doc and tags it before the
 number goes, as under "Updates that change tags" in [Access by tags](#access-by-tags); when tagging fails the
@@ -840,9 +848,9 @@ either. **`hooks`**
 
 Refused with an error: `dropCollectionAsync` (use `untracked().drop()`), an update with `multi` and a replacement
 document, `multi` with `upsert`, and every write (through `rawCollection()` as well) to a collection that is not
-published yet. A write that loses a race against a change of the doc between the read and the write (outside the
-retried moving writes) matches nothing and returns `0`, leaving no trace; an upsert reads again instead and inserts
-when no doc matches any more.
+published yet. A write that loses a race against a change of the doc between the read and the write reads again:
+when the doc still matches the selector it is written again (as above), when it no longer does an update returns
+`0` and leaves no trace, and an upsert inserts.
 
 **collection-hooks** (`matb33:collection-hooks`, a weak dependency: used when the app has it). Its hooks run
 outside the tracking and see the caller's call, as with a plain collection. `Notes.direct.*` writes are tracked and
@@ -918,7 +926,9 @@ the publication is ready and silent: no signal documents, no wakes. It keeps lis
 wakes the user (while it still refuses, nothing is sent). For a user let in before, a re-read whose context
 returns null wakes the user once (the pull then fails `unauthorized`), then it is silent; one that throws is
 reported, wakes the user once, and from then on every write to the collection wakes it (a wake reveals nothing,
-the pull checks access). Either way a later `accessChanged` re-reads again. With several server processes, give
+the pull checks access). A re-read that throws for a user never let in does the same: its tags are unknown, so
+the documents are added, the user is woken once and then on every write to every collection (its pulls still
+answer `unauthorized`). Either way a later `accessChanged` re-reads again. With several server processes, give
 `Sync.configure({ signal })` a shared bus (Redis pub/sub, NATS...): `publish` gets the events of this process,
 `subscribe(listener)` returns the unsubscribe function and delivers every process's events.
 
