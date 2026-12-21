@@ -78,6 +78,8 @@ export interface Published<Ctx extends object, T extends Doc> extends Tracked {
   backfill: MongoSource<Ctx, T>['backfill']
   /** Tags the docs again by the rules and signals the tags it changes; see `MongoSource.retag`. */
   retag: MongoSource<Ctx, T>['retag']
+  /** The caller's tags by the rules (sorted, unique); none for a collection in filter mode. */
+  userTags(ctx: Ctx): Promise<string[]>
 }
 
 export interface MongoSyncServer<Ctx extends object> {
@@ -111,6 +113,7 @@ export interface MongoSyncServer<Ctx extends object> {
   push: SyncServer<Ctx>['push']
   digest: SyncServer<Ctx>['digest']
   changed: SyncServer<Ctx>['changed']
+  accessChanged: SyncServer<Ctx>['accessChanged']
 }
 
 /**
@@ -205,6 +208,7 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
         collection,
         backfill: (b) => source.backfill(b),
         retag: (r) => retagThrough(source, hooks, r),
+        userTags: async (ctx) => (source.rules ? source.rules.userTags(ctx) : []),
       }
     },
 
@@ -241,6 +245,10 @@ export function mongoSyncServer<Ctx extends object>(options: MongoSyncServerOpti
     push: (ctx, req) => (startFirst(), built().push(ctx, req)),
     digest: (ctx, req) => (startFirst(), built().digest(ctx, req)),
     changed: (collection, keys) => (core ? core.changed(collection, keys) : signal(collection, keys)),
+    accessChanged(users) {
+      const unique = [...new Set(users)]
+      if (unique.length > 0) options.signal?.({ users: unique })
+    },
   }
   return server
 }

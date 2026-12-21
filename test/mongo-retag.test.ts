@@ -322,7 +322,7 @@ describe('Published.retag', () => {
   it('signals the old and the new tags of each fixed doc, never a reserved one', async () => {
     const db = freshDb()
     const signals: { collection: string; keys?: string[] }[] = []
-    const sync = mongoSyncServer<Ctx>({ db, identify: (c) => c.user, signal: (x) => signals.push(x), onError: () => {} })
+    const sync = mongoSyncServer<Ctx>({ db, identify: (c) => c.user, signal: (x) => void ('collection' in x && signals.push(x)), onError: () => {} })
     running.push(sync)
     const Notes = sync.publish<Note>({ name: 'notes' }, { access: [{ field: 'owner', values: (c) => [c.user] }] })
     await sync.ensureIndexes()

@@ -1566,6 +1566,7 @@ class Simulation {
       },
       digest: (ctx, req) => real.digest(ctx, req),
       changed: real.changed,
+      accessChanged: real.accessChanged,
       push: async (ctx, req) => {
         if (!req.cancel) this.requests.set(`${req.clientId}:${req.seq}`, { owner: ctx.owner, name: req.name, args: req.args as Args })
         if (this.o.breakage === 'skip-handler' && !req.cancel) {

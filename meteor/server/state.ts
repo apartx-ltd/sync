@@ -71,7 +71,10 @@ export function server(): MongoSyncServer<Ctx> {
   instance ??= mongoSyncServer<Ctx>({
     db: MongoInternals.defaultRemoteCollectionDriver().mongo.db as unknown as Db,
     identify: (ctx) => userOf(ctx) ?? null,
-    signal: (event) => bus().publish(event),
+    // `{ users }` (accessChanged) is handled in a later task.
+    signal: (event) => {
+      if ('collection' in event) bus().publish(event)
+    },
     limits: config.limits,
     classify: config.classify,
     onError: config.onError,

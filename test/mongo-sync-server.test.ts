@@ -313,6 +313,23 @@ describe('mongoSyncServer', () => {
     expect(signals).toEqual([{ collection: 'notes', keys: ['p1'] }, { collection: 'notes' }])
   })
 
+  it('accessChanged signals the users before and after the core is built', async () => {
+    const { sync, signals } = setup()
+    sync.publish<Note>(notesDef, accessRules)
+    sync.accessChanged(['u1', 'u1'])
+    sync.accessChanged([])
+    await sync.ensureIndexes()
+    await sync.pull(ctx, pullOf('p1'))
+    sync.accessChanged(['u2'])
+    expect(signals).toEqual([{ users: ['u1'] }, { users: ['u2'] }])
+  })
+
+  it('userTags gives the caller tags by the rules', async () => {
+    const { sync } = setup()
+    const Notes = sync.publish<Note>(notesDef, accessRules)
+    expect(await Notes.userTags(ctx)).toEqual(['projectId:p1', 'projectId:p2'])
+  })
+
   it('a string scope is added to membershipFields once', () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, { ...accessRules, membershipFields: ['projectId', 'kind'] })
@@ -344,7 +361,7 @@ describe('mongoSyncServer', () => {
     expect(Object.keys(Notes).sort()).toEqual(
       [
         'backfill', 'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
-        'insertMany', 'insertOne', 'replaceOne', 'retag', 'source', 'updateMany', 'updateOne',
+        'insertMany', 'insertOne', 'replaceOne', 'retag', 'source', 'updateMany', 'updateOne', 'userTags',
       ].sort(),
     )
     expect('retagDocs' in (Notes.hooks as object)).toBe(false)
