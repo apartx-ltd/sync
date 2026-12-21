@@ -1188,6 +1188,47 @@ describe('mongoSource by tags', () => {
     expect((await drain(source, { user: 'u2' }, null, 10)).pages.flat()).toEqual(['b'])
   })
 
+  it('an update moving a doc to another owner: the old owner gets a delete from its checkpoint, the new one the doc', async () => {
+    const { source, collection, put, settle, db } = await setup()
+    await put(note('a'))
+    settle()
+    const u1 = await drain(source, { user: 'u1' }, null, 10)
+    const u2 = await drain(source, { user: 'u2' }, null, 10)
+    expect([u1.pages.flat(), u2.pages.flat()]).toEqual([['a'], []])
+    await tracked(source).updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })
+    settle()
+    expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ owner: 'u2', _tags: ['owner:u2'] })
+    expect((await db.collection('sync-removals').find({}).toArray()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    const old = await pull(source, u1.cp, 's1', { user: 'u1' })
+    expect([deleted(old.changes), live(old.changes)]).toEqual([['a'], []])
+    const now = await pull(source, u2.cp, 's1', { user: 'u2' })
+    expect([deleted(now.changes), live(now.changes)]).toEqual([[], ['a']])
+  })
+
+  it('death in the middle: a tagging that never lands leaves the doc hidden; the old owner gets a delete, no one the doc', async () => {
+    const { source, collection, put, settle } = await setup()
+    await put(note('a'))
+    settle()
+    const u1 = await drain(source, { user: 'u1' }, null, 10)
+    const u2 = await drain(source, { user: 'u2' }, null, 10)
+    // Every stamp of the tagging misses.
+    const failing = new Proxy(collection, {
+      get(c, key) {
+        if (key === 'updateOne') return async () => ({ acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null })
+        const v = Reflect.get(c, key)
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const w = tracked({ options: { ...source.options, collection: failing } })
+    await expect(w.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })).rejects.toMatchObject({ code: 'retry' })
+    settle()
+    expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ owner: 'u2', _tags: ['~retag'] })
+    const old = await pull(source, u1.cp, 's1', { user: 'u1' })
+    expect([deleted(old.changes), live(old.changes)]).toEqual([['a'], []])
+    expect((await pull(source, u2.cp, 's1', { user: 'u2' })).changes).toEqual([])
+    for (const user of ['u1', 'u2']) expect((await drain(source, { user }, null, 10)).pages.flat()).toEqual([])
+  })
+
   it('a caller without tags gets an empty page that ends the stream, no error', async () => {
     const { source, put, settle } = await setup({ snapshotIndex: { n: 1 } })
     await put(note('a'))

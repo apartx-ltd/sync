@@ -407,11 +407,13 @@ describe('tracked tags: unreadable values and late settles', () => {
   })
 
   it('an update that leaves an unreadable value in a rule field throws TagError, leaves the doc hidden and releases the number', async () => {
-    const { t, real, put, signals, target } = setup()
+    const { t, real, put, signals, events, target } = setup()
     await put({ _id: 'a', owner: 'u1' })
     await expect(t.updateOne({ _id: 'a' as any }, { $set: { owner: bad } })).rejects.toBeInstanceOf(TagError)
     const doc = await real.findOne({ _id: 'a' as any })
     expect(doc).toMatchObject({ owner: bad, _tags: ['~retag'] })
+    // Its departure from the tags it had was logged before the write: readers of `owner:u1` get a delete.
+    expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
     // The doc left the tags it had: they are signalled; the reserved tag is no one's.
     expect(signals).toEqual([['owner:u1']])
     expect(await target.options.numbers.safe('notes')).toBeGreaterThanOrEqual(doc!._n)
@@ -431,7 +433,8 @@ describe('tracked tags: unreadable values and late settles', () => {
     await expect(many.updateMany({}, { $set: { title: 'y', owner: 'u9' } })).rejects.toBeInstanceOf(TagError)
     const docs = await real.find({}).sort({ _id: 1 }).toArray()
     expect(docs.map((d) => d._tags)).toEqual([['owner:u9'], ['~retag'], ['owner:u9']])
-    expect(signals.flat()).toEqual(expect.arrayContaining(['owner:u1', 'owner:u3', 'owner:u9']))
+    // The failed doc left `owner:u2` (it is hidden now): its readers are signalled too.
+    expect(signals.flat()).toEqual(expect.arrayContaining(['owner:u1', 'owner:u2', 'owner:u3', 'owner:u9']))
   })
 
   /** A collection whose first `updateOne` (the settle's stamp) is preceded by `before`: another writer got there first. */
@@ -474,13 +477,130 @@ describe('tracked tags: unreadable values and late settles', () => {
     expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _tags: 1 } })).toEqual({ _id: 'a', _tags: [] })
   })
 
-  it('a doc moved to the number of the settle is answered, and passed to the signal, under that number', async () => {
+  // The doc `hooks.updated` gets is signalled by its tags only: its number is not observable there.
+  it('a doc moved to the number of the settle is answered under that number', async () => {
     const { t, real, put } = interfering((r) => r.updateOne({ _id: 'a' }, { $set: { _n: 1_000_000 } }))
     await put({ _id: 'a', owner: 'u1' })
     const after = await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _n: 1, _tags: 1 } })
     const stored = await real.findOne({ _id: 'a' as any })
     expect(stored!._n).toBeGreaterThan(1_000_000)
     expect(after).toEqual({ _id: 'a', _n: stored!._n, _tags: ['owner:u2'] })
+  })
+
+  it('overtake: a numbered write landing between the hiding write and the tagging is kept, the doc is tagged by its fields, none stays hidden', async () => {
+    let numbers!: TrackedTarget['options']['numbers']
+    let seen: unknown
+    let overtaker = 0
+    // Writer B, through the raw driver with a number of its own, right before the tagging's first stamp.
+    const { t, real, put, events, signals, target } = interfering(async (r) => {
+      const n = await numbers.take('notes')
+      try {
+        seen = (await r.findOne({ _id: 'a' }))?._tags
+        await r.updateOne({ _id: 'a' }, { $set: { title: 'B', _n: n } })
+        overtaker = n
+      } finally {
+        await numbers.release('notes', n)
+      }
+    })
+    numbers = target.options.numbers
+    await put({ _id: 'a', owner: 'u1', title: 'A' })
+    expect(await t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })).toBe(1)
+    expect(seen).toEqual(['~retag'])
+    const stored = await real.findOne({ _id: 'a' as any })
+    expect(stored).toMatchObject({ owner: 'u2', title: 'B', ...tagsOf('u2') })
+    // Moved past B's number: readers that passed it while the doc was hidden still get the doc.
+    expect(stored!._n).toBeGreaterThan(overtaker)
+    expect(await real.countDocuments({ _tags: '~retag' })).toBe(0)
+    expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    expect(signals).toEqual([['owner:u1', 'owner:u2']])
+  })
+
+  it('death in the middle: a tagging that never lands rejects with retry, the doc stays hidden, its departure is logged and its number released', async () => {
+    const base = setup()
+    // Every stamp of the tagging misses, as if a writer always got there first.
+    const collection = new Proxy(base.real, {
+      get(c, key) {
+        if (key === 'updateOne') return async () => ({ acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null })
+        const v = Reflect.get(c, key)
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const t = tracked({ options: { ...base.target.options, collection } }, { signal: (k) => base.signals.push([...k].sort()) })
+    await base.put({ _id: 'a', owner: 'u1', title: 'A' })
+    await expect(t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })).rejects.toMatchObject({ code: 'retry' })
+    const doc = await base.real.findOne({ _id: 'a' as any })
+    expect(doc).toMatchObject({ owner: 'u2', _tags: ['~retag'] })
+    expect((await base.events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    expect(base.signals.flat()).toEqual(['owner:u1'])
+    expect(await base.target.options.numbers.safe('notes')).toBeGreaterThanOrEqual(doc!._n)
+  })
+})
+
+describe('hide then tag on every update path', () => {
+  it('$push to a rule array: the tags are recomputed from the array as written', async () => {
+    const { real, target, signals, events } = setup()
+    const rules = tagRules({ access: [{ field: 'participants', values: () => [] }] })
+    const t = tracked({ options: { ...target.options, rules } }, { signal: (k) => signals.push([...k].sort()) })
+    await real.insertOne({ _id: 'a', participants: ['u1', 'u2'], _tags: ['participants:u1', 'participants:u2'], _tv: 1 } as any)
+    expect(await t.updateOne({ _id: 'a' as any }, { $push: { participants: 'u3' } } as any)).toBe(1)
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject({
+      participants: ['u1', 'u2', 'u3'],
+      _tags: ['participants:u1', 'participants:u2', 'participants:u3'],
+      _tv: 1,
+    })
+    expect((await events()).map((e) => e.tags)).toEqual([['participants:u1', 'participants:u2']])
+    expect(signals).toEqual([['participants:u1', 'participants:u2', 'participants:u3']])
+  })
+
+  it("findOneAndUpdate 'after' with _tags in the projection answers the final tags of an existing doc", async () => {
+    const { t, put } = setup()
+    await put({ _id: 'a', owner: 'u1', title: 't' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _tags: 1, owner: 1 } })).toEqual({
+      _id: 'a',
+      owner: 'u2',
+      _tags: ['owner:u2'],
+    })
+  })
+
+  it('updateMany over three docs touching the rules: each is tagged, each departure logged', async () => {
+    const { t, real, put, signals, events } = setup()
+    await put({ _id: 'a', owner: 'u1' }, { _id: 'b', owner: 'u2' }, { _id: 'c', owner: 'u3' })
+    expect(await t.updateMany({}, { $set: { owner: 'u9' } })).toBe(3)
+    expect((await real.find({}).sort({ _id: 1 }).toArray()).map((d) => [d._id, d._tags])).toEqual([
+      ['a', ['owner:u9']],
+      ['b', ['owner:u9']],
+      ['c', ['owner:u9']],
+    ])
+    expect((await events()).map((e) => [e.id, e.tags]).sort()).toEqual([['a', ['owner:u1']], ['b', ['owner:u2']], ['c', ['owner:u3']]])
+    expect(signals.flat().sort()).toEqual(['owner:u1', 'owner:u2', 'owner:u3', 'owner:u9'])
+  })
+
+  it('bulkWrite: only the update touching the rules hides and tags its doc; both land', async () => {
+    const { t, real, put, spy, events } = setupSpied()
+    await put({ _id: 'a', owner: 'u1', title: 't' }, { _id: 'b', owner: 'u1', title: 't' })
+    spy.reset()
+    const r = await t.bulkWrite([
+      { updateOne: { filter: { _id: 'a' }, update: { $set: { owner: 'u2' } } } },
+      { updateOne: { filter: { _id: 'b' }, update: { $set: { title: 'x' } } } },
+    ])
+    expect(r).toMatchObject({ matchedCount: 2, modifiedCount: 2 })
+    // One stamp of the tagging: for `a` alone.
+    expect(spy.calls.updateOne).toBe(1)
+    expect((await real.find({}).sort({ _id: 1 }).toArray()).map((d) => [d.owner, d.title, d._tags])).toEqual([
+      ['u2', 't', ['owner:u2']],
+      ['u1', 'x', ['owner:u1']],
+    ])
+    expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+  })
+
+  it("an insert through tracked() overwrites the caller's _tags and _tv", async () => {
+    const { t, real } = setup()
+    await t.insertOne({ _id: 'a', owner: 'u1', _tags: ['owner:u9', '~retag'], _tv: 7 })
+    await t.insertMany([{ _id: 'b', owner: 'u2', _tags: ['public'], _tv: 0 }])
+    expect((await real.find({}).sort({ _id: 1 }).toArray()).map((d) => [d._tags, d._tv])).toEqual([
+      [['owner:u1'], 1],
+      [['owner:u2'], 1],
+    ])
   })
 })
 

@@ -1,7 +1,7 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { Liveness } from './numbers'
-import { RETAG, TAGS, TAGS_VERSION } from './tags'
+import { RETAG, TAGS, TAGS_VERSION, heldTags } from './tags'
 import type { TrackedTarget } from './tracked'
 
 /** Attempts at tagging a doc that still carries `RETAG` before `settleTags` gives up (the doc stays hidden). */
@@ -116,7 +116,8 @@ export interface WriteHooks {
    * when it is `t`'s; a doc another write overtook (its number is not `t`'s) moves to `t`'s number (via `ahead`,
    * under `assertAlive`), so readers that passed the other number while the doc was hidden still get it.
    * A miss (a write landed between) reads again, up to 20 times, then throws `SyncError('retry')`, the doc left
-   * hidden. Answers the stamp, or `null` when the doc is gone or no longer hidden.
+   * hidden. Answers the stamp and `n`, the final number the doc carries (`t`'s number at the stamp, a fresh one
+   * when the stamp had to move the doc past an overtaking write), or `null` when the doc is gone or no longer hidden.
    */
   settleTags(id: unknown, t: WriteTicket, o?: { session?: ClientSession }): Promise<{ _tags: string[]; _tv: number; n: number } | null>
   /**
@@ -162,10 +163,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   for (const f of [...(rules ? [TAGS, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
 
   /** The doc's tags a user may hold (a reserved `~` tag is no one's). */
-  const visibleTags = (doc: Record<string, unknown> | null | undefined): string[] => {
-    const v = doc?.[TAGS]
-    return Array.isArray(v) ? v.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : []
-  }
+  const visibleTags = (doc: Record<string, unknown> | null | undefined): string[] => heldTags(doc?.[TAGS])
 
   const emit = (docs: Record<string, unknown>[]) => {
     if (!o.signal) return

@@ -5,6 +5,10 @@ export const TAGS_VERSION = '_tv'
 /** A doc whose tags are being recomputed: no user holds it, so the doc is hidden meanwhile. */
 export const RETAG = '~retag'
 
+/** The tags of a stored `_tags` value a user may hold: strings outside the reserved `~` prefix (`RETAG` is no one's). */
+export const heldTags = (tags: unknown): string[] =>
+  Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : []
+
 const MAX_TAG_LENGTH = 512
 
 export interface AccessRule<Ctx> {

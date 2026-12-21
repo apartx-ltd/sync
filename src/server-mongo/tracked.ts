@@ -19,7 +19,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { SyncError, type Doc } from '../protocol'
 import type { Numbers } from './numbers'
 import type { Removals } from './removals'
-import { TAGS, TAGS_VERSION, type TagRules } from './tags'
+import { TAGS, TAGS_VERSION, heldTags, type TagRules } from './tags'
 import { writeHooks, type WriteTicket } from './write-hooks'
 
 /** What `tracked()` needs from a source; `mongoSource` provides it. */
@@ -379,8 +379,6 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     }
   }
 
-  const realTags = (tags: unknown): string[] => (Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : [])
-
   /**
    * The doc as a write answered it (hidden by the write), tagged by `settleTags`: the tags, the rules version and the
    * number it stamped in place of the hiding ones (fields the doc holds only). When another writer settled the doc
@@ -393,7 +391,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       s = await hooks.settleTags(id, ticket, session ? { session } : {})
       if (!s) {
         const now = await collection.findOne({ _id: id }, { projection: { [TAGS]: 1, [TAGS_VERSION]: 1, [numberField]: 1 }, ...(session ? { session } : {}) })
-        s = now ? { _tags: realTags(now[TAGS]), _tv: now[TAGS_VERSION], n: now[numberField] } : { _tags: realTags(doc[TAGS]) }
+        s = now ? { _tags: heldTags(now[TAGS]), _tv: now[TAGS_VERSION], n: now[numberField] } : { _tags: heldTags(doc[TAGS]) }
       }
     } catch (e) {
       if (before) hooks.removed([before as Doc])
