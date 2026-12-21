@@ -432,12 +432,15 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     await assert.rejects(() => Notes.updateAsync('a', { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)
     assert.deepEqual((await raw('a'))!._tags, ['~retag'])
     assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
+    // Its departure from ownerId:u1 is logged before the write.
+    assert.deepEqual((await removals()).map((e) => [e.id, e.tags]), [['a', ['ownerId:u1']]])
     // The same through an upsert that finds the doc.
     await Notes.untracked().insertOne({ ...TAGGED, _id: 'b', ownerId: 'u1', slug: 's' } as any)
     events.length = 0
     await assert.rejects(() => Notes.upsertAsync({ slug: 's' }, { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)
     assert.deepEqual((await raw('b'))!._tags, ['~retag'])
     assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
+    assert.deepEqual((await removals()).map((e) => [e.id, e.tags]), [['a', ['ownerId:u1']], ['b', ['ownerId:u1']]])
   })
 
   it('writes to an unpublished collection throw with its name', async () => {

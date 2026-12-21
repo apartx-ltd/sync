@@ -9,10 +9,15 @@ const NAME = 'apartx:sync/signal'
 const subscribe = (userId: string | null) => {
   const calls: any[] = []
   const stops: (() => void)[] = []
+  const ids = new Set<string>()
   const sub = {
     userId,
-    added: (...a: any[]) => calls.push(['added', ...a]),
-    changed: (...a: any[]) => calls.push(['changed', ...a]),
+    added: (...a: any[]) => (ids.add(a[1]), calls.push(['added', ...a])),
+    // As Meteor's: a change of a doc never added throws.
+    changed: (...a: any[]) => {
+      if (!ids.has(a[1])) throw new Error(`changed() of a doc never added: ${a[1]}`)
+      calls.push(['changed', ...a])
+    },
     ready: () => calls.push(['ready']),
     onStop: (f: () => void) => stops.push(f),
   }
@@ -336,6 +341,73 @@ describe('signal publication', () => {
     await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
     Sync.server.changed(n)
     assert.deepEqual(woken(s.calls), [n])
+    s.stop()
+  })
+
+  it('a context that refuses the user at the first read lets it in on a later accessChanged', async () => {
+    let refuse = true
+    await setup({ context: (userId: string) => (refuse ? null : { userId }) })
+    const s = subscribe('u1')
+    await s.done
+    assert.deepEqual(s.calls, [['ready']])
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    // Still refused: a refresh shows and wakes nothing.
+    Sync.accessChanged(['u1'])
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(s.calls, [['ready']])
+    refuse = false
+    Sync.accessChanged(['u1'])
+    await until(() => woken(s.calls).length === 1)
+    assert.deepEqual(s.calls.slice(1), [
+      ['added', 'apartx:sync/signals', n, { n: 0 }],
+      ['changed', 'apartx:sync/signals', n, { n: 1 }],
+    ])
+    // Its tags are in force: a write under them wakes it.
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.deepEqual(woken(s.calls), [n, n])
+    s.stop()
+  })
+
+  it('a context that throws at the first read lets the user in on a later accessChanged', async () => {
+    const errors: any[] = []
+    let fail = true
+    await setup({ onError: (e: any) => errors.push(e), context: (userId: string) => {
+      if (fail) throw new Error('boom')
+      return { userId }
+    } })
+    const s = subscribe('u1')
+    await s.done
+    assert.deepEqual(s.calls, [['ready']])
+    assert.equal(errors.length, 1)
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.deepEqual(s.calls, [['ready']])
+    fail = false
+    Sync.accessChanged(['u1'])
+    await until(() => woken(s.calls).length === 1)
+    await Notes.insertAsync({ ownerId: 'u2', projectId: 'p1' })
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.deepEqual(woken(s.calls), [n, n])
+    assert.equal(errors.length, 1)
+    s.stop()
+  })
+
+  it('a collection published after the subscription stays out of it, through a refresh too', async () => {
+    const errors: any[] = []
+    await setup({ onError: (e: any) => errors.push(e) })
+    const s = subscribe('u1')
+    await s.done
+    const late = 't_' + Random.id()
+    const Late = new Sync.Collection<any>(late, { scope: true })
+    Late.publish(rules)
+    await Sync.ensureIndexes()
+    Sync.accessChanged(['u1'])
+    await until(() => woken(s.calls).length === 1)
+    assert.deepEqual(woken(s.calls), [n])
+    await Late.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    Sync.server.changed(late)
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(woken(s.calls), [n])
+    assert.deepEqual(errors, [])
     s.stop()
   })
 

@@ -9,11 +9,16 @@ type Sets = Map<string, Set<string> | null>
 
 const report = (err: unknown) => (currentConfig().onError ?? ((e: unknown) => console.error(e)))(err, {})
 
-/** The tags of the user of `ctx` per published collection, by the collection's `userTags`; undefined once stopped. */
-async function tagSets(ctx: Ctx, stopped: () => boolean): Promise<Sets | undefined> {
+/**
+ * The tags of the user of `ctx` per collection of `names`, by the collection's `userTags`; undefined once stopped.
+ * Only over `names`: a collection published after the subscription has no signal doc in it.
+ */
+async function tagSets(ctx: Ctx, names: readonly string[], stopped: () => boolean): Promise<Sets | undefined> {
   const next: Sets = new Map()
-  for (const [name, p] of published()) {
+  for (const name of names) {
     if (stopped()) return undefined
+    const p = published().get(name)
+    if (!p) continue
     next.set(name, p.source.rules ? new Set(await p.userTags(ctx)) : null)
   }
   return next
@@ -29,12 +34,20 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
   if (!userId || currentConfig().methods === false) return this.ready()
 
   // Subscribed before the context and the tags are read: events of the meantime (an `accessChanged` of the user
-  // included) are buffered, none is lost.
+  // included) are buffered, none is lost. The collections are the ones published now; the signal docs are added
+  // once the user is let in (at the first read, or at the first refresh after a refusal).
   let sets: Sets | undefined
-  let names: string[] = []
+  const names = [...published().keys()]
   const counters = new Map<string, number>()
   const pending: SignalEvent[] = []
   let stopped = false
+  const show = () => {
+    for (const name of names) {
+      if (counters.has(name)) continue
+      this.added(SIGNALS, name, { n: 0 })
+      counters.set(name, 0)
+    }
+  }
   const wake = (name: string) => {
     const n = (counters.get(name) ?? 0) + 1
     counters.set(name, n)
@@ -52,13 +65,16 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
       let next: Sets | undefined
       try {
         const fresh = await contextFor(userId)
-        next = fresh === null ? new Map() : await tagSets(fresh, () => stopped)
+        next = fresh === null ? new Map() : await tagSets(fresh, names, () => stopped)
       } catch (err) {
         report(err)
         next = new Map(names.map((name) => [name, null]))
       }
       if (stopped || !next) return
       sets = next
+      // Refused before and still refused: nothing shown, nothing to wake.
+      if (next.size === 0 && counters.size === 0) return
+      show()
       for (const name of names) wake(name)
     }).catch(report)
   }
@@ -83,27 +99,18 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
     unsubscribe()
   })
 
-  // No context (refused or failed) or failed tags: ready and silent.
-  const silent = () => {
-    stopped = true
-    unsubscribe()
-    return this.ready()
-  }
+  // No context (refused or failed) or failed tags: ready and silent, no signal docs. The listener stays: a later
+  // `accessChanged` of the user reads the context again and may let it in.
   let first: Sets | undefined
   try {
     const ctx = await contextFor(userId)
-    if (ctx === null) return silent()
-    first = await tagSets(ctx, () => stopped)
+    first = ctx === null ? new Map() : await tagSets(ctx, names, () => stopped)
+    if (ctx !== null && first) show()
   } catch (err) {
     report(err)
-    return silent()
+    first = new Map()
   }
   if (stopped || !first) return
-  names = [...first.keys()]
-  for (const name of names) {
-    this.added(SIGNALS, name, { n: 0 })
-    counters.set(name, 0)
-  }
   sets = first
   this.ready()
   for (const event of pending.splice(0)) notify(event)
