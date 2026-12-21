@@ -72,6 +72,24 @@ describe('tracked replacement', () => {
     expect(await events()).toHaveLength(1)
   })
 
+  it("a replacement without an _id keeps the tag of an _id rule and logs no departure; an upsert replace inserts with it", async () => {
+    const { real, target, signals, events } = setup()
+    const rules = tagRules({ access: [{ field: '_id', values: () => [] }] })
+    const t = tracked({ options: { ...target.options, rules } }, { signal: (k) => signals.push([...k].sort()) })
+    await t.insertOne({ _id: 'u1', name: 'a' })
+    expect(await real.findOne({ _id: 'u1' as any })).toMatchObject({ _tags: ['_id:u1'] })
+    expect(await t.replaceOne({ _id: 'u1' as any }, { name: 'b' })).toBe(1)
+    expect(await real.findOne({ _id: 'u1' as any })).toMatchObject({ name: 'b', _tags: ['_id:u1'], _tv: 1 })
+    expect(await events()).toEqual([])
+    expect(await t.replaceOne({ _id: 'u2' as any }, { name: 'c' }, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'u2' as any })).toMatchObject({ name: 'c', _tags: ['_id:u2'], _tv: 1 })
+    // The bare replacement form of updateOne goes the same way.
+    expect(await t.updateOne({ _id: 'u3' as any }, { name: 'd' } as any, { upsert: true })).toBe(1)
+    expect(await real.findOne({ _id: 'u3' as any })).toMatchObject({ _tags: ['_id:u3'] })
+    expect(await events()).toEqual([])
+    expect(signals).toEqual([['_id:u1'], ['_id:u1'], ['_id:u2'], ['_id:u3']])
+  })
+
   it('replaceOne cannot set the tags itself: the rules tag the doc', async () => {
     const { t, real, put } = setup()
     await put({ _id: 'a', owner: 'u1' })

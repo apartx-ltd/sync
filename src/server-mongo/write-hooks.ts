@@ -125,8 +125,13 @@ export interface WriteHooks {
    * `replace` and `settleTags` stamp. Throws `TagError` on a value the rules cannot read. Without tag rules: no tags.
    */
   tagsOf(doc: Record<string, unknown>): { _tags: string[]; _tv: number }
-  /** The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. */
-  replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
+  /**
+   * The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. A replacement
+   * usually has no `_id` (MongoDB keeps the stored one, or an upsert takes the filter's): pass that `_id` as `id`
+   * (the doc read, or the one an upsert inserts under), so a rule on `_id` tags it. The doc's own `_id` wins; `id`
+   * only tags, it is not added to the replacement.
+   */
+  replace(doc: Record<string, unknown>, t: Stamp, o?: { id?: unknown }): Record<string, unknown>
   /** The filter that makes the write conditional: the doc still carries the number it was read with. */
   unchanged(before: Doc): Record<string, unknown>
   /**
@@ -567,11 +572,13 @@ export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: str
       return stamped
     },
 
-    replace(doc, t) {
+    replace(doc, t, opts = {}) {
       if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
         throw new Error('replacement document required')
       }
-      return tagged({ ...doc, [updatedAt]: new Date(now()), [numberField]: t.n })
+      const stamped = { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      if (!rules) return stamped
+      return { ...stamped, ...tagsOf(opts.id === undefined ? stamped : { _id: opts.id, ...stamped }) }
     },
 
     async leaving(before, t, opts = {}) {

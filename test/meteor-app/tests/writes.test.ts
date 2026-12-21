@@ -427,6 +427,20 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }, { collection: n, keys: ['ownerId:u2'] }])
   })
 
+  it('a replacement without an _id keeps the tag of an _id rule, by update and by an upsert that inserts', async () => {
+    const Profiles = new Sync.Collection<any>('t_' + Random.id())
+    Profiles.publish({ access: [{ field: '_id', values: () => [] }] })
+    await Profiles.insertAsync({ _id: 'u1', name: 'a' })
+    assert.equal(await Profiles.updateAsync('u1', { name: 'b' }), 1)
+    const doc = await Profiles.untracked().findOne({ _id: 'u1' } as any)
+    assert.deepEqual([doc!.name, doc!._tags, doc!._tv], ['b', ['_id:u1'], 1])
+    await Profiles.upsertAsync('u2', { name: 'c' })
+    const inserted = await Profiles.untracked().findOne({ _id: 'u2' } as any)
+    assert.deepEqual([inserted!.name, inserted!._tags], ['c', ['_id:u2']])
+    const rep: any = await Profiles.upsertAsync({ name: 'z' }, { name: 'z' })
+    assert.deepEqual((await Profiles.untracked().findOne({ _id: rep.insertedId } as any))!._tags, [`_id:${rep.insertedId}`])
+  })
+
   it('an update whose new tags cannot be read leaves the doc hidden, signals the tags it left and throws', async () => {
     await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     await assert.rejects(() => Notes.updateAsync('a', { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)

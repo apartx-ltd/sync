@@ -248,7 +248,8 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const sel = (Mongo.Collection as unknown as MeteorCollectionStatics)._rewriteSelector(selector)
     const replacement = !Object.keys(modifier ?? {}).some((k) => k.startsWith('$'))
     if (opts.multi) return this.#updateMulti(sel, modifier, replacement, opts)
-    const stamp = (t: { n: number }) => (replacement ? hooks.replace(modifier, t) : hooks.update(modifier, t))
+    // A replacement is tagged under the `_id` of the doc it replaces (a rule on `_id` included).
+    const stamp = (t: { n: number }, id?: string) => (replacement ? hooks.replace(modifier, t, { id }) : hooks.update(modifier, t))
     stamp(PROBE)
     const moves = replacement || hooks.moves(modifier)
     const { upsert: _, ...rest } = opts
@@ -258,7 +259,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         const [before] = await this.#project(sel)
         if (!before) {
           if (!opts.upsert) return opts._returnObject ? { numberAffected: 0 } : 0
-          const inserted = await this.#upsertInsert(sel, stamp(ticket), replacement, opts, ticket)
+          const inserted = await this.#upsertInsert(sel, modifier, (id) => stamp(ticket, id), replacement, opts, ticket)
           // A doc of the selector appeared since the read: it is written as an update, from a read of it.
           if (inserted === AGAIN) continue
           return inserted
@@ -268,7 +269,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         ticket.assertAlive([before._id])
         // Applies only while the doc holds the number and tracked fields read; otherwise (changed, or gone from the
         // selector) it reads again.
-        const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket), rest)
+        const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket, before._id), rest)
         if (!count(result)) continue
         if (moves) {
           // A write that can change the doc's tags hid it: it is tagged before the number goes. Should that fail,
@@ -476,18 +477,26 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
    * No doc matched the read before the write: inserts under a string `_id` and signals the inserted doc. The write
    * only inserts (its filter also asks for a negative change number, which no doc carries), so it never updates a
    * doc it did not read. A duplicate key on a doc the selector now matches answers AGAIN, and the caller writes that
-   * doc as an update (`ahead`, its departure logged); any other duplicate key is the caller's error.
+   * doc as an update (`ahead`, its departure logged); any other duplicate key is the caller's error. `stamp` stamps
+   * the modifier under the `_id` the doc is inserted with (a replacement is tagged under it).
    */
-  async #upsertInsert(sel: Record<string, any>, stamped: Record<string, any>, replacement: boolean, options: any, ticket: WriteTicket): Promise<any> {
+  async #upsertInsert(
+    sel: Record<string, any>,
+    modifier: any,
+    stamp: (id: string) => Record<string, any>,
+    replacement: boolean,
+    options: any,
+    ticket: WriteTicket,
+  ): Promise<any> {
     const hooks = this.hooks
-    const doc = { ...stamped }
     const fromSelector = typeof sel._id === 'string' ? sel._id : typeof sel._id?.$eq === 'string' ? sel._id.$eq : undefined
-    const own = replacement ? doc._id : doc.$setOnInsert?._id
+    const own = replacement ? modifier._id : modifier.$setOnInsert?._id
     let id = fromSelector ?? (typeof own === 'string' ? own : undefined)
     if (id === undefined) {
       if (sel._id !== undefined || own !== undefined) throw new SyncError('bad_request', 'upsert needs a string _id')
-      id = typeof options.insertedId === 'string' ? options.insertedId : this.#internals()._makeNewID()
+      id = typeof options.insertedId === 'string' ? (options.insertedId as string) : this.#internals()._makeNewID()
     }
+    const doc = { ...stamp(id as string) }
     // The insert attempt is pinned to `id`, so it never updates a doc of the selector that appeared meanwhile;
     // the `_id` it carries in the filter is the inserted doc's (Mongo and Meteor both take it from there).
     let filter = sel

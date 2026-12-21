@@ -493,11 +493,13 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       const before = await readOne(filter, opts, projection)
       if (!before) {
         if (!opts.upsert) return { matched: 0 }
-        const after = await insertMissing(filter, (doc as Document)._id, opts, ticket, projection, false, (f, w) => collection.findOneAndReplace(f, hooks.replace(doc, ticket), w))
+        // Tagged under the `_id` it is inserted with: the filter's when a string, else its own (see requireUpsertId).
+        const id = typeof (filter as Document)._id === 'string' ? (filter as Document)._id : (doc as Document)._id
+        const after = await insertMissing(filter, (doc as Document)._id, opts, ticket, projection, false, (f, w) => collection.findOneAndReplace(f, hooks.replace(doc, ticket, { id }), w))
         return after === AGAIN ? AGAIN : { matched: 0, upsertedId: after._id }
       }
       await ticket.ahead([before as Doc])
-      const replacement = hooks.replace(doc, ticket)
+      const replacement = hooks.replace(doc, ticket, { id: before._id })
       // The replacement names every tracked field it keeps: a departure is logged only when one changes.
       if (scopeFields.some((f) => !isDeepStrictEqual(before[f], replacement[f]))) await hooks.leaving([before as Doc], ticket, { session: opts.session })
       ticket.assertAlive([before._id])
