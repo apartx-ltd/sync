@@ -98,6 +98,66 @@ async function setup(
 const safeOf = (numbers: SteppableNumbers) => numbers.safe('notes')
 
 describe('liveness of a writer that was reaped and resumed', () => {
+  it('a hidden doc another write overtook while its writer was reaped reaches its new owner once tagged', async () => {
+    let s!: Awaited<ReturnType<typeof setup>>
+    let reader!: { pull(): Promise<string[]> }
+    let overtakenAt: number | undefined
+    s = await setup({
+      collection: (c, { stall }) =>
+        intercepted(c, {
+          async findOneAndUpdate(args, call) {
+            const r = await call()
+            if (overtakenAt !== undefined) return r
+            // A's write landed, the doc hidden under its number N; A pauses past the window and is reaped.
+            await stall({ tick: false })
+            // B, another process, overtakes with an update that leaves the rules alone: the doc takes B's number M,
+            // still hidden, and M goes.
+            const other = tracked({ options: { ...s.target(s.real).options, numbers: s.reaper } })
+            await other.updateOne({ _id: 'a' as any }, { $set: { title: 'b' } })
+            overtakenAt = (await s.doc('a'))!._n
+            expect((await s.doc('a'))!._tags).toEqual(['~retag'])
+            // A reader of the new owner drains past M meanwhile and sees nothing.
+            expect(await reader.pull()).toEqual([])
+            expect(await safeOf(s.reaper)).toBeGreaterThanOrEqual(overtakenAt!)
+            // A resumes: its heartbeat fires.
+            await s.writer.tick()
+            return r
+          },
+        }),
+    })
+    const source = mongoSource<{ user: string }, Doc>({
+      collection: s.real,
+      access: [{ field: 'owner', values: (c) => [c.user] }],
+      membershipFields: ['scope'],
+      removals: s.removals,
+      numbers: s.reaper,
+    })
+    for (const key of source.requiredIndexes()) await s.real.createIndex(key)
+    let cp: unknown = null
+    reader = {
+      async pull() {
+        const seen: string[] = []
+        for (let i = 0; i < 20; i++) {
+          const r = await source.pull({ user: 'u2' }, { scope: null, checkpoint: cp, limit: 100 })
+          for (const c of r.changes) if ('doc' in c) seen.push(c.id)
+          cp = r.checkpoint
+          if (!r.hasMore) break
+        }
+        return seen
+      },
+    }
+    await s.real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0, ...U1 })
+    expect(await reader.pull()).toEqual([])
+    // A moves the doc to u2: hidden, then tagged.
+    await s.t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })
+    const after = (await s.doc('a'))!
+    expect(after).toMatchObject({ owner: 'u2', title: 'b', _tags: ['owner:u2'] })
+    // Moved off the number the reader passed while the doc was hidden.
+    expect(after._n).toBeGreaterThan(overtakenAt!)
+    expect((await s.record())!.pending).toEqual([])
+    expect(await reader.pull()).toEqual(['a'])
+  })
+
   it('a ticket taken before the reap does not write after the resumed heartbeat (the gap)', async () => {
     let s!: Awaited<ReturnType<typeof setup>>
     s = await setup({

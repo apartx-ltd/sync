@@ -1131,7 +1131,7 @@ class Simulation {
           // The tags stamped on a doc a write hid (`settleTags`) pass without a gate: a gate draws from the run's
           // random stream, and every pinned seed's history would change. Parking between the hiding write and the
           // tags is the overtake case, a profile of its own.
-          const tagging = prop === 'updateOne' && !!set && Object.keys(set).sort().join() === '_tags,_tv'
+          const tagging = prop === 'updateOne' && !!set && '_tags' in set && '_tv' in set && Object.keys(set).every((k) => ['_tags', '_tv', '_n'].includes(k))
           if (!tagging) await sim.gate('write', proc)
           // A late write stamped again: only the number is set, on docs still carrying the late one.
           const restamp = prop === 'updateMany' && !!set && Object.keys(set).join() === '_n'
@@ -1228,9 +1228,21 @@ class Simulation {
     let changed = false
     for (const id of [...new Set(list)].sort()) {
       const stored = await raw.findOne(byId(id))
+      // A doc a write hid until it is tagged (`settleTags`) is no new version: the version that counts is the one the
+      // tags make visible. Its number still never goes down (S1).
+      if (stored && hidden(stored)) {
+        const n = stored._n
+        const was = this.serverN.get(id)
+        if (typeof n === 'number') {
+          if (was !== undefined && n < was) this.pendingViolation ??= new Violation(`S1 doc ${id} went from _n ${was} down to ${n} on the server (${task?.label ?? 'no task'})`)
+          this.serverN.set(id, Math.max(was ?? n, n))
+        }
+        if (process.env.SIM_TRACE) appendFileSync(process.env.SIM_TRACE, `landed ${task?.label ?? '-'} n=${task?.n} ${id}: hidden at _n ${n}\n`)
+        changed = true
+        continue
+      }
       let doc: Note | null = null
-      // A doc a write hid until it is tagged again is visible to no one: as good as absent.
-      if (stored && !hidden(stored)) {
+      if (stored) {
         const { updatedAt: _, _tags: __, _tv: ___, ...rest } = stored as StoredNote
         doc = rest as Note
       }
@@ -3089,6 +3101,7 @@ class Simulation {
       // Progress: every write ended and every repair a live process kept was done on its ticks: nothing in flight.
       const left = (await this.db!.collection<{ _id: string; pending?: { n: number }[] }>('sync-numbers').findOne({ _id: 'notes' }))?.pending ?? []
       if (left.length > 0) throw new Violation(`quiescence: numbers ${left.map((p) => p.n).join(', ')} stay in flight after every write ended`)
+      await this.checkNoneHidden('after every write ended')
       await this.checkStep()
     }
     await this.ghostProbe()
@@ -3136,7 +3149,18 @@ class Simulation {
     await this.checkQuiet()
   }
 
+  /**
+   * MongoDB: no doc is left hidden (`~retag`) once the writes ended. The views (`serverDocs`, `docsById`) pass over
+   * a hidden doc as one no one sees yet; one hidden for good (a tag stamp skipped or undone) would read as absent.
+   */
+  async checkNoneHidden(when: string): Promise<void> {
+    if (!this.mongo) return
+    const left = await this.raw!.find({ _tags: '~retag' }, { projection: { _id: 1, _n: 1 } }).toArray()
+    if (left.length > 0) throw new Violation(`H quiescence: docs ${left.map((d) => `${String(d._id)}@${d._n}`).join(', ')} stay hidden (~retag) ${when}`)
+  }
+
   async checkQuiet(): Promise<void> {
+    await this.checkNoneHidden('at the end')
     const server = await this.serverDocs()
     for (const client of this.clients) {
       const s = await this.snapshot(client)

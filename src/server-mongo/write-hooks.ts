@@ -112,7 +112,9 @@ export interface WriteHooks {
   retags(modifier: Record<string, unknown>): boolean
   /**
    * The second half of a write that hid a doc (see `update`), before `t`'s number is released: reads the doc, tags
-   * it by the rules, and stamps `_tags` and `_tv` on the number read, without changing the number or `updatedAt`.
+   * it by the rules, and stamps `_tags` and `_tv` on the number read, without changing `updatedAt`. The number stays
+   * when it is `t`'s; a doc another write overtook (its number is not `t`'s) moves to `t`'s number (via `ahead`,
+   * under `assertAlive`), so readers that passed the other number while the doc was hidden still get it.
    * A miss (a write landed between) reads again, up to 20 times, then throws `SyncError('retry')`, the doc left
    * hidden. Answers the stamp, or `null` when the doc is gone or no longer hidden.
    */
@@ -459,11 +461,19 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
         const doc = await collection.findOne({ _id: id }, { projection: fields, ...session })
         if (!doc || !Array.isArray(doc[TAGS]) || !doc[TAGS].includes(RETAG)) return null
         const stamp = { [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version }
-        // On the number read: a write that landed since stamps its own number, and the doc is read again. The number
-        // and `updatedAt` stay: this is the second half of the write under `t`, which is still in flight.
+        // A write that overtook the hiding one left its own number on the doc, and readers may be past it while the
+        // doc was hidden. The doc then moves to this ticket's number (a higher one if the doc's is not below it),
+        // under the liveness check: readers get it once the number goes, and a late landing is repaired with the
+        // ticket's other docs. On the ticket's number already, the number and `updatedAt` stay.
+        const moved = doc[numberField] !== t.n
+        if (moved) {
+          await t.ahead([doc as Doc])
+          t.assertAlive([id])
+        }
+        // On the number read: a write that landed since stamps its own number, and the doc is read again.
         const r = await collection.updateOne(
           { _id: id, [numberField]: doc[numberField] ?? null, [TAGS]: RETAG },
-          { $set: stamp },
+          { $set: moved ? { ...stamp, [numberField]: t.n } : stamp },
           { maxTimeMS: numbers.writeTimeoutMs, ...session },
         )
         if (r.matchedCount === 1) return stamp as { _tags: string[]; _tv: number }
