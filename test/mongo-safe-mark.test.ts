@@ -122,7 +122,7 @@ describe('mongoSource reads by change number behind the safe mark', () => {
     const s = await loaded()
     // The writer logged the departure of d2 and died before changing the doc.
     const n = await s.hold()
-    await s.removals.record('notes', [{ id: 'd2', access: 'u1', fields: { owner: 'u1', scope: 's1' }, logged: ['owner', 'scope'] }], { n })
+    await s.removals.record('notes', [{ id: 'd2', tags: ['u1'], fields: { owner: 'u1', scope: 's1' }, logged: ['owner', 'scope'] }], { n })
     await s.real.release('notes', n)
     const next = await s.drain(s.checkpoint)
     expect(next.changes).toEqual([])

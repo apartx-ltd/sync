@@ -154,7 +154,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   const entryOf = (doc: Doc, access: string) => {
     const fields: Record<string, unknown> = {}
     for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
-    return { id: String(doc._id), access, fields, logged }
+    return { id: String(doc._id), tags: [String(access)], fields, logged }
   }
 
   const watched = new Set(logged)

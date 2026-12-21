@@ -152,7 +152,7 @@ describe('writeHooks', () => {
     const ticket = await hooks.begin()
     await hooks.leaving([before], ticket)
     await ticket.release()
-    expect(await raw.db.collection('sync-removals').find().toArray()).toEqual([expect.objectContaining({ id: hex, access: 'u1', n: ticket.n })])
+    expect(await raw.db.collection('sync-removals').find().toArray()).toEqual([expect.objectContaining({ id: hex, tags: ['u1'], n: ticket.n })])
   })
 
   it('a ticket takes a fresh number only when a doc read carries its number or a higher one', async () => {
@@ -188,7 +188,7 @@ describe('writeHooks', () => {
   it('removed and updated log the access and membership values of the doc before the write', async () => {
     const { w, raw } = await setup()
     const log = async () =>
-      (await raw.db.collection('sync-removals').find().sort({ _id: 1 }).toArray()).map((d) => [d.id, d.access, d.fields])
+      (await raw.db.collection('sync-removals').find().sort({ _id: 1 }).toArray()).map((d) => [d.id, d.tags, d.fields])
     await w.insert(note('a', 's1'))
     await w.insert({ _id: 'b', owner: 'u1' })
     await w.insert(note('c', 's1'))
@@ -197,10 +197,10 @@ describe('writeHooks', () => {
     await w.delete('a')
     await w.delete('b')
     expect(await log()).toEqual([
-      ['a', 'u1', { owner: 'u1', scope: 's1' }],
-      ['c', 'u1', { owner: 'u1', scope: 's1' }],
-      ['a', 'u1', { owner: 'u1', scope: 's2' }],
-      ['b', 'u1', { owner: 'u1' }],
+      ['a', ['u1'], { owner: 'u1', scope: 's1' }],
+      ['c', ['u1'], { owner: 'u1', scope: 's1' }],
+      ['a', ['u1'], { owner: 'u1', scope: 's2' }],
+      ['b', ['u1'], { owner: 'u1' }],
     ])
   })
 

@@ -56,7 +56,7 @@ describe('Tracked.bulkWrite', () => {
     const ev = await events()
     expect(ev).toHaveLength(2)
     // One event for the scope move of `a`, one for the removal of `b`, both under the old access key.
-    expect(ev.map((e) => [e.id, e.access]).sort()).toEqual([['a', 'u1'], ['b', 'u1']])
+    expect(ev.map((e) => [e.id, e.tags]).sort()).toEqual([['a', ['u1']], ['b', ['u1']]])
     expect(signals.flat()).toContain('u2')
   })
 

@@ -1212,7 +1212,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
   it('an event of the old format, without fields, reaches every scope', async () => {
     const got = await twoMonths(async ({ db, clock, source }) => {
       const n = await source.options.numbers.take('notes')
-      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', n, at: new Date(clock.now) })
+      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', tags: ['u1'], n, at: new Date(clock.now) })
       await db.collection('notes').deleteOne({ _id: 'm' as any })
       await source.options.numbers.release('notes', n)
     })

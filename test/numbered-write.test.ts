@@ -139,7 +139,7 @@ describe('single-document writes take a number', () => {
     expect(await doc('a')).toMatchObject({ owner: 'u1', scope: 's1' })
     const ev = await events()
     expect(ev).toHaveLength(1)
-    expect(ev[0]).toMatchObject({ id: 'a', access: 'u1', fields: { owner: 'u1', scope: 's1' } })
+    expect(ev[0]).toMatchObject({ id: 'a', tags: ['u1'], fields: { owner: 'u1', scope: 's1' } })
     const rec = await record()
     expect(ev[0].n).toBe(rec!.seq)
     expect(rec!.pending).toEqual([])
@@ -271,7 +271,7 @@ describe('single-document writes take a number', () => {
     })
     await real.insertOne({ _id: 'a' as any, owner: 'u1', scope: 's1', _n: 0 })
     await expect(t.updateOne({ _id: 'a' as any }, { $set: { scope: 's2' } }, { upsert: true })).rejects.toBe(boom)
-    expect(await events()).toEqual([expect.objectContaining({ id: 'a', access: 'u1', fields: { owner: 'u1', scope: 's1' } })])
+    expect(await events()).toEqual([expect.objectContaining({ id: 'a', tags: ['u1'], fields: { owner: 'u1', scope: 's1' } })])
     expect(await doc('a')).toMatchObject({ scope: 's1', _n: 0 })
   })
 

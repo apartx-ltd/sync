@@ -53,7 +53,7 @@ describe('tracked replacement', () => {
     await t.replaceOne({ _id: 'a' as any }, { owner: 'u2', scope: 'a' })
     const ev = await events()
     expect(ev).toHaveLength(1)
-    expect(ev[0]).toMatchObject({ id: 'a', access: 'u1' })
+    expect(ev[0]).toMatchObject({ id: 'a', tags: ['u1'] })
     expect(signals.flat().sort()).toEqual(['u1', 'u2'])
   })
 
@@ -127,7 +127,7 @@ describe('tracked upsert', () => {
     expect(await t.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { upsert: true })).toBe(1)
     expect(await real.countDocuments()).toBe(1)
     expect(await real.findOne({ _id: 'a' as any })).toEqual({ _id: 'a', owner: 'u2', scope: 'a', updatedAt: new Date(5_000), _n: expect.any(Number) })
-    expect((await events())[0]).toMatchObject({ id: 'a', access: 'u1' })
+    expect((await events())[0]).toMatchObject({ id: 'a', tags: ['u1'] })
     expect(signals.flat().sort()).toEqual(['u1', 'u2'])
   })
 
@@ -211,7 +211,7 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     })
     const ev = await events()
     expect(ev).toHaveLength(1)
-    expect(ev[0]).toMatchObject({ id: 'a', access: 'u1', fields: { owner: 'u1', scope: 'a' } })
+    expect(ev[0]).toMatchObject({ id: 'a', tags: ['u1'], fields: { owner: 'u1', scope: 'a' } })
     expect(signals.flat()).toContain('u1')
   })
 
@@ -278,7 +278,7 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { projection: { _id: 1 } })).toEqual({ _id: 'a' })
     expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { title: 'y' } }, { projection: { _id: true }, returnDocument: 'after' })).toEqual({ _id: 'a' })
     expect(await t.findOneAndDelete({ _id: 'b' as any }, { projection: { _id: 1 } })).toEqual({ _id: 'b' })
-    expect((await events()).map((e) => [e.id, e.access])).toEqual([['a', 'u1'], ['b', 'u3']])
+    expect((await events()).map((e) => [e.id, e.tags])).toEqual([['a', ['u1']], ['b', ['u3']]])
     expect(signals).toEqual([['u1', 'u2'], ['u2'], ['u3']])
   })
 
@@ -317,7 +317,7 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     expect(await t.findOneAndDelete({ _id: 'nope' as any })).toBeNull()
     expect(await real.countDocuments()).toBe(0)
     const ev = await events()
-    expect(ev.map((e) => [e.id, e.access])).toEqual([['a', 'u1'], ['b', 'u2']])
+    expect(ev.map((e) => [e.id, e.tags])).toEqual([['a', ['u1']], ['b', ['u2']]])
     expect(signals).toEqual([['u1'], ['u2']])
   })
 
@@ -347,6 +347,6 @@ describe('tracked deleteOne options', () => {
     const opts = { includeResultMetadata: true } as any
     expect(await t.deleteOne({ _id: 'nope' as any }, opts)).toBe(0)
     expect(await t.deleteOne({ _id: 'a' as any }, opts)).toBe(1)
-    expect(await events()).toEqual([expect.objectContaining({ id: 'a', access: 'u1' })])
+    expect(await events()).toEqual([expect.objectContaining({ id: 'a', tags: ['u1'] })])
   })
 })

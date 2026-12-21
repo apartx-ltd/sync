@@ -132,7 +132,7 @@ describe('mongoSyncServer', () => {
     const keys = async (name: string) => (await db.collection(name).indexes()).map((i) => i.key)
     expect(await keys('notes')).toEqual(expect.arrayContaining(Notes.source.requiredIndexes()))
     expect(await keys('sync-removals')).toEqual(
-      expect.arrayContaining([{ collection: 1, access: 1, n: 1, _id: 1 }, { at: 1 }]),
+      expect.arrayContaining([{ collection: 1, tags: 1, n: 1, _id: 1 }, { at: 1 }]),
     )
     expect(await keys('sync-journal')).toEqual(expect.arrayContaining([{ seenAt: 1 }]))
     expect(await keys('sync-numbers')).toEqual(expect.arrayContaining([{ 'pending.by': 1 }]))
