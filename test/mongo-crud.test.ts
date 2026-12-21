@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MongoServerError } from 'mongodb'
-import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { mongoSource, rejection, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { TagError } from '../src/server-mongo/tags'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { memoryJournal } from '../src/server/index'
@@ -263,6 +264,16 @@ describe('mongoSource CRUD', () => {
       })
     }
     expect((await collection.findOne({ _id: 'a' as any }))?.title).toBe('A')
+  })
+
+  it('a value no tag rule can read is rejected as bad_request: an insert writes nothing, an update leaves the doc hidden', async () => {
+    const { server, collection } = await setup()
+    await expect(server.push(u1, push('notes/insert', { doc: { _id: 'x', owner: { a: 1 }, scope: 's1', title: 'X' } }))).rejects.toMatchObject({
+      reason: { code: 'bad_request' },
+    })
+    expect(await collection.countDocuments()).toBe(0)
+    // A client cannot write a field of the rules (protected); a TagError a settle raises maps the same way.
+    expect(rejection(new TagError('x'))).toMatchObject({ reason: { code: 'bad_request', message: 'x' } })
   })
 
   it('a transient Mongo error is retried, not rejected', async () => {

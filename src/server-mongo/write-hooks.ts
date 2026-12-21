@@ -118,7 +118,12 @@ export interface WriteHooks {
    * A miss (a write landed between) reads again, up to 20 times, then throws `SyncError('retry')`, the doc left
    * hidden. Answers the stamp, or `null` when the doc is gone or no longer hidden.
    */
-  settleTags(id: unknown, t: WriteTicket, o?: { session?: ClientSession }): Promise<{ _tags: string[]; _tv: number } | null>
+  settleTags(id: unknown, t: WriteTicket, o?: { session?: ClientSession }): Promise<{ _tags: string[]; _tv: number; n: number } | null>
+  /**
+   * The tags and rules version a doc as written carries (by the rules, over the fields they read): what `insert`,
+   * `replace` and `settleTags` stamp. Throws `TagError` on a value the rules cannot read. Without tag rules: no tags.
+   */
+  tagsOf(doc: Record<string, unknown>): { _tags: string[]; _tv: number }
   /** The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. */
   replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
   /** The filter that makes the write conditional: the doc still carries the number it was read with. */
@@ -157,20 +162,21 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   for (const f of [...(rules ? [TAGS, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
 
   /** The doc's tags a user may hold (a reserved `~` tag is no one's). */
-  const tagsOf = (doc: Record<string, unknown> | null | undefined): string[] => {
+  const visibleTags = (doc: Record<string, unknown> | null | undefined): string[] => {
     const v = doc?.[TAGS]
     return Array.isArray(v) ? v.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : []
   }
 
   const emit = (docs: Record<string, unknown>[]) => {
     if (!o.signal) return
-    const keys = [...new Set(docs.flatMap(tagsOf))]
+    const keys = [...new Set(docs.flatMap(visibleTags))]
     if (keys.length > 0) o.signal(keys)
   }
 
   /** The doc with its tags and the rules version stamped (a caller's values are overwritten). */
-  const tagged = <D extends Record<string, unknown>>(doc: D): D =>
-    rules ? { ...doc, [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version } : doc
+  const tagsOf = (doc: Record<string, unknown>): { _tags: string[]; _tv: number } =>
+    rules ? { [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version } as { _tags: string[]; _tv: number } : { _tags: [], _tv: 1 }
+  const tagged = <D extends Record<string, unknown>>(doc: D): D => (rules ? { ...doc, ...tagsOf(doc) } : doc)
 
   /**
    * The log entry of a doc leaving its tags or scope, from its projection before the write: every tag it had.
@@ -181,8 +187,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   const entryOf = (doc: Doc) => {
     const fields: Record<string, unknown> = {}
     for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
-    const tags = Array.isArray(doc[TAGS]) ? (doc[TAGS] as string[]) : []
-    return { id: String(doc._id), tags, fields, logged }
+    return { id: String(doc._id), tags: visibleTags(doc), fields, logged }
   }
 
   // A modifier naming `_tags` or `_tv` itself is retagged too: the stamp overwrites what it set.
@@ -453,6 +458,8 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
     retags,
 
+    tagsOf,
+
     async settleTags(id, t, opts = {}) {
       if (!rules) return null
       const fields = { _id: 1, [numberField]: 1, [TAGS]: 1, ...Object.fromEntries(rules.fields.map((f) => [f, 1])) }
@@ -460,7 +467,8 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       for (let i = 0; i < TAG_ATTEMPTS; i++) {
         const doc = await collection.findOne({ _id: id }, { projection: fields, ...session })
         if (!doc || !Array.isArray(doc[TAGS]) || !doc[TAGS].includes(RETAG)) return null
-        const stamp = { [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version }
+        // A value no rule can read throws `TagError` here: the doc stays hidden, the number goes with the caller's `finally`.
+        const stamp = tagsOf(doc)
         // A write that overtook the hiding one left its own number on the doc, and readers may be past it while the
         // doc was hidden. The doc then moves to this ticket's number (a higher one if the doc's is not below it),
         // under the liveness check: readers get it once the number goes, and a late landing is repaired with the
@@ -476,7 +484,7 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
           { $set: moved ? { ...stamp, [numberField]: t.n } : stamp },
           { maxTimeMS: numbers.writeTimeoutMs, ...session },
         )
-        if (r.matchedCount === 1) return stamp as { _tags: string[]; _tv: number }
+        if (r.matchedCount === 1) return { ...stamp, n: moved ? t.n : numberOf(doc as Doc) }
       }
       throw new SyncError('retry', `${name}: the doc ${String(id)} changed under ${TAG_ATTEMPTS} attempts to tag it (number ${t.n}); it stays hidden until retag()`)
     },

@@ -945,6 +945,8 @@ const TRANSIENT_CODES = new Set([6, 7, 50, 89, 91, 189, 262, 9001, 10107, 11600,
  * transaction label or a code of `TRANSIENT_CODES`. Anything else (network errors) is thrown as is, to retry.
  */
 export function rejection(e: unknown): unknown {
+  // A write left a value in a field of the tag rules that no rule can read: the client's doing.
+  if (e instanceof TagError) return new SyncRejected({ code: 'bad_request', message: e.message })
   if (!isServerError(e)) return e
   if (e.hasErrorLabel?.('RetryableWriteError') || e.hasErrorLabel?.('TransientTransactionError')) return e
   if (typeof e.code === 'number' && TRANSIENT_CODES.has(e.code)) return e

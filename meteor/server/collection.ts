@@ -399,10 +399,19 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         })
         const written = docs.filter((_, k) => results[k]?.status === 'fulfilled' && count((results[k] as PromiseFulfilledResult<unknown>).value) > 0)
         total += written.length
-        // Docs written hidden (the modifier can change their tags) are tagged before the number goes.
-        if (hooks.retags(modifier)) for (const d of written) await hooks.settleTags(d._id, ticket)
+        let failure = results.find((r): r is PromiseRejectedResult => r?.status === 'rejected')
+        // Docs written hidden (the modifier can change their tags) are tagged before the number goes: each one, a
+        // failed doc stays hidden and its error is thrown after the others are tagged and signalled.
+        if (hooks.retags(modifier)) {
+          for (const d of written) {
+            try {
+              await hooks.settleTags(d._id, ticket)
+            } catch (e) {
+              failure ??= { status: 'rejected', reason: e }
+            }
+          }
+        }
         if (written.length > 0) await this.#signalWritten(written, moves)
-        const failure = results.find((r): r is PromiseRejectedResult => r?.status === 'rejected')
         if (failure) throw failure.reason
         const missed = docs.filter((_, k) => !count((results[k] as PromiseFulfilledResult<unknown>).value))
         if (missed.length === 0) break

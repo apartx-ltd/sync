@@ -379,9 +379,33 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     }
   }
 
-  /** The doc as a write answered it, with the tags `settleTags` stamped in place of the hiding ones (fields it holds only). */
-  const withTags = (doc: Document, s: { _tags: string[]; _tv: number } | null): Document =>
-    s ? { ...doc, ...(TAGS in doc ? { [TAGS]: s._tags } : {}), ...(TAGS_VERSION in doc ? { [TAGS_VERSION]: s._tv } : {}) } : doc
+  const realTags = (tags: unknown): string[] => (Array.isArray(tags) ? tags.filter((t): t is string => typeof t === 'string' && !t.startsWith('~')) : [])
+
+  /**
+   * The doc as a write answered it (hidden by the write), tagged by `settleTags`: the tags, the rules version and the
+   * number it stamped in place of the hiding ones (fields the doc holds only). When another writer settled the doc
+   * first (or removed it) the tags and number are read from the doc as it is, never the reserved ones. `before`: the
+   * doc as read before the write; should settling fail, its tags are signalled (the write took the doc out of them).
+   */
+  const settled = async (doc: Document, id: unknown, ticket: WriteTicket, session: ClientSession | undefined, before?: Document): Promise<Document> => {
+    let s: { _tags: string[]; _tv?: number; n?: number } | null
+    try {
+      s = await hooks.settleTags(id, ticket, session ? { session } : {})
+      if (!s) {
+        const now = await collection.findOne({ _id: id }, { projection: { [TAGS]: 1, [TAGS_VERSION]: 1, [numberField]: 1 }, ...(session ? { session } : {}) })
+        s = now ? { _tags: realTags(now[TAGS]), _tv: now[TAGS_VERSION], n: now[numberField] } : { _tags: realTags(doc[TAGS]) }
+      }
+    } catch (e) {
+      if (before) hooks.removed([before as Doc])
+      throw e
+    }
+    return {
+      ...doc,
+      ...(TAGS in doc ? { [TAGS]: s._tags } : {}),
+      ...(TAGS_VERSION in doc && s._tv !== undefined ? { [TAGS_VERSION]: s._tv } : {}),
+      ...(numberField in doc && s.n !== undefined ? { [numberField]: s.n } : {}),
+    }
+  }
 
   /** The doc a write of one doc starts from: the first match of the caller's filter, sort and read options. */
   const readOne = (filter: Filter<Document>, opts: ReadInput & { sort?: FindOptions['sort'] }, fields: Document | undefined) =>
@@ -407,7 +431,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
     try {
       const written = await write({ $and: [filter, absent] }, { ...docWrite(opts, capMs), projection: fields, returnDocument: 'after', upsert: true })
       if (!written) return AGAIN
-      const after = hidden ? withTags(written, await hooks.settleTags(written._id, ticket, { session: opts.session })) : written
+      const after = hidden ? await settled(written, written._id, ticket, opts.session) : written
       hooks.inserted(after as Doc)
       return after
     } catch (e) {
@@ -505,7 +529,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
       ticket.assertAlive([before._id])
       const written = await collection.findOneAndUpdate(at(filter, before), stamp(u, ticket), { ...docWrite(opts, capMs), projection, returnDocument: 'after' })
       if (!written) return AGAIN
-      const after = retag ? withTags(written, await hooks.settleTags(before._id, ticket, { session: opts.session })) : written
+      const after = retag ? await settled(written, before._id, ticket, opts.session, before) : written
       hooks.updated([before as Doc], [after as Doc])
       return { matched: 1 }
     })
@@ -610,7 +634,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
           returnDocument: 'after',
         })
         if (!written) return AGAIN
-        const after = retag ? withTags(written, await hooks.settleTags(before._id, ticket, { session })) : written
+        const after = retag ? await settled(written, before._id, ticket, session, before) : written
         hooks.updated([before as Doc], [after as Doc])
         return stripPaths(wantBefore ? before : after, merged.strip)
       })
@@ -666,7 +690,7 @@ export function trackedInternal(target: TrackedTarget, o: { signal?(keys: string
           if (retag) {
             for (const [k, d] of written.entries()) {
               try {
-                after[k] = withTags(after[k], await hooks.settleTags(d._id, ticket, { session }))
+                after[k] = await settled(after[k], d._id, ticket, session)
               } catch (e) {
                 failure ??= { status: 'rejected', reason: e }
               }

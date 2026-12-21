@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
-import { tagRules } from '../src/server-mongo/tags'
+import { TagError, tagRules } from '../src/server-mongo/tags'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { writeHooks } from '../src/server-mongo/write-hooks'
 import { useMongoReplSet } from './support/mongo'
@@ -381,6 +381,106 @@ describe('tracked findOneAndUpdate / findOneAndDelete / insertMany', () => {
     const { t, real } = setup()
     await expect(t.insertMany([{ _id: 'a', owner: 'u1' }, { _id: 1, owner: 'u1' }])).rejects.toMatchObject({ code: 'bad_request' })
     expect(await real.countDocuments()).toBe(0)
+  })
+})
+
+describe('tracked tags: unreadable values and late settles', () => {
+  const bad = { x: 1 }
+
+  it('insertOne and replaceOne with a value the rules cannot read throw TagError and write nothing', async () => {
+    const { t, real, put, signals, events } = setup()
+    await expect(t.insertOne({ _id: 'a', owner: bad })).rejects.toBeInstanceOf(TagError)
+    expect(await real.countDocuments()).toBe(0)
+    await put({ _id: 'b', owner: 'u1' })
+    const stored = await real.findOne({ _id: 'b' as any })
+    await expect(t.replaceOne({ _id: 'b' as any }, { owner: bad })).rejects.toBeInstanceOf(TagError)
+    expect(await real.findOne({ _id: 'b' as any })).toEqual(stored)
+    expect(signals).toEqual([])
+    expect(await events()).toEqual([])
+  })
+
+  it('insertMany counts the tags of the whole batch before its first write', async () => {
+    const { t, real, signals } = setup()
+    await expect(t.insertMany([{ _id: 'a', owner: 'u1' }, { _id: 'b', owner: 'u1' }, { _id: 'c', owner: bad }], { batch: 1 })).rejects.toBeInstanceOf(TagError)
+    expect(await real.countDocuments()).toBe(0)
+    expect(signals).toEqual([])
+  })
+
+  it('an update that leaves an unreadable value in a rule field throws TagError, leaves the doc hidden and releases the number', async () => {
+    const { t, real, put, signals, target } = setup()
+    await put({ _id: 'a', owner: 'u1' })
+    await expect(t.updateOne({ _id: 'a' as any }, { $set: { owner: bad } })).rejects.toBeInstanceOf(TagError)
+    const doc = await real.findOne({ _id: 'a' as any })
+    expect(doc).toMatchObject({ owner: bad, _tags: ['~retag'] })
+    // The doc left the tags it had: they are signalled; the reserved tag is no one's.
+    expect(signals).toEqual([['owner:u1']])
+    expect(await target.options.numbers.safe('notes')).toBeGreaterThanOrEqual(doc!._n)
+    // The same through findOneAndUpdate and updateMany.
+    await expect(t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: bad } })).rejects.toBeInstanceOf(TagError)
+    await expect(t.updateMany({ _id: 'a' as any }, { $set: { owner: bad } })).rejects.toBeInstanceOf(TagError)
+  })
+
+  it('updateMany tags and signals every doc it wrote, then throws the first TagError', async () => {
+    const { real, put, signals, target } = setup()
+    await put({ _id: 'a', owner: 'u1', title: 'x' }, { _id: 'b', owner: 'u2', title: 'x' }, { _id: 'c', owner: 'u3', title: 'x' })
+    // One modifier cannot give one doc an unreadable value: break it through a second field the rules read.
+    const rules = tagRules({ access: [{ field: 'owner', values: () => [] }, { field: 'team', values: () => [] }] })
+    const many = tracked({ options: { ...target.options, rules } }, { signal: (k) => signals.push([...k].sort()) })
+    await real.updateOne({ _id: 'b' as any }, { $set: { team: bad } })
+    signals.length = 0
+    await expect(many.updateMany({}, { $set: { title: 'y', owner: 'u9' } })).rejects.toBeInstanceOf(TagError)
+    const docs = await real.find({}).sort({ _id: 1 }).toArray()
+    expect(docs.map((d) => d._tags)).toEqual([['owner:u9'], ['~retag'], ['owner:u9']])
+    expect(signals.flat()).toEqual(expect.arrayContaining(['owner:u1', 'owner:u3', 'owner:u9']))
+  })
+
+  /** A collection whose first `updateOne` (the settle's stamp) is preceded by `before`: another writer got there first. */
+  function interfering(before: (real: any) => Promise<unknown>) {
+    const base = setup()
+    let done = false
+    const collection = new Proxy(base.real, {
+      get(c, key) {
+        const v = Reflect.get(c, key)
+        if (key === 'updateOne') {
+          return async (...args: any[]) => {
+            if (!done) {
+              done = true
+              await before(base.real)
+            }
+            return (v as any).apply(c, args)
+          }
+        }
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const t = tracked({ options: { ...base.target.options, collection } }, { signal: (k) => base.signals.push([...k].sort()) })
+    return { ...base, t }
+  }
+
+  it("findOneAndUpdate 'after' never answers a reserved tag when another writer settled the doc first", async () => {
+    const { t, real, put, signals } = interfering((r) => r.updateOne({ _id: 'a' }, { $set: { _tags: ['owner:u2'], _tv: 1 } }))
+    await put({ _id: 'a', owner: 'u1' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _tags: 1 } })).toEqual({
+      _id: 'a',
+      _tags: ['owner:u2'],
+    })
+    expect(await real.findOne({ _id: 'a' as any })).toMatchObject(tagsOf('u2'))
+    expect(signals).toEqual([['owner:u1', 'owner:u2']])
+  })
+
+  it('a doc settled by another writer or removed meanwhile is answered without the reserved tag', async () => {
+    const { t, put } = interfering((r) => r.deleteOne({ _id: 'a' }))
+    await put({ _id: 'a', owner: 'u1' })
+    expect(await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _tags: 1 } })).toEqual({ _id: 'a', _tags: [] })
+  })
+
+  it('a doc moved to the number of the settle is answered, and passed to the signal, under that number', async () => {
+    const { t, real, put } = interfering((r) => r.updateOne({ _id: 'a' }, { $set: { _n: 1_000_000 } }))
+    await put({ _id: 'a', owner: 'u1' })
+    const after = await t.findOneAndUpdate({ _id: 'a' as any }, { $set: { owner: 'u2' } }, { returnDocument: 'after', projection: { _n: 1, _tags: 1 } })
+    const stored = await real.findOne({ _id: 'a' as any })
+    expect(stored!._n).toBeGreaterThan(1_000_000)
+    expect(after).toEqual({ _id: 'a', _n: stored!._n, _tags: ['owner:u2'] })
   })
 })
 

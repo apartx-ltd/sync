@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ObjectId, type Collection } from 'mongodb'
 import { mongoRemovals } from '../src/server-mongo/removals'
-import { tagRules, type TagRules } from '../src/server-mongo/tags'
+import { TagError, tagRules, type TagRules } from '../src/server-mongo/tags'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { steppableNumbers, type Numbers } from '../src/server-mongo/numbers'
 import { writeHooks, type WriteHooks, type WriteTicket } from '../src/server-mongo/write-hooks'
@@ -255,6 +255,38 @@ describe('writeHooks', () => {
     expect(m({ $set: { scoped: 1, placement: 2 } })).toBe(false) // a prefix is not the field
     const bare = writeHooks({ options: { ...target.options, rules: null } })
     expect(bare.moves({ $set: { scope: 'b' }, $foo: 1 })).toBe(false)
+  })
+
+  it('retags: $set of a rule field, $rename in both directions, an unknown operator; not another field', async () => {
+    const { hooks } = await setup()
+    const r = (m: Record<string, unknown>) => hooks.retags(m)
+    expect(r({ $set: { owner: 'u2' } })).toBe(true)
+    expect(r({ $set: { title: 'x' } })).toBe(false)
+    expect(r({ $rename: { a: 'owner' } })).toBe(true)
+    expect(r({ $rename: { owner: 'a' } })).toBe(true)
+    expect(r({ $foo: { a: 1 } })).toBe(true)
+  })
+
+  it('tagsOf tags a doc as written by the rules, and throws TagError on a value they cannot read', async () => {
+    const { hooks } = await setup()
+    expect(hooks.tagsOf({ _id: 'a', owner: 'u1' })).toEqual({ _tags: ['owner:u1'], _tv: 1 })
+    expect(() => hooks.tagsOf({ _id: 'a', owner: { x: 1 } })).toThrow(TagError)
+  })
+
+  it('leaving and signals never carry a reserved tag; a doc with only that tag logs nothing', async () => {
+    const { hooks, raw, signals } = await setup()
+    const ticket = await hooks.begin()
+    await hooks.leaving(
+      [
+        { _id: 'a', owner: 'u1', scope: 's1', _tags: ['owner:u1', '~retag'] },
+        { _id: 'b', owner: 'u1', scope: 's1', _tags: ['~retag'] },
+      ] as Doc[],
+      ticket,
+    )
+    await ticket.release()
+    expect((await raw.db.collection('sync-removals').find().toArray()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    hooks.updated([{ _id: 'a', _tags: ['~retag'] }], [{ _id: 'a', _tags: ['owner:u2', '~retag'] }])
+    expect(signals).toEqual([['owner:u2']])
   })
 
   it('touched signals the tags of the docs once, without logging; a reserved tag is no one', async () => {
