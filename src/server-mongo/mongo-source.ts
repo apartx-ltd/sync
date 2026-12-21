@@ -406,8 +406,11 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
   /** The caller's tags, once per server request (`memo`); a direct call without one is not cached. */
   const tagsOf = (ctx: Ctx, memo?: object): Promise<string[]> => (rules ? rules.userTags(ctx, memo) : Promise.resolve([]))
 
-  /** The index the rules version check reads through. */
-  const versionKey = { [TAGS_VERSION]: 1 }
+  /**
+   * The index the rules version check reads through; `retag()` walks the docs of each stale version through it in
+   * `_id` order.
+   */
+  const versionKey = { [TAGS_VERSION]: 1, _id: 1 }
 
   // A doc tagged under other rules (a process of another release wrote it, or `rulesVersion` was raised) may be
   // visible by tags its fields no longer give: nothing is read until every doc is tagged again. Once per server
@@ -660,45 +663,49 @@ export function mongoSource<Ctx extends object, T extends Doc>(o: MongoSourceOpt
     if (!rules) throw new Error(`${name}: retag() needs tag rules (access, tags)`)
     if (docs !== 'stale' && docs !== 'all') throw new Error(`retag: docs must be 'stale' or 'all', got ${String(docs)}`)
     if (!Number.isInteger(batch) || batch < 1) throw new Error('batch must be an integer >= 1')
-    // Each half of 'stale' through its own index (one `$or` sorted by `_id` would scan the `_id` index); the
-    // first `batch` of their union are the first `batch` of the docs, the halves merged in `_id` order.
-    const halves: { filter: Query; index: Document | null }[] =
-      docs === 'all'
-        ? [{ filter: {}, index: null }]
-        : [
-            { filter: { [TAGS_VERSION]: { $ne: rules.version } }, index: versionKey },
-            { filter: { [TAGS]: RETAG }, index: snapshotKey },
-          ]
     const out = { checked: 0, fixed: 0, failed: 0 }
-    let lastId: unknown
-    for (;;) {
-      const t = await through.begin()
-      try {
-        const after: Query = lastId === undefined ? {} : { _id: { $gt: lastId } }
-        const pages = await Promise.all(
-          halves.map(async ({ filter, index }) => {
-            const projection = { ...through.projection, [TAGS_VERSION]: 1 }
-            const cursor = collection.find(and(filter, after), { projection, sort: { _id: 1 }, limit: batch })
-            try {
-              return await (index ? cursor.hint(index) : cursor).toArray()
-            } catch (e) {
-              if (missingHint(e)) throw new Error(`${name}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`, { cause: e })
-              throw e
-            }
-          }),
-        )
-        const merged = mergeSorted(pages, (p, q) => compareIds(checkId(p), checkId(q)), pages.reduce((sum, p) => sum + p.length, 0))
-        const page = merged.filter((d, i) => i === 0 || d._id !== merged[i - 1]._id).slice(0, batch) as Doc[]
-        if (page.length === 0) return out
-        lastId = page[page.length - 1]._id
-        const r = await through.retagDocs(page, t)
-        out.checked += page.length
-        out.fixed += r.fixed
-        out.failed += r.failed
-      } finally {
-        await t.release()
+    const projection = { ...through.projection, [TAGS_VERSION]: 1 }
+
+    /** Retags the docs of `filter`, `batch` at a time in `_id` order through `index`, each batch under one ticket. */
+    const walk = async (filter: Query, index: Document | null) => {
+      let lastId: unknown
+      for (;;) {
+        const t = await through.begin()
+        try {
+          const cursor = collection.find(and(filter, lastId === undefined ? {} : { _id: { $gt: lastId } }), { projection, sort: { _id: 1 }, limit: batch })
+          let page: Doc[]
+          try {
+            page = (await (index ? cursor.hint(index) : cursor).toArray()) as Doc[]
+          } catch (e) {
+            if (missingHint(e)) throw new Error(`${name}: index ${JSON.stringify(index)} is missing, create requiredIndexes()`, { cause: e })
+            throw e
+          }
+          if (page.length === 0) return
+          lastId = page[page.length - 1]._id
+          const r = await through.retagDocs(page, t)
+          out.checked += page.length
+          out.fixed += r.fixed
+          out.failed += r.failed
+        } finally {
+          await t.release()
+        }
       }
     }
+
+    if (docs === 'all') {
+      await walk({}, null)
+      return out
+    }
+    // The hidden docs first: one this pass cannot tag is hidden under the current version, so the version walks
+    // below never read it again in the same run.
+    await walk({ [TAGS]: RETAG }, snapshotKey)
+    // Then each stale version on its own: an equality on `_tv` reads `{ _tv, _id }` in `_id` order, no sort, so the
+    // run stays linear in the stale docs (a `$ne` would fetch and sort every remaining one for each batch). A missing
+    // `_tv` is matched by the equality on null.
+    const stale = await collection.distinct(TAGS_VERSION, { [TAGS_VERSION]: { $ne: rules.version } })
+    const versions = [...new Set<unknown>([null, ...stale.filter((v) => v !== null)])]
+    for (const v of versions) await walk({ [TAGS_VERSION]: v }, versionKey)
+    return out
   }
 
   const source: MongoSource<Ctx, T> = {

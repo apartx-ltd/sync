@@ -349,7 +349,7 @@ describe('mongoSource', () => {
     expect(mongoSource<Ctx, Note>({ collection, numbers, access }).requiredIndexes()).toEqual([
       { _tags: 1, _n: 1, _id: 1 },
       { _tags: 1, _id: 1 },
-      { _tv: 1 },
+      { _tv: 1, _id: 1 },
     ])
     expect(
       mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', updatedAt: 'mtime' }).requiredIndexes(),
@@ -371,7 +371,7 @@ describe('mongoSource', () => {
     expect(dayed.map((ix) => Object.entries(ix))).toEqual([
       [['_tags', 1], ['_n', 1], ['_id', 1]],
       [['_tags', 1], ['day', 1], ['kind', 1], ['_id', 1]],
-      [['_tv', 1]],
+      [['_tv', 1], ['_id', 1]],
     ])
   })
 
@@ -909,8 +909,8 @@ describe('mongoSource snapshot phase', () => {
     const [inc, snap, version] = source.requiredIndexes()
     await collection.createIndex(inc)
     const snapName = await collection.createIndex(snap)
-    await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/\{"_tv":1\}.*requiredIndexes/)
-    await expect(source.ids({ user: 'u1' }, { scope: null })[Symbol.asyncIterator]().next()).rejects.toThrow(/\{"_tv":1\}.*requiredIndexes/)
+    await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/\{"_tv":1,"_id":1\}.*requiredIndexes/)
+    await expect(source.ids({ user: 'u1' }, { scope: null })[Symbol.asyncIterator]().next()).rejects.toThrow(/\{"_tv":1,"_id":1\}.*requiredIndexes/)
     await collection.dropIndex(snapName)
     await collection.createIndex(version)
     await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/requiredIndexes/)

@@ -239,8 +239,52 @@ describe('retag()', { timeout: 30_000 }, () => {
 
   it("each half of 'stale' reads through its index: a missing one fails naming requiredIndexes()", async () => {
     const s = await setup({ rulesVersion: 2 })
-    await s.collection.dropIndex('_tv_1')
+    await s.collection.insertOne({ _id: 'a', owner: 'u1', _tags: ['owner:u1'], _tv: 1, _n: 1 } as any)
+    await s.collection.dropIndex('_tv_1__id_1')
     await expect(s.source.retag()).rejects.toThrow('requiredIndexes()')
+  })
+
+  it("'stale' after a rules bump walks each stale version through { _tv, _id } with an _id bound and no sort stage", async () => {
+    const s = await setup({ rulesVersion: 3 })
+    const docs = Array.from({ length: 50 }, (_, i) => ({
+      _id: `d${String(i).padStart(2, '0')}`,
+      owner: 'u1',
+      _tags: ['owner:u1'],
+      _n: 1 + i,
+      // Two older versions and a doc never tagged.
+      ...(i % 10 === 0 ? {} : { _tv: i % 2 ? 1 : 2 }),
+    }))
+    await s.collection.insertMany(docs as any[])
+    const cursors: any[] = []
+    const collection = new Proxy(s.collection, {
+      get(c, key) {
+        const v = Reflect.get(c, key)
+        if (key === 'find') {
+          return (...args: any[]) => {
+            const cursor = (v as any).apply(c, args)
+            if (args[0]?.$and?.some((part: any) => '_tv' in part)) cursors.push(cursor)
+            return cursor
+          }
+        }
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const source = mongoSource<Ctx, Note>({ ...s.source.options, collection, access: [{ field: 'owner', values: (c) => [c.user] }], rulesVersion: 3 })
+    expect(await source.retag({ batch: 7 })).toEqual({ checked: 50, fixed: 50, failed: 0 })
+    // Every batch after the first of a version carries the `_id` bound.
+    expect(cursors.length).toBeGreaterThan(7)
+    const stages = (plan: any): any[] => [plan, ...(plan.inputStage ? stages(plan.inputStage) : []), ...(plan.inputStages ?? []).flatMap(stages)]
+    let bounded = 0
+    for (const cursor of cursors) {
+      const plan = (await cursor.explain('queryPlanner')).queryPlanner.winningPlan
+      const all = stages(plan.queryPlan ?? plan)
+      expect(all.map((x) => x.stage)).not.toContain('SORT')
+      const scans = all.filter((x) => x.stage === 'IXSCAN')
+      expect(scans.length).toBeGreaterThan(0)
+      for (const scan of scans) expect(scan.keyPattern).toEqual({ _tv: 1, _id: 1 })
+      if (scans.every((scan) => scan.indexBounds._id.every((b: string) => b !== '[MinKey, MaxKey]'))) bounded++
+    }
+    expect(bounded).toBeGreaterThan(0)
   })
 
   it('rejects an invalid batch or mode', async () => {
