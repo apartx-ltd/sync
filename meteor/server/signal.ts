@@ -56,8 +56,8 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
 
   // Reads the user's tags again from a context built anew, then wakes every collection: what the user may see now
   // is pulled, and so is a write the old tags let pass meanwhile. One at a time, in order. A context that refuses
-  // the user wakes it once, then it is silent; a failure is reported and the user woken on every write from then on
-  // (a wake reveals nothing, the pull checks access).
+  // the user wakes it once, then it is silent; a failure is reported and a user let in before is woken on every
+  // write from then on (a wake reveals nothing, the pull checks access), while a user never let in stays silent.
   let refreshing = Promise.resolve()
   const refresh = () => {
     refreshing = refreshing.then(async () => {
@@ -68,7 +68,8 @@ Meteor.publish('apartx:sync/signal', async function (this: any) {
         next = fresh === null ? new Map() : await tagSets(fresh, names, () => stopped)
       } catch (err) {
         report(err)
-        next = new Map(names.map((name) => [name, null]))
+        // Never let in: it stays out (no signal docs, no wakes) until a later refresh lets it in.
+        next = counters.size === 0 ? new Map() : new Map(names.map((name) => [name, null]))
       }
       if (stopped || !next) return
       sets = next

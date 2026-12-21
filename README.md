@@ -940,9 +940,8 @@ the publication is ready and silent: no signal documents, no wakes. It keeps lis
 wakes the user (while it still refuses, nothing is sent). For a user let in before, a re-read whose context
 returns null wakes the user once (the pull then fails `unauthorized`), then it is silent; one that throws is
 reported, wakes the user once, and from then on every write to the collection wakes it (a wake reveals nothing,
-the pull checks access). A re-read that throws for a user never let in does the same: its tags are unknown, so
-the documents are added, the user is woken once and then on every write to every collection (its pulls still
-answer `unauthorized`). Either way a later `accessChanged` re-reads again. With several server processes, give
+the pull checks access). A re-read that throws for a user never let in is reported and changes nothing: the
+user stays out, with no signal documents and no wakes. Either way a later `accessChanged` re-reads again. With several server processes, give
 `Sync.configure({ signal })` a shared bus (Redis pub/sub, NATS...): `publish` gets the events of this process,
 `subscribe(listener)` returns the unsubscribe function and delivers every process's events.
 

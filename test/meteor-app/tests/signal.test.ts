@@ -391,6 +391,33 @@ describe('signal publication', () => {
     s.stop()
   })
 
+  it('a refresh that throws for a user never let in reports and stays silent; a later one may let it in', async () => {
+    const errors: any[] = []
+    let mode: 'refuse' | 'throw' | 'let' = 'refuse'
+    await setup({ onError: (e: any) => errors.push(e), context: (userId: string) => {
+      if (mode === 'throw') throw new Error('boom')
+      return mode === 'refuse' ? null : { userId }
+    } })
+    const s = subscribe('u1')
+    await s.done
+    mode = 'throw'
+    Sync.accessChanged(['u1'])
+    await until(() => errors.length === 1)
+    await new Promise((r) => setTimeout(r, 30))
+    // No signal docs, no wakes: not on the refresh, not on any write.
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    await Notes.insertAsync({ ownerId: 'u2', projectId: 'p1' })
+    Sync.server.changed(n)
+    assert.deepEqual(s.calls, [['ready']])
+    mode = 'let'
+    Sync.accessChanged(['u1'])
+    await until(() => woken(s.calls).length === 1)
+    await Notes.insertAsync({ ownerId: 'u2', projectId: 'p1' })
+    await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
+    assert.deepEqual(woken(s.calls), [n, n])
+    s.stop()
+  })
+
   it('a collection published after the subscription stays out of it, through a refresh too', async () => {
     const errors: any[] = []
     await setup({ onError: (e: any) => errors.push(e) })
