@@ -1,6 +1,6 @@
 import type { MutationHandler } from '@apartx/sync/server'
 import { Collection } from './server/collection'
-import { bus, configure, contextFor, reset, server, stop } from './server/state'
+import { accessChanged, bus, configure, contextFor, reset, server, stop } from './server/state'
 import './server/transport'
 import './server/signal'
 import type { Ctx } from './server/state'
@@ -22,6 +22,12 @@ export const Sync = {
   contextFor: (userId: string | null): Promise<Ctx | null> => contextFor(userId),
   methods: (map: Record<string, MutationHandler<Ctx>>): void => server().methods(map),
   ensureIndexes: (): Promise<void> => server().ensureIndexes(),
+  /**
+   * The access of these users changed (what their tags are made of, e.g. a team membership): their signal
+   * subscriptions read their tags again and wake on every collection, so their clients pull. Call it after the
+   * change is written; an empty list or a user without a subscription is a no-op.
+   */
+  accessChanged: (userIds: string[]): void => accessChanged(userIds),
   /**
    * Stops the change numbers' heartbeat; call it on shutdown (Meteor has no hook for that). The heartbeat starts at
    * server startup, or with the first request or tracked write of a server created later.

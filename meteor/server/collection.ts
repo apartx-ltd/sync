@@ -163,8 +163,7 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
     const published = server().publish({ name, scope: this.def.scope }, rules)
     this.#published = published
     this.#boundWrites(published.source.options.numbers.writeTimeoutMs)
-    const tagRules = published.source.rules
-    register(name, published, tagRules ? (ctx) => tagRules.userTags(ctx) : undefined)
+    register(name, published)
     return this
   }
 
@@ -272,8 +271,16 @@ export class Collection<T extends { _id?: string } = any> extends Mongo.Collecti
         const result = await (super.updateAsync as any)({ $and: [sel, this.#guard(before)] }, stamp(ticket), rest)
         if (!count(result)) continue
         if (moves) {
-          // A write that can change the doc's tags hid it: it is tagged before the number goes.
-          if (!replacement && hooks.retags(modifier)) await hooks.settleTags(before._id, ticket)
+          // A write that can change the doc's tags hid it: it is tagged before the number goes. Should that fail,
+          // the doc stays hidden and the tags it left are signalled (its departure is in the log already).
+          if (!replacement && hooks.retags(modifier)) {
+            try {
+              await hooks.settleTags(before._id, ticket)
+            } catch (e) {
+              hooks.removed([before])
+              throw e
+            }
+          }
           const after = await this.#after(before)
           if (after) hooks.updated([before], [after])
           return result

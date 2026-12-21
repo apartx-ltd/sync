@@ -4,7 +4,9 @@ import { Random } from 'meteor/random'
 import { Sync } from 'meteor/apartx:sync'
 
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
-const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
+const rules = { access: [{ field: 'ownerId', values: () => ['u1'] }], scope: 'projectId' }
+// The stored tags of a seeded doc of owner u1, as a tracked write would have stamped them.
+const TAGGED = { _tags: ['ownerId:u1'], _tv: 1 }
 // matb33:collection-hooks (in the test app) reads through the instance's `find` too, with `reactive: false`;
 // the package never passes that option.
 const ownRead = (args: any[]) => args[1]?.reactive !== false
@@ -39,7 +41,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.equal(typeof id, 'string')
     const doc = await raw(id)
     assert.ok(doc!.updatedAt instanceof Date)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('insertAsync keeps a given string _id', async () => {
@@ -54,42 +56,42 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('insertAsync of an existing _id rejects with the duplicate-key error and leaves no signal', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1' } as any)
     await assert.rejects(() => Notes.insertAsync({ _id: 'a', ownerId: 'u1' }), (e: any) => e.code === 11000)
     assert.deepEqual(events, [])
   })
 
   it('updateAsync by id string stamps updatedAt and signals without a second read', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     assert.equal(await Notes.updateAsync('a', { $set: { title: 't' } }), 1)
     const doc = await raw('a')
     assert.equal(doc!.title, 't')
     assert.ok(doc!.updatedAt instanceof Date)
     assert.equal(reads, 1)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
     assert.deepEqual(await removals(), [])
   })
 
   it('updateAsync that changes the scope field logs the move and reads after', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     assert.equal(await Notes.updateAsync({ _id: 'a' }, { $set: { projectId: 'p2' } }), 1)
     assert.equal((await raw('a'))!.projectId, 'p2')
     const logged = await removals()
     assert.equal(logged.length, 1)
     assert.equal(logged[0].fields.projectId, 'p1')
     assert.equal(reads, 2)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('updateAsync(id, doc) replaces, stamps updatedAt and logs a scope move', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1', title: 'old' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1', title: 'old' } as any)
     assert.equal(await Notes.updateAsync('a', { ownerId: 'u1', projectId: 'p2' }), 1)
     const doc = await raw('a')
     assert.equal(doc!.title, undefined)
     assert.equal(doc!.projectId, 'p2')
     assert.ok(doc!.updatedAt instanceof Date)
     assert.equal((await removals()).length, 1)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('updateAsync on a missing doc returns 0 and leaves no trace', async () => {
@@ -101,7 +103,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('updateAsync with a falsy selector matches nothing, as Meteor does', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1' } as any)
     assert.equal(await Notes.updateAsync(undefined as any, { $set: { title: 't' } }), 0)
     assert.equal((await raw('a'))!.title, undefined)
     assert.deepEqual(events, [])
@@ -114,7 +116,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     const doc = await raw(res.insertedId)
     assert.equal(doc!.slug, 'a')
     assert.ok(doc!.updatedAt instanceof Date)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('upsert without _returnObject returns the count', async () => {
@@ -143,17 +145,17 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('upsert on an existing doc updates it and inserts nothing', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', slug: 's' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', slug: 's' } as any)
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't' } })
     assert.equal(res.numberAffected, 1)
     assert.equal(res.insertedId, undefined)
     assert.equal(await Notes.untracked().countDocuments({}), 1)
     assert.equal((await raw('a'))!.title, 't')
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('an update whose doc went away between the read and the write signals nothing; its departure is logged first', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     const find = Notes.find
     ;(Notes as any).find = (...args: any[]) => {
       const cursor = (find as any)(...args)
@@ -187,7 +189,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   }
 
   it('a move made concurrently between the read and the write is re-read: the log carries the current scope too', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.updateAsync('a', { $set: { projectId: 'p2' } }), 1)
     assert.equal((await raw('a'))!.projectId, 'p2')
@@ -211,7 +213,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   }
 
   it('a moving update whose after-read fails logs the move as a removal and rethrows', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     beforeRead((k) => {
       if (k === 2) throw new Error('after-read failed')
     })
@@ -221,7 +223,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('a moving update whose doc is deleted before the after-read logs the move as a removal', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
     beforeRead(async (k) => {
       if (k === 2) await Notes.untracked().deleteOne({ _id: 'a' } as any)
     })
@@ -230,7 +232,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('a non-moving upsert whose doc left the selector between the read and the write inserts', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', slug: 's' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', slug: 's' } as any)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { slug: 'x' } }))
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't', ownerId: 'u1' } })
     assert.equal(res.numberAffected, 1)
@@ -240,7 +242,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('a replacement guards on an absent tracked field with $exists: false', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1' } as any)
     raceAfterFirstRead(() => Notes.untracked().updateOne({ _id: 'a' } as any, { $set: { projectId: 'p3' } }))
     assert.equal(await Notes.updateAsync('a', { ownerId: 'u1', projectId: 'p2' }), 1)
     const logged = await removals()
@@ -251,7 +253,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('a doc that keeps moving during the write throws after 20 attempts', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p0' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p0' } as any)
     const find = Notes.find
     let k = 0
     ;(Notes as any).find = (...args: any[]) => {
@@ -272,28 +274,28 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('an upsert that changes the selector field inserts a second doc when one matching it appears concurrently', async () => {
-    raceAfterFirstRead(() => Notes.untracked().insertOne({ _id: 'c', ownerId: 'u1', slug: 's' } as any))
+    raceAfterFirstRead(() => Notes.untracked().insertOne({ ...TAGGED, _id: 'c', ownerId: 'u1', slug: 's' } as any))
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { slug: 't', ownerId: 'u1' } })
     assert.equal(res.numberAffected, 1)
     assert.equal(typeof res.insertedId, 'string')
     assert.notEqual(res.insertedId, 'c')
     assert.equal((await raw(res.insertedId))!.slug, 't')
     assert.equal((await raw('c'))!.slug, 's')
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('an upsert under a caller _id whose doc appeared concurrently updates it through the tracked path', async () => {
-    raceAfterFirstRead(() => Notes.untracked().insertOne({ _id: 'c', ownerId: 'u1', slug: 's' } as any))
+    raceAfterFirstRead(() => Notes.untracked().insertOne({ ...TAGGED, _id: 'c', ownerId: 'u1', slug: 's' } as any))
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't' }, $setOnInsert: { _id: 'c', ownerId: 'u1' } })
     assert.equal(res.numberAffected, 1)
     assert.equal(res.insertedId, undefined)
     assert.equal(await Notes.untracked().countDocuments({}), 1)
     assert.equal((await raw('c'))!.title, 't')
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('an upsert whose doc appeared concurrently never lowers its number and logs the move it makes', async () => {
-    raceAfterFirstRead(() => Notes.untracked().insertOne({ _id: 'c', ownerId: 'u1', projectId: 'p1', slug: 's', _n: 1000 } as any))
+    raceAfterFirstRead(() => Notes.untracked().insertOne({ ...TAGGED, _id: 'c', ownerId: 'u1', projectId: 'p1', slug: 's', _n: 1000 } as any))
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { projectId: 'p2' }, $setOnInsert: { _id: 'c', ownerId: 'u1' } })
     assert.equal(res.numberAffected, 1)
     assert.equal(res.insertedId, undefined)
@@ -365,7 +367,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('upsertAsync with $setOnInsert.updatedAt on an existing doc succeeds and stamps updatedAt', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', slug: 's' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', slug: 's' } as any)
     const res: any = await Notes.upsertAsync({ slug: 's' }, { $set: { title: 't' }, $setOnInsert: { updatedAt: new Date(0) } } as any)
     assert.equal(res.numberAffected, 1)
     const doc = await raw('a')
@@ -374,7 +376,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
   })
 
   it('updateAsync takes null options', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1' } as any)
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1' } as any)
     assert.equal(await Notes.updateAsync('a', { $set: { title: 't' } }, null as any), 1)
   })
 
@@ -384,7 +386,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     assert.deepEqual(Object.keys(res).sort(), ['insertedId', 'numberAffected'])
     assert.equal(res.numberAffected, 1)
     assert.ok((await raw(res.insertedId))!.updatedAt instanceof Date)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('a replacement upsert puts the generated _id into the doc', async () => {
@@ -393,7 +395,7 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     const doc = await raw(res.insertedId)
     assert.equal(doc!.ownerId, 'u1')
     assert.ok(doc!.updatedAt instanceof Date)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('Sync.stop() stops the change numbers: a tracked write throws until the server is started again', async () => {
@@ -403,6 +405,39 @@ describe('Sync.Collection tracked insertAsync, updateAsync, upsertAsync', () => 
     Sync.server.start()
     await Notes.insertAsync({ _id: 'b', ownerId: 'u1' })
     assert.equal(typeof (await raw('b'))!._n, 'number')
+  })
+
+  it('an update of a rule field re-tags the doc and signals its old and new tags', async () => {
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    assert.equal(await Notes.updateAsync('a', { $set: { ownerId: 'u2' } }), 1)
+    const doc = await raw('a')
+    assert.deepEqual([doc!._tags, doc!._tv], [['ownerId:u2'], 1])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1', 'ownerId:u2'] }])
+    // Its departure from ownerId:u1 is logged.
+    assert.deepEqual((await removals()).map((e) => [e.id, e.tags]), [['a', ['ownerId:u1']]])
+  })
+
+  it('an upsert that inserts tags the doc', async () => {
+    const res: any = await Notes.upsertAsync({ slug: 'z' }, { $set: { ownerId: 'u1', projectId: 'p1' } })
+    const doc = await raw(res.insertedId)
+    assert.deepEqual([doc!._tags, doc!._tv], [['ownerId:u1'], 1])
+    const rep: any = await Notes.upsertAsync({ slug: 'r' }, { slug: 'r', ownerId: 'u2' })
+    const replaced = await raw(rep.insertedId)
+    assert.deepEqual([replaced!._tags, replaced!._tv], [['ownerId:u2'], 1])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }, { collection: n, keys: ['ownerId:u2'] }])
+  })
+
+  it('an update whose new tags cannot be read leaves the doc hidden, signals the tags it left and throws', async () => {
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' } as any)
+    await assert.rejects(() => Notes.updateAsync('a', { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)
+    assert.deepEqual((await raw('a'))!._tags, ['~retag'])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
+    // The same through an upsert that finds the doc.
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'b', ownerId: 'u1', slug: 's' } as any)
+    events.length = 0
+    await assert.rejects(() => Notes.upsertAsync({ slug: 's' }, { $set: { ownerId: { x: 1 } } }), /cannot make a tag/)
+    assert.deepEqual((await raw('b'))!._tags, ['~retag'])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('writes to an unpublished collection throw with its name', async () => {
