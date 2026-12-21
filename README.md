@@ -282,7 +282,7 @@ const sync = mongoSyncServer<Ctx>({
 })
 
 const notes = sync.publish(notesDef, {
-  access: { field: 'projectId', values: (ctx) => ctx.projectIds }, // a doc is visible when its projectId is one of these
+  access: [{ field: 'projectId', values: (ctx) => ctx.projectIds }], // a doc is visible when its projectId is one of these
   scope: 'projectId',                    // a scope string selects the docs whose projectId equals it
   fields: { title: 1, projectId: 1, pinned: 1, updatedAt: 1 },     // the client's Note shape
 })
@@ -315,11 +315,16 @@ export const handle = sync.handler({
   plus `source` (the `mongoSource` it built), `hooks` (`writeHooks` of that source, signalling the same way) and
   `collection` (the raw driver collection: writes through it are not tracked). `def` is `{ name, scope? }` (a
   client collection definition fits); a collection with `scope: true` needs `rules.scope` or `rules.filter`.
-  Rules: `access: { field, values }` (becomes the source's `accessField` + `access`), `scope`, `allow` (turns on the
-  built-in CRUD mutations `<name>/insert|update|remove`; see "CRUD on the server"), `collection` (the MongoDB
-  collection, default the name) and the other `mongoSource` options as they are: `fields`, `filter`,
-  `accessVersion`, `snapshotIndex`, `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `enrich`.
-  A repeated name throws.
+  Rules: the tag rules `access` (a list of `{ field, values }`), `tags` and `rulesVersion` (see
+  [Access by tags](#access-by-tags)), `scope`, `allow` (turns on the built-in CRUD mutations
+  `<name>/insert|update|remove`; see "CRUD on the server"), `collection` (the MongoDB collection, default the
+  name) and the other `mongoSource` options as they are: `fields`, `filter`, `accessVersion`, `snapshotIndex`,
+  `indexKeys`, `membershipFields`, `removedAt`, `updatedAt`, `enrich`. A repeated name throws, and so does the
+  0.9 form `access: { field, values }` (an object, not a list).
+- **`retag(o?)`** and **`userTags(ctx)`** on each `Published`: tag the docs again by the rules, and the caller's
+  tags by them; see [Access by tags](#access-by-tags).
+- **`accessChanged(userIds)`** signals that the tags of these users changed; see
+  [Access by tags](#access-by-tags).
 - **`methods(map)`** registers mutation handlers (`(ctx, args, info) => result`, see "Server side"); a repeated
   name throws. A method named like a built-in CRUD mutation of a published collection (`<name>/insert`,
   `<name>/update`, `<name>/remove`) overrides it. The journal exists whether or not there are mutations.
@@ -347,25 +352,118 @@ export const handle = sync.handler({
 `scope` is either a field name or a function.
 
 - **A string** is the name of the field a scope selects on: the scope `'p1'` means `{ projectId: 'p1' }`. The
-  field is added to `membershipFields` for you (unless it is the access field, tracked as such already); an empty
-  string throws at `publish`. It is the shortest form, but the client's scope string goes into
+  field is added to `membershipFields` for you (a field of the tag rules too); an empty string throws at
+  `publish`. It is the shortest form, but the client's scope string goes into
   the filter as a value, so it cannot say anything else.
 - **A function** `(scope) => filter` is for scopes that mean more than one field equal to a string (a month
   range, a prefix). Validate the scope string, which comes from the client, and throw `SyncError('invalid_scope')`
   for one you do not know. Every field the filter reads must be named in `membershipFields` yourself, as for
   `mongoSource` (a change in one of them moves a doc between scopes, and the removal log has to remember it).
 
+### Access by tags
+
+A doc is visible to a caller when one of the doc's **tags** is one of the caller's. A tag is a string. The rules
+say how both sides are made:
+
+```ts
+const chats = sync.publish(chatsDef, {
+  access: [                                                       // field rules
+    { field: 'participants', values: (ctx) => [ctx.userId] },     // an array field: one tag per element
+    { field: 'teamId', values: (ctx) => ctx.teamIds },
+  ],
+  tags: {                                                         // what a field rule cannot say
+    of: (doc) => (doc.kind === 'channel' ? ['public'] : []),     // the doc's own tags
+    fields: ['kind'],                                             // the fields `of` reads
+    values: (ctx) => ['public'],                                  // the caller's
+  },
+  rulesVersion: 1,                                                // raise it whenever access or tags change
+  scope: 'projectId',
+})
+```
+
+- **A field rule** `{ field, values }` tags a doc `field:value` for the value of its field (for each element of
+  an array), and gives the caller `field:value` for each of `values(ctx)`. A missing or null field makes no tag;
+  a value that is not a string or a finite number cannot make one (`TagError`). The field is a top-level name.
+- **`tags`** is a function of the doc, `of(doc)`, with the list of the `fields` it reads, and the caller's tags
+  `values(ctx)`, both taken as they are (no `field:` prefix). Give `access`, `tags` or both; the tags add up.
+- A tag is at most 512 characters. Tags starting with `~` are the library's: `of` may not return one (`TagError`),
+  and one in `values(ctx)` is dropped. A collection has either tag rules or a filter function (see
+  [Lower level](#lower-level)), not both.
+- **The doc carries its tags**: every tracked write stamps `_tags` (sorted, unique) and `_tv`, the rules version
+  they were made under. These two names are fixed. They never go to a client, whatever `fields` says: the
+  tags would show who else sees the doc. A doc with no tags is visible to no one.
+- **The caller's tags** are computed from `ctx` once per server request (`published.userTags(ctx)` gives them,
+  sorted). A change of them (the user joined a team) **resets the caller's streams** of the collection, which
+  load again; from 0.11 only the difference will be read. So does a new `rulesVersion`.
+
+**Updates that change tags.** An update whose modifier touches a field of the rules (a field rule's `field`,
+one of `tags.fields`, `_tags` or `_tv`), or holds an operator the library does not know, cannot know the new tags
+before MongoDB applies it. It is written with the same modifier plus `_tags: ['~retag']`, which hides the doc from
+everyone, then the doc is read back, tagged and stamped by a second write, all under the write's change number:
+readers never pass the number before the doc is tagged. So a doc may be hidden for a moment, never visible by
+tags its fields do not give. Its departure is logged with every tag it had before. When tagging fails (a field
+value no tag can be made of, or the doc kept changing under 20 attempts) the doc stays hidden, the tags it had are
+signalled and the call throws; `retag()` repairs it. The built-in CRUD may not change a field of the rules at all
+(`forbidden_field`): change access through your own methods writing through `tracked()`.
+
+**`rulesVersion` and `stale_rules`.** A doc tagged under another version than the source's (`_tv`, a missing
+`_tv` included) may be visible by tags its fields no longer give. So a pull or digest of a collection holding
+such a doc fails with `SyncError('stale_rules')` and sends nothing of it. Each server request checks once,
+before its first read of the collection, through the index `{ _tv: 1, _id: 1 }` (one doc at most). A doc written
+under other rules after that check, while the request still reads, is refused by the read that meets it, with the
+same error. In a pull the error is that stream's (`streams[i].error`), the other collections still answer; a
+digest throws it. `fetchHandler` answers it with HTTP 503 and the Meteor methods with `Meteor.Error('stale_rules')`.
+The client keeps its data and tries again on its next round.
+
+To roll out new rules:
+
+1. raise `rulesVersion` and deploy the code to every process; from then on the collection answers `stale_rules`;
+2. run `await published.retag()` (or `source.retag()`), once the last process with the old rules is gone: a doc
+   one of them wrote meanwhile carries the old version and holds the collection back until the next `retag()`;
+3. the streams go on: every device's stream of the collection resets and loads again under the new tags.
+
+A collection that existed before it had tag rules carries no `_tags`/`_tv`: run `backfill()`, then `retag()`,
+before serving it.
+
+**`retag({ docs, batch })`** tags the docs again by the current rules, `batch` docs (default 1000) at a time in
+`_id` order, each batch under one change number, and resolves `{ checked, fixed, failed }`:
+
+- `docs: 'stale'` (default) reads the docs tagged under another version and the hidden ones (`~retag`: a
+  writer died between hiding a doc and tagging it); `docs: 'all'` reads every doc. Run `'all'` as a check after a
+  migration and on a schedule: it also finds the tags a write around the library spoiled.
+- `checked` counts the docs read; `fixed` those whose `_tags`/`_tv` differed and were stamped. A fixed doc gets a
+  new change number (`updatedAt` stays), so a device already past its old number reads it under its new tags; the
+  tags it lost are logged as its departure, and its old and new tags are signalled.
+- `failed` counts the docs whose rule fields cannot be tagged (a value no tag can be made of). They stay hidden
+  (`~retag`, under the current version, so they do not hold the collection back) and every `'stale'` pass checks
+  them again: fix their fields, then run `retag()`.
+- It is safe to repeat and to run under load: a doc a write changed meanwhile is read again (up to 20 times, then
+  `SyncError('retry')`).
+
+**`accessChanged(userIds)`.** A user's tags may change without a write to the collection (a team membership kept
+elsewhere). After writing such a change, call `sync.accessChanged(userIds)` (`Sync.accessChanged` in Meteor): it
+signals `{ users }` (repeats count once, an empty list signals nothing), and the devices of those users run a
+round, in which the streams whose tags changed reset under the new tags. Without the call the change arrives
+with the next poll. With `createSyncServer` or `mongoSyncServer` the event goes to `signal`; a transport of your
+own delivers it to those users' devices.
+
+**Indexes.** In tag mode `requiredIndexes()` are `{ ...indexKeys, _tags: 1, _n: 1, _id: 1 }` (the incremental
+phase), `{ _tags: 1, ...snapshotIndex, _id: 1 }` (the first load) and `{ _tv: 1, _id: 1 }` (the version check).
+The first load reads the scope one of the caller's tags at a time, so a doc holding two of them may come twice
+(harmless). The removal log keeps the tags a doc left, so a `deleted` id reaches only callers who held one of
+them.
+
 ### Writes through the published object
 
 The object `publish` returns (and `tracked(source, { signal })`, which it is built from) has the driver's
 write methods, each taking the driver's options last: `insertOne`, `insertMany`, `updateOne`, `updateMany`,
 `replaceOne`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndDelete`, `bulkWrite`. Every write stamps
-`updatedAt` and the change number `_n` (a caller's values are overwritten), logs the removals and scope moves it
-causes, and signals the access values it touched. The writes go in the order of
+`updatedAt`, the change number `_n` and, in tag mode, `_tags` and `_tv` (a caller's values are overwritten), logs
+the removals, scope moves and lost tags it causes, and signals the tags it touched. The writes go in the order of
 [How the feed is ordered](#how-the-feed-is-ordered): number, trace, conditional doc write.
 
 - `insertOne`, `insertMany`: every `_id` must be a string. `insertMany` inserts `batch` docs (default 1000) per
-  driver call and per change number (`ordered` is passed on) and signals each access value once per batch; when
+  driver call and per change number (`ordered` is passed on) and signals each tag once per batch; when
   the driver fails midway (a duplicate key) the docs it did insert are signalled before the error is rethrown,
   and no later batch runs.
 - `updateOne` returns 1 when a doc was updated or inserted, else 0. A modifier without operators (the form
@@ -382,7 +480,9 @@ causes, and signals the access values it touched. The writes go in the order of
   (`explain` whenever given: the driver explains on `false` too).
 - **Upsert** (`updateOne`, `replaceOne`, `findOneAndUpdate`): a doc inserted this way must have a string `_id`,
   taken from an `_id` equality in the filter, from `$setOnInsert._id` (or the replacement doc's `_id`). Otherwise
-  the call throws `SyncError('bad_request')` before any write. After the insert the doc's access value is signalled.
+  the call throws `SyncError('bad_request')` before any write. A doc an update upserts is inserted hidden and
+  tagged before the number goes, as under "Updates that change tags" above. After the insert the doc's tags are
+  signalled.
 - **`bulkWrite(ops)`** runs the operations one by one, in order, through the methods above (not as one driver
   bulk): the speed of a batch is traded for one set of rules. All operations are validated before the first runs
   (an unknown key, `updateMany` with `upsert`, an upsert without a string `_id`, an inserted doc without a string
@@ -422,26 +522,27 @@ causes, and signals the access values it touched. The writes go in the order of
   or reconciled. A take whose reply is lost after it committed leaves no number in flight: it is removed at
   once, or on a later heartbeat.
 
-**When the re-read is skipped.** To notice that an update moved a doc to another access value or scope, an
-update reads the doc before and after the write. That is only needed when the modifier touches the access field
-or a field of `membershipFields`. For each operator the write takes the top-level segment of each path (`place`
-for `place.city`; for `$rename` both the source and the target) and compares it with those fields. When none is
-there and every operator is one of `$set`, `$unset`, `$inc`, `$mul`, `$min`, `$max`, `$push`, `$pull`,
-`$pullAll`, `$addToSet`, `$pop`, `$currentDate`, `$bit`, `$setOnInsert`, `$rename`, the read after the write is
-skipped, nothing is logged, and the signal goes to the access values read before. An operator not in the list
-is treated as touching them, so the re-read stays: a wrong guess towards one read too many is harmless, the
-other way is not.
+**When the re-read is skipped.** To notice that an update moved a doc to other tags or another scope, an update
+reads the doc before and after the write. That is only needed when the modifier touches a field of the tag rules
+(a field rule's `field`, one of `tags.fields`, `_tags`, `_tv`) or of `membershipFields`. For each operator the
+write takes the top-level segment of each path (`place` for `place.city`; for `$rename` both the source and the
+target) and compares it with those fields. When none is there and every operator is one of `$set`, `$unset`,
+`$inc`, `$mul`, `$min`, `$max`, `$push`, `$pull`, `$pullAll`, `$addToSet`, `$pop`, `$currentDate`, `$bit`,
+`$setOnInsert`, `$rename`, the read after the write is skipped, nothing is logged, and the signal goes to the tags
+read before. An operator not in the list is treated as touching them (and as changing tags), so the re-read
+stays: a wrong guess towards one read too many is harmless, the other way is not.
 
 | Operation | Queries, modifier touches a scope field | Queries, modifier does not |
 | --- | --- | --- |
 | `insertOne` | 1 write | 1 write |
-| `updateOne` | `findOneAndUpdate` + 1 read | `findOneAndUpdate` |
-| `updateMany` | 1 read before, then per chunk 1 write + 1 read after | 1 read before, then per chunk 1 write |
-| `deleteOne` | `findOneAndDelete` + 1 log write | same |
-| `deleteMany` | per batch: 1 read, 1 delete, 1 log write, + 1 read when fewer docs were deleted than read; then 1 final read that finds the filter empty | same |
+| `updateOne` | 1 read, 1 log write, `findOneAndUpdate` | 1 read, `findOneAndUpdate` |
+| `updateMany` | 1 read before, then per chunk 1 log write, 1 write per doc | 1 read before, then per chunk 1 write per doc |
+| `deleteOne` | 1 read, 1 log write, `findOneAndDelete` | same |
+| `deleteMany` | per batch: 1 read, 1 log write, 1 delete, + 1 read when fewer docs were deleted than read; then 1 final read that finds the filter empty | same |
 
-The table is for a source with an access field. Without one (a `filter` function) there is no log and there
-never was a re-read.
+An update whose modifier touches a field of the tag rules adds the tagging step per doc: 1 read and 1 write (see
+"Updates that change tags" under [Access by tags](#access-by-tags)). The table is for a source with tag rules.
+With a filter function instead there is no log and no tagging.
 
 **`trackedCollection(source, { signal })`** is the same writes behind the driver's `Collection` interface and
 result shapes (`insertedIds`, `upsertedId`, `matchedCount`, `deletedCount`...), to put in place of a raw
@@ -475,8 +576,8 @@ numbers.start() // the heartbeat; `take` (so every write) throws until it runs. 
 const notes = mongoSource<Ctx, Note>({
   collection: db.collection('notes'),
   numbers,                           // required; `numberField` (default '_n') names the stored field
-  accessField: 'projectId',          // a doc is visible when its projectId is one of access(ctx)
-  access: (ctx) => ctx.projectIds,
+  access: [{ field: 'projectId', values: (ctx) => ctx.projectIds }], // tag rules, as for publish
+  rulesVersion: 1,
   scope: (scope) => {                // the scope string comes from the client: validate it
     if (!/^project-\w+$/.test(scope)) throw new SyncError('invalid_scope', scope)
     return { projectId: scope }
@@ -511,14 +612,20 @@ export const handle = fetchHandler(server, {
 ```
 
 `fetchHandler` takes a `Request` and returns a `Response`; mount it under the URL the client's
-`httpTransport` uses, directly (Bun, Deno, Hono...) or through your framework's Fetch adapter. Without
-`accessField`/`access`, a source can use `filter: (ctx, scope) => query` together with
-`accessVersion(ctx)`, a string that changes whenever what `ctx` may see changes. `enrich(docs, ctx)` adds
-data to a page of docs before it is sent. `removedAt` turns a soft-removal field into deletes.
+`httpTransport` uses, directly (Bun, Deno, Hono...) or through your framework's Fetch adapter.
+`enrich(docs, ctx)` adds data to a page of docs before it is sent. `removedAt` turns a soft-removal field into
+deletes.
 
-With `accessField`/`access`, a stream loads in two phases. The first load (and the one after a reset) is a
-snapshot read in the order of the index `{ [accessField]: 1, ...snapshotIndex, _id: 1 }`, so the scope's
-own conditions bound the index scan however many access values the caller has; name in `snapshotIndex` the
+**The filter function** is the way out for access that tags cannot express (a condition comparing the doc's
+fields with the user's): instead of tag rules (`access`, `tags`), a source takes `filter: (ctx, scope) => query`
+together with `accessVersion(ctx)`, a string that changes whenever what `ctx` may see changes (a change resets
+the stream). It has no first-load phase, no removal log (deletions surface only through reconciliation, see
+below) and no built-in CRUD. Tag rules and a filter function
+in one source throw at construction.
+
+With tag rules, a stream loads in two phases. The first load (and the one after a reset) is a snapshot read one
+of the caller's tags at a time, each in the order of the index `{ _tags: 1, ...snapshotIndex, _id: 1 }`, so the
+scope's own conditions bound the index scan however many tags the caller has; name in `snapshotIndex` the
 fields your scopes select on, as ranges or equalities. Then the stream goes on incrementally by change number
 from the safe mark read before the snapshot started, which picks up everything written meanwhile. Every field of
 `snapshotIndex` must hold a string, a number or a Date on every synced doc; the types may be mixed in one
@@ -526,20 +633,19 @@ field (docs arrive in index order: numbers, strings, Dates). Anything else there
 an object) fails the pull: the client sees `internal`, and the error naming the doc and the field goes to the
 server's `onError`. An array there is not supported and is not reliably detected.
 
-`accessField` must hold a single value on every doc, not an array: with an array a doc can be delivered twice
-in one page. `membershipFields` entries are top-level field names (a dotted entry fails `mongoSource` at
+`membershipFields` entries are top-level field names (a dotted entry fails `mongoSource` at
 construction); a scope on a dotted path is covered by naming its top-level field (`place` for `place.city`).
-With `removals`, each removal event keeps the doc's access and membership values, and a stream reads only
+With `removals`, each removal event keeps the tags the doc left and its membership values, and a stream reads only
 the events its scope and static `filter` match on them, so a `deleted` id does not reach sibling scopes.
 Every field that `scope()` and a static `filter` read must therefore be in `membershipFields`: a static
 filter that reads another fails `mongoSource` at construction, a scope (or a filter function's result) that
 does fails the pull, each naming the field. An event also remembers which fields were logged when it was
 written, so adding a field to `membershipFields` later is safe: older events reach every scope that reads
 the new field until they expire. A condition the log cannot match (`$expr`, `$where`, `$text`, or one on
-`_id`) is not narrowed: its stream reads every event of its access values, as in 0.3. Large membership
+`_id`) is not narrowed: its stream reads every event of its tags, as in 0.3. Large membership
 fields make the log bigger.
 
-In access mode, both indexes from `requiredIndexes()` must exist before pulls are served: the queries are
+In tag mode, the three indexes from `requiredIndexes()` must exist before pulls are served: the queries are
 hinted, so a missing index fails the pull (the client sees `internal`). Create them before deploying. The
 same holds for the removal log: `removals.read` is hinted too and fails, naming `ensureIndexes()`, until
 `removals.ensureIndexes()` has run.
@@ -548,7 +654,7 @@ same holds for the removal log: `removals.read` is hinted too and fails, naming 
 implements `Source<Ctx>`: `pull(ctx, { scope, checkpoint, limit, memo })` returning
 `{ changes, checkpoint, hasMore, reset? }`, and optionally `ids(ctx, { scope, memo })` to support
 reconciliation. `memo` is one object per server request, a key for caching per-request work (a `WeakMap`
-keyed by it); `mongoSource` caches `access(ctx)` that way. An unknown collection fails only its own stream.
+keyed by it); `mongoSource` caches the caller's tags and the rules version check that way. An unknown collection fails only its own stream.
 
 `createSyncServer` limits a request to 500 streams, 500 changes per stream and 5000 changes in all
 (`limits`); a source error other than `SyncError` is reported to `onError` and reaches the client as
@@ -570,8 +676,8 @@ and finishes late is read by the next round: no write is missed however long it 
 clock-skew allowance is needed. Within one round the pages may go on past the mark; the next round starts from
 the stored position again, so some docs may be sent twice (repeats are harmless).
 
-A write goes in four steps: take a number (listed as in flight), log the departure of a doc leaving its access
-value or scope under that number (before the doc is touched), write the doc conditionally (it still carries the
+A write goes in four steps: take a number (listed as in flight), log the departure of a doc leaving its tags
+or scope under that number (before the doc is touched), write the doc conditionally (it still carries the
 number it was read with, and its new number is above the old one), and release the number in `finally`. A write
 inside a transaction takes its number outside the session and releases it when the session ends (see
 [Writes through the published object](#writes-through-the-published-object)). A process that stops beating for
@@ -607,7 +713,7 @@ loads it again.
 
 #### Protocol version and upgrades
 
-Every request carries the protocol version `v` (2 in 0.9) and the app's own version, `app`, that you give to
+Every request carries the protocol version `v` (2 since 0.9) and the app's own version, `app`, that you give to
 `createSync({ app })`. A server answers `upgrade_required` to a client with a lower protocol version, and to an
 app version its `minApp(app)` refuses (`createSyncServer({ minApp })` and `mongoSyncServer({ minApp })`; `app` is
 `undefined` for a client that gave none). The client then sets `status.upgrade` to true and stops syncing for
@@ -634,11 +740,11 @@ The client relies on these; every source must keep them.
 - **`deleted` only for what is invisible now.** A source sends `deleted` for a doc only when the doc is not
   visible in that stream now. The client ignores `deleted` for ids it does not hold and keeps a doc while any
   active stream still holds it. `memorySource` sends `deleted` only for docs that were visible in the stream
-  before. `mongoSource` guarantees less, as its removal log is kept per access value: a `deleted` id never
-  leaves the caller's access values, so `access` must be the visibility boundary. Within an access value a
+  before. `mongoSource` guarantees less, as its removal log is kept per tag: a `deleted` id never
+  leaves the caller's tags, so the tags must be the visibility boundary. Within a tag a
   stream gets the events its scope and filter match on the logged membership values (see above); a filter
-  the log cannot match, and events written by 0.3, reach every scope of the access value: there a narrowing
-  `filter` reveals the ids (not the contents) of docs removed within the same access value, and sibling
+  the log cannot match, and events written by 0.3, reach every scope of the tag: there a narrowing
+  `filter` reveals the ids (not the contents) of docs removed within the same tag, and sibling
   scopes receive harmless `deleted` events for ids they never had.
 - **`ackCap` when paging on.** A source that continues from a position read in an earlier request (a
   checkpoint it handed out before) returns `ackCap`: the `ackedThrough` read before that earlier request (see
@@ -648,7 +754,7 @@ The client relies on these; every source must keep them.
 - **Current state.** A source sends a doc as it is now, never an older version of it. The write path relies
   on this: a doc delivered after a mutation was confirmed is taken to hold that mutation's effect already.
 
-`mongoSource` with a filter function (no `accessField`/`access`) emits no removal events, and `tracked`
+`mongoSource` with a filter function (no tag rules) emits no removal events, and `tracked`
 sends no signals for it: a doc that leaves its view there is never sent as `deleted`. Such deletions surface only through
 reconciliation (`reconcileAfter`, or `sync.resync()`), so keep `ids()` reachable for those collections.
 A `removals` log keeps events `ttlDays` (default 30); a client whose checkpoint is older than `ttlDays − 1`
@@ -680,22 +786,24 @@ export const Notes = new Sync.Collection('notes', { scope: true })
 
 // server/notes.ts
 Notes.publish({
-  access: { field: 'ownerId', values: (ctx) => [ctx.userId] },
+  access: [{ field: 'ownerId', values: (ctx) => [ctx.userId] }],
   scope: 'projectId',
 })
 ```
 
 `new Sync.Collection(name, { scope, indexes, writes, version, ...options })` takes the options of
 `Mongo.Collection` plus the definition fields of `defineCollection`. `publish(rules)` takes the rules of
-[`mongoSyncServer().publish`](#server) without `collection`, and may be called once per collection. Ids must be
-strings: a collection with `idGeneration: 'MONGO'` is not synchronized. Call `await Sync.ensureIndexes()` on
-startup (the package creates no indexes itself; do it in a migration) and **before the first pull**: the pull
-queries need them.
+[`mongoSyncServer().publish`](#server) without `collection` (tag rules: see [Access by tags](#access-by-tags)),
+and may be called once per collection. Ids must be strings: a collection with `idGeneration: 'MONGO'` is not
+synchronized. Call `await Sync.ensureIndexes()` on startup (the package creates no indexes itself; do it in a
+migration) and **before the first pull**: the pull queries need them. `Notes.published` is the collection's
+`Published` (`retag()`, `userTags(ctx)`, `backfill()`...), so a new rules version is rolled out with
+`await Notes.published!.retag()`.
 
 ### What is tracked
 
 After `publish()` these write through the library's tracked writes, so signals fire, the removal log is written
-and `updatedAt` and the change number `_n` are stamped:
+and `updatedAt`, the change number `_n` and the tags (`_tags`, `_tv`) are stamped:
 
 | Call | Notes |
 | --- | --- |
@@ -706,7 +814,7 @@ and `updatedAt` and the change number `_n` are stamped:
 | `rawCollection()` | the driver collection with tracked writes (see below) |
 
 Writes through these methods run around Meteor's native ones: an update or remove first reads the docs once
-(the tracked fields only), then writes. A write that can move a doc between scopes or access values (a
+(the tracked fields only), then writes. A write that can move a doc between scopes or tags (a
 replacement, or a modifier touching those fields) is guarded on the tracked fields' before-values and retried
 when the doc changed in between (up to 5 times, then it throws "the doc kept changing"); one that cannot move
 a doc is guarded on `_id` only. A `multi` update that can move docs writes doc by doc, so it costs a round
@@ -715,7 +823,9 @@ update that cannot move docs keeps the caller's selector next to the `_id`s read
 (`updateAsync({ processed: false }, { $set: { processed: true }, $inc: ... }, { multi: true })`) stay exact: a doc
 another writer took out of the selector meanwhile is not written again. When the read after a moving write fails
 or finds the doc gone, the move is logged as a removal from the values before the write (safe: a pull drops an id
-still in the caller's scope).
+still in the caller's scope). A modifier that touches a field of the tag rules hides the doc and tags it before the
+number goes, as under "Updates that change tags" in [Access by tags](#access-by-tags); when tagging fails the
+doc stays hidden, the tags it left are signalled and the call throws.
 
 **Upsert.** The insert attempt is pinned to its `_id`. A concurrent doc matching the selector therefore leads to
 a second doc, as with MongoDB's own concurrent upserts. Residual: when the caller supplies the `_id` and the doc
@@ -744,7 +854,7 @@ tracked writes is not covered.
 
 **Meteor's mutation methods** (allow/deny, `insecure`) write through `_collection`, around the tracked writes, so
 `publish()` refuses a collection that defined them (`defineMutationMethods: false` is the package's default) or
-whose name already has them from another collection. `publish()` also refuses a dotted `access.field`.
+whose name already has them from another collection. `publish()` also refuses a dotted field in a tag rule.
 
 **Untracked writers of the same collection.** A plain `new Mongo.Collection(sameName)` in the same process, or
 another service without the package, writes the same MongoDB collection untracked: see
@@ -761,7 +871,9 @@ Sync.configure({
 })
 ```
 
-Call it before anything touches `Sync.server` (it throws afterwards). `Sync.server` is the process's
+Call it before anything touches `Sync.server` (it throws afterwards). `Sync.accessChanged`, `Sync.ensureIndexes`,
+`Sync.methods` and `publish()` touch it too: a `Sync.accessChanged` called before `Sync.configure()` builds the
+server with the defaults, and the `configure()` that follows throws. Configure first, at startup. `Sync.server` is the process's
 `mongoSyncServer`, created on first use: `Sync.server.pull / push / digest`, `changed(collection)`, and the rest of
 [its interface](#server). `Sync.methods({ 'notes/create': handler })` registers the mutation handlers pushes run
 (`handler(ctx, args)`), `Sync.ensureIndexes()` creates the indexes of the published collections. The change
@@ -793,10 +905,20 @@ const res = await Sync.server.pull(await Sync.contextFor(userId), req)
 
 The publication `apartx:sync/signal` sends one document `{ _id: collection, n }` per published collection into
 the client collection `apartx:sync/signals`. `n` grows when a write may concern the user: the event's keys
-(the access values touched) meet the user's access set, or the collection has none. A user's sets are read once per
-subscription (Meteor reruns the publication when the user changes). The publication subscribes to the bus before
-reading the access sets and replays the events that came in meanwhile, so none is lost. A failing `context` or
-`access` is reported to `onError`, and the publication becomes ready and silent. With several server processes, give
+(the tags the write touched) meet the user's tags (`userTags(ctx)` of the collection), or the collection has a
+filter function. The collections are those published when the subscription starts; one published later is not in
+it. A user's tags are read once per subscription (Meteor reruns the publication when the user changes) and again
+on `Sync.accessChanged([userId])`, which then wakes the user on every collection (a stream whose tags changed
+resets under the new ones). The publication subscribes to the bus before reading the tags and replays the events that came in
+meanwhile, an `accessChanged` of the user included, so none is lost.
+
+When `context` returns null for the user, or `context` or a tag rule's `values` throws (reported to `onError`),
+the publication is ready and silent: no signal documents, no wakes. It keeps listening, so a later
+`Sync.accessChanged` of the user reads the context again, and once it lets the user in, adds the documents and
+wakes the user (while it still refuses, nothing is sent). For a user let in before, a re-read whose context
+returns null wakes the user once (the pull then fails `unauthorized`), then it is silent; one that throws is
+reported, wakes the user once, and from then on every write to the collection wakes it (a wake reveals nothing,
+the pull checks access). Either way a later `accessChanged` re-reads again. With several server processes, give
 `Sync.configure({ signal })` a shared bus (Redis pub/sub, NATS...): `publish` gets the events of this process,
 `subscribe(listener)` returns the unsubscribe function and delivers every process's events.
 
@@ -1068,12 +1190,18 @@ const server = createSyncServer<Ctx>({
   2. read the doc by `hooks.projection`;
   3. `ticket.ahead([doc])`: when the doc already carries this number or a higher one (another writer overtook
      this one), takes a fresh one above it, so a doc's number only grows;
-  4. when the write can take a doc out of its access value or scope (`moves(modifier)`, a delete, a replace),
-     `hooks.leaving([doc], ticket)` logs the departure under the ticket's number, **before** the doc is written;
+  4. when the write can take a doc out of its tags or scope (`moves(modifier)`, a delete, a replace),
+     `hooks.leaving([doc], ticket)` logs the departure under the ticket's number, with every tag the doc had,
+     **before** the doc is written;
   5. `ticket.assertAlive([doc._id])` (the `_id`s the write may change: `release()` stamps them again should
      the write land too late), then the write, filtered by `{ ...filter, _id, ...hooks.unchanged(doc) }` (the doc
      still carries the number it was read with) and with `maxTimeMS` no longer than the numbers'
-     `writeTimeoutMs`. Nothing matched: read again and repeat from step 3.
+     `writeTimeoutMs`. Nothing matched: read again and repeat from step 3;
+  6. when the modifier can change the doc's tags (`retags(modifier)`), `hooks.update` has made the write hide the
+     doc (`_tags: ['~retag']`): `await hooks.settleTags(id, ticket)` reads it, tags it by the rules and stamps the
+     tags, still before `release()`. Should it throw, the doc stays hidden: signal the tags it left
+     (`hooks.removed([doc])`) and let `retag()` repair it. `insert` and `replace` stamp the tags themselves
+     (`hooks.tagsOf(doc)` computes them).
 
   A transaction's `{ session }` goes to `begin` and `leaving`: the number is taken outside the session and held
   after `release()` until the session ends.
@@ -1092,19 +1220,28 @@ try {
   await ticket.release()
 }
 
-// update of one doc that may move (`moves` says whether the modifier can touch the access field, a membership
-// field or an unknown operator). The write is conditional on the number the doc was read with.
+// update of one doc that may move (`moves` says whether the modifier can touch a field of the tag rules, a
+// membership field or an unknown operator). The write is conditional on the number the doc was read with.
 const ticket = await hooks.begin()
 try {
   for (;;) {
     const [before] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
     if (!before) break
     await ticket.ahead([before])
-    const modifier = hooks.update({ $set: { pinned } }, ticket)
-    if (hooks.moves(modifier)) await hooks.leaving([before], ticket) // the trace first
+    const update = { $set: { ownerId } }
+    const modifier = hooks.update(update, ticket)
+    if (hooks.moves(update)) await hooks.leaving([before], ticket) // the trace first
     ticket.assertAlive([id])
     const res = await col.updateOne({ _id: id, ...hooks.unchanged(before) }, modifier)
     if (res.matchedCount === 0) continue // someone wrote it meanwhile: read again
+    if (hooks.retags(update)) {
+      try {
+        await hooks.settleTags(id, ticket) // the doc was written hidden: tag it before the number goes
+      } catch (e) {
+        hooks.removed([before]) // it stays hidden: signal the tags it left
+        throw e
+      }
+    }
     const [after] = await col.find({ _id: id }, { projection: hooks.projection }).toArray()
     hooks.updated([before], [after]) // signals the keys of both
     break
@@ -1170,17 +1307,17 @@ arguments and the update operators first (`bad_request`, `forbidden_field`); the
 
 ```ts
 const notes = mongoSource<Ctx, Note>({
-  /* ...as above, with accessField and access... */
+  /* ...as above, with tag rules... */
   writes: { allow: (ctx, op, doc) => op !== 'remove' || !doc.pinned },
 })
 ```
 
-- It needs `accessField` + `access`: with a filter function it throws at construction, since nothing would
-  stop a write from setting the fields the filter reads.
-- A write reaches only `{ _id, accessField ∈ access(ctx) }` (with `removedAt`, only live docs). An insert must
-  carry one of the caller's access values. `allow` sees the new doc for insert and the current doc otherwise.
-- Updates may not name `_id`, `accessField`, `updatedAt` or `removedAt` (`forbidden_field`), so an update
-  cannot move a doc out of the caller's access.
+- It needs tag rules: with a filter function it throws at construction, since nothing would stop a write from
+  setting the fields the filter reads.
+- A write reaches only `{ _id, _tags ∈ the caller's tags }` (with `removedAt`, only live docs). An insert must
+  carry one of the caller's tags. `allow` sees the new doc for insert and the current doc otherwise.
+- Updates may not name `_id`, a field of the tag rules, `_tags`, `_tv`, `updatedAt` or `removedAt`
+  (`forbidden_field`), so an update cannot move a doc out of the caller's access.
 - Writes go through `tracked()`; `remove` sets `removedAt` when the source has one, and deletes otherwise.
 - A MongoDB error that will repeat (a bad value, a unique index, a schema validator) rejects the write as
   `bad_request`. One labelled retryable or transient, a known network, stepdown or timeout code, and a network
@@ -1244,12 +1381,17 @@ const notes = mongoSource<Ctx, Note>({
 - `mongoSource`: each `snapshotIndex` field holds a string, a number or a Date on every synced doc; the types
   may be mixed. Anything else fails the pull, naming the doc and the field. An array there is not supported
   and is not reliably detected.
-- `mongoSource`: `accessField` holds a single value, not an array (with an array a doc can be delivered twice
-  in one page).
-- `mongoSource`: the incremental phase and the removal log run one query per 100 access values for each
+- `mongoSource`: a tag is at most 512 characters; a field rule's values are strings or finite numbers (an array
+  field: of those). The first load reads one query per tag of the caller, so a doc holding two of them may come
+  twice.
+- `mongoSource`: a change of the caller's tags, or of `rulesVersion`, resets the caller's streams of the
+  collection (they load again); from 0.11 only the difference is read.
+- `mongoSource`: while a doc is tagged under another `rulesVersion`, the collection is not read
+  (`stale_rules`) until `retag()` ran.
+- `mongoSource`: the incremental phase and the removal log run one query per 100 tags for each
   page, merged in the process (no in-memory sort). So an incremental page and a removal read each fetch up
-  to one page (`limit + 1` docs or events) per 100 access values, and those queries run in parallel: a list
-  of 1000 values reads up to ten pages to return one.
+  to one page (`limit + 1` docs or events) per 100 tags, and those queries run in parallel: a list
+  of 1000 tags reads up to ten pages to return one.
 - `fetchHandler` reads the whole request body: put a body size limit in your HTTP framework.
 - `live()` keeps the last `error` until the next successful delivery.
 - Types are tested with `moduleResolution: bundler`.
@@ -1267,6 +1409,38 @@ next round, seconds apart:
 - A stream reset by reconciliation (a missing id) can show such a double effect until it drains again.
 - Bumping a collection's `version` (or changing its indexes) while confirmed mutations are still queued:
   until the refetch drains, their effects can show twice.
+
+## Upgrading from 0.9
+
+0.10 replaces the one access field of a collection with tags (see [Access by tags](#access-by-tags)); nothing of
+0.9 is kept compatible. The protocol version stays 2: a 0.9 client keeps working, and a stream position the 0.9
+library stored is answered `reset` (the device loads the stream again).
+
+- **`access` is a list**: `access: [{ field, values }]` in `publish` and `mongoSource`; the 0.9 object form throws
+  at `publish`. `mongoSource` no longer takes the 0.9 field/values pair: the same rule goes into `access`. New:
+  `tags` (tags a field rule cannot say: `public`, a role) and `rulesVersion`. A field rule's field may now hold an
+  array (one tag per element).
+- **Docs carry `_tags` and `_tv`**, stamped by every tracked write and never sent to clients. On an existing
+  collection run `backfill()` (if not done yet) and then `retag()` before serving: until every doc carries the
+  current `_tv`, the collection answers `stale_rules`.
+- **Run `ensureIndexes()` again**: tag mode needs `{ ...indexKeys, _tags: 1, _n: 1, _id: 1 }`,
+  `{ _tags: 1, ...snapshotIndex, _id: 1 }` and `{ _tv: 1, _id: 1 }`, and the removal log reads through
+  `{ collection: 1, tags: 1, n: 1, _id: 1 }` (`removals.ensureIndexes()`); the indexes on the 0.9 access field can go.
+- **New error code `stale_rules`** (HTTP 503): a collection holding a doc tagged under another rules version is
+  not read until `retag()` ran; a read meeting such a doc mid-request refuses it too. Roll new rules out as
+  "deploy, then `retag()`".
+- **New**: `retag({ docs: 'stale' | 'all', batch })` resolving `{ checked, fixed, failed }`, `userTags(ctx)` on
+  each `Published`, and `accessChanged(userIds)` on `createSyncServer`, `mongoSyncServer` and Meteor's `Sync`; the
+  signal events gain `{ users }` beside `{ collection, keys }`, so a custom bus carries both.
+- **The removal log keeps tags**: an event carries the tags the doc left instead of its access value. Events
+  written by 0.9 do not reach 0.10 readers; streams reset anyway on the upgrade.
+- **Updates touching a field of the tag rules** cost a second write (the doc is hidden, then tagged), and the
+  built-in CRUD refuses them (`forbidden_field`).
+- **`writeHooks`**: `retags(modifier)`, `settleTags(id, ticket)` and `tagsOf(doc)` are new; a write layer of its
+  own must call `settleTags` after an update `retags` says hides the doc (see
+  [Delegating to an existing operation layer](#delegating-to-an-existing-operation-layer)).
+- **Meteor**: a signal subscription whose context refuses the user, or fails, at its first read keeps listening,
+  and a later `Sync.accessChanged` of the user can let it in.
 
 ## Upgrading from 0.8
 
