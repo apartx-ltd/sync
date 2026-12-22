@@ -12,6 +12,8 @@ type Note = { _id: string; owner: string; title?: string }
 const freshDb = useMongo()
 const ctx: Ctx = { user: 'u1' }
 const live = (changes: Change[]) => changes.flatMap((c) => ('doc' in c ? [c.id] : []))
+/** The tags a tracked write gives a doc of `u1`. */
+const TAGGED = { _tags: ['owner:u1'], _tv: 1 }
 
 async function setup() {
   const db = freshDb()
@@ -19,10 +21,11 @@ async function setup() {
   const removals = mongoRemovals(db)
   await removals.ensureIndexes()
   const numbers = steppableNumbers(db)
-  const source = mongoSource<Ctx, Note>({ collection, accessField: 'owner', access: (c) => [c.user], removals, numbers })
+  const source = mongoSource<Ctx, Note>({ collection, access: [{ field: 'owner', values: (c) => [c.user] }], removals, numbers })
   await source.ensureIndexes()
   const w = tracked(source)
-  const legacy = (ids: string[]) => collection.insertMany(ids.map((id) => ({ _id: id as any, owner: 'u1' })))
+  // Docs from before the collection was synced, already tagged (numbers are what these tests are about).
+  const legacy = (ids: string[]) => collection.insertMany(ids.map((id) => ({ _id: id as any, owner: 'u1', ...TAGGED })))
   const pull = (checkpoint: unknown = null, limit = 100) => source.pull(ctx, { scope: null, checkpoint, limit })
   const drain = async () => {
     const seen: string[] = []
@@ -117,7 +120,7 @@ describe('backfill of invalid numbers', () => {
       { _id: 'd', owner: 'u1', _n: 1.5 },
       { _id: 'e', owner: 'u1', _n: NaN },
       { _id: 'f', owner: 'u1' },
-    ] as any[])
+    ].map((d) => ({ ...d, ...TAGGED })) as any[])
     const good = await s.w.insertOne({ _id: 'g', owner: 'u1' } as any).then(() => s.collection.findOne({ _id: 'g' } as any))
     await expect(s.pull()).rejects.toThrow('backfill')
     expect(await s.source.backfill({ batch: 2 })).toEqual({ stamped: 6 })
@@ -137,7 +140,12 @@ describe('backfill of invalid numbers', () => {
         return typeof v === 'function' ? v.bind(t) : v
       },
     })
-    const source = mongoSource<Ctx, Note>({ collection: stubbed, accessField: 'owner', access: (c) => [c.user], removals: mongoRemovals(freshDb()), numbers: s.numbers })
+    const source = mongoSource<Ctx, Note>({
+      collection: stubbed,
+      access: [{ field: 'owner', values: (c) => [c.user] }],
+      removals: mongoRemovals(freshDb()),
+      numbers: s.numbers,
+    })
     expect(await source.backfill({ batch: 2 })).toEqual({ stamped: 0 })
     expect(calls).toBe(2)
   })

@@ -17,6 +17,8 @@ export type {
   TrackedUpdateManyOptions,
   TrackedUpdateOptions,
 } from './tracked'
+export { RETAG, TAGS, TAGS_VERSION, TagError, tagRules } from './tags'
+export type { AccessRule, TagFunction, TagRules } from './tags'
 export { mongoSource } from './mongo-source'
 export type { MongoSource, MongoSourceOptions } from './mongo-source'
 export type { RemovalCursor } from './removals'

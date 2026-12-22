@@ -1,7 +1,7 @@
 import { MongoServerError } from 'mongodb'
 
 /**
- * How many access values one query holds. Past about 200 values in an `$in` MongoDB stops merging the
+ * How many tags one query holds. Past about 200 values in an `$in` MongoDB stops merging the
  * per-value index ranges and sorts in memory; a list longer than this is read chunk by chunk and merged here.
  */
 export const ACCESS_CHUNK = 100

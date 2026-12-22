@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MongoServerError } from 'mongodb'
-import { mongoSource, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { mongoSource, rejection, type MongoSourceOptions } from '../src/server-mongo/mongo-source'
+import { TagError } from '../src/server-mongo/tags'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
 import { memoryJournal } from '../src/server/index'
@@ -33,8 +34,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   const allow = vi.fn((_ctx: Ctx, op: string, _doc: unknown) => !rules.deny.has(op))
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (ctx) => [ctx.user],
+    access: [{ field: 'owner', values: (ctx) => [ctx.user] }],
     scope: (s) => (s === 's1' || s === 's2' ? { scope: s } : throwInvalidScope()),
     membershipFields: ['scope'],
     removals,
@@ -91,8 +91,10 @@ describe('mongoSource CRUD', () => {
     await sync.push()
     expect(await sync.rejected.list()).toEqual([])
     const stored = await collection.find({}).toArray()
-    expect(stored).toEqual([{ _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number) }])
-    expect(signals).toContainEqual({ collection: 'notes', keys: ['u1'] })
+    expect(stored).toEqual([
+      { _id: id, owner: 'u1', scope: 's1', title: 'A2', n: 2, updatedAt: new Date(clock.now), _n: expect.any(Number), _tags: ['owner:u1'], _tv: 1 },
+    ])
+    expect(signals).toContainEqual({ collection: 'notes', keys: ['owner:u1'] })
     settle()
     await sync.pull()
     const local = await sync.collections.notes.find().fetchAsync()
@@ -126,6 +128,9 @@ describe('mongoSource CRUD', () => {
       { $set: { 'a.$b': 1 } },
       { $set: { owner: 'u2' } },
       { $set: { 'owner.x': 1 } },
+      { $set: { _tags: ['owner:u1'] } },
+      { $unset: { _tv: '' } },
+      { $set: { '_tags.0': 'owner:u2' } },
       { $unset: { updatedAt: '' } },
       { $set: { removedAt: new Date() } },
       { $set: { _id: 'b' } },
@@ -193,7 +198,7 @@ describe('mongoSource CRUD', () => {
 
     await writer.collections.notes.removeAsync('a')
     await writer.push()
-    const logged = await removals.read('notes', ['u1'], { after: null, limit: 10 })
+    const logged = await removals.read('notes', ['owner:u1'], { after: null, limit: 10 })
     expect(logged.ids).toEqual(['a'])
     settle()
     await reader.pull()
@@ -243,13 +248,12 @@ describe('mongoSource CRUD', () => {
   it('writes are refused at construction for a filter-function source', async () => {
     await expect(
       setup({
-        accessField: undefined,
         access: undefined,
         removals: undefined,
         filter: (ctx) => ({ owner: ctx.user }),
         accessVersion: (ctx) => ctx.user,
       }),
-    ).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/accessField/) })
+    ).rejects.toMatchObject({ code: 'bad_request', message: expect.stringMatching(/tag rules/) })
   })
 
   it('Mongo errors a write causes by its values are rejected as bad_request on the first attempt', async () => {
@@ -263,6 +267,16 @@ describe('mongoSource CRUD', () => {
       })
     }
     expect((await collection.findOne({ _id: 'a' as any }))?.title).toBe('A')
+  })
+
+  it('a value no tag rule can read is rejected as bad_request: an insert writes nothing, an update leaves the doc hidden', async () => {
+    const { server, collection } = await setup()
+    await expect(server.push(u1, push('notes/insert', { doc: { _id: 'x', owner: { a: 1 }, scope: 's1', title: 'X' } }))).rejects.toMatchObject({
+      reason: { code: 'bad_request' },
+    })
+    expect(await collection.countDocuments()).toBe(0)
+    // A client cannot write a field of the rules (protected); a TagError a settle raises maps the same way.
+    expect(rejection(new TagError('x'))).toMatchObject({ reason: { code: 'bad_request', message: 'x' } })
   })
 
   it('a transient Mongo error is retried, not rejected', async () => {

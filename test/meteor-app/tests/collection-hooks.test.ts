@@ -4,7 +4,9 @@ import { Random } from 'meteor/random'
 import { Sync } from 'meteor/apartx:sync'
 
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
-const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
+const rules = { access: [{ field: 'ownerId', values: () => ['u1'] }], scope: 'projectId' }
+// The stored tags of a seeded doc of owner u1, as a tracked write would have stamped them.
+const TAGGED = { _tags: ['ownerId:u1'], _tv: 1 }
 
 describe('Sync.Collection with matb33:collection-hooks', () => {
   let n: string
@@ -51,7 +53,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
   })
 
   it('a before.update hook that moves the doc on an otherwise non-moving update gets the move logged', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' })
     Notes.before.update((_userId: string, _doc: any, _fields: string[], modifier: any) => {
       modifier.$set.projectId = 'p2'
     })
@@ -70,11 +72,11 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     })
     const id = await Notes.insertAsync({ ownerId: 'u1', projectId: 'p1' })
     assert.equal((await Notes.untracked().findOne({ _id: id })).ownerId, 'u2')
-    assert.deepEqual(events, [{ collection: n, keys: ['u2'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u2'] }])
   })
 
   it('a before.update hook that vetoes a single update returns 0 and runs once', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' })
     let calls = 0
     Notes.before.update(() => {
       calls++
@@ -101,7 +103,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
   })
 
   it('a before.remove hook that vetoes ends removeAsync without a log', async () => {
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' })
     Notes.before.remove(() => false)
     assert.equal(await Notes.removeAsync({}), 0)
     assert.equal(await Notes.untracked().countDocuments({}), 1)
@@ -136,7 +138,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     const logged = await removals()
     assert.equal(logged.length, 1)
     assert.equal(logged[0].fields.projectId, 'p1')
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }, { collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }, { collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('direct.upsertAsync is tracked and skips the hooks', async () => {
@@ -147,7 +149,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     Notes.before.update(() => {
       fired++
     })
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1', slug: 's' })
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1', slug: 's' })
     assert.equal((await Notes.direct.upsertAsync({ slug: 's' }, { $set: { projectId: 'p2' } })).numberAffected, 1)
     const inserted = await Notes.direct.upsertAsync({ slug: 'new' }, { $set: { ownerId: 'u1' } })
     assert.ok((await Notes.untracked().findOne({ _id: inserted.insertedId })).updatedAt instanceof Date)
@@ -170,7 +172,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     c.before.update(() => {
       fired++
     })
-    await c.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    await c.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' })
     assert.equal(await c.updateAsync('a', { $set: { title: 't' } }), 1)
     assert.deepEqual([calls.length, fired], [1, 1])
     assert.equal(await c.direct.updateAsync('a', { $set: { title: 'u' } }), 1)
@@ -218,7 +220,7 @@ describe('Sync.Collection with matb33:collection-hooks', () => {
     Notes.before.update(() => {
       fired = true
     })
-    await Notes.untracked().insertOne({ _id: 'a', ownerId: 'u1', projectId: 'p1' })
+    await Notes.untracked().insertOne({ ...TAGGED, _id: 'a', ownerId: 'u1', projectId: 'p1' })
     assert.equal(await Notes.direct.updateAsync('a', { $set: { projectId: 'p2' } }), 1)
     assert.equal(fired, false)
     assert.ok((await Notes.untracked().findOne({ _id: 'a' })).updatedAt instanceof Date)

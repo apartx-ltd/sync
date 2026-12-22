@@ -5,7 +5,7 @@ import { EJSON } from 'meteor/ejson'
 import { Sync } from 'meteor/apartx:sync'
 import { SyncError, SyncRejected } from '@apartx/sync/server'
 
-const rules = { access: { field: 'ownerId', values: (ctx: any) => ctx.owners ?? [ctx.userId] }, scope: 'projectId' }
+const rules = { access: [{ field: 'ownerId', values: (ctx: any) => ctx.owners ?? [ctx.userId] }], scope: 'projectId' }
 const handlers = () => (Meteor as any).server.method_handlers
 // Every request of a client carries the protocol version (2); a test that sets its own `v` overrides it.
 const call = (userId: string | null, op: 'pull' | 'push' | 'digest', req: any) =>

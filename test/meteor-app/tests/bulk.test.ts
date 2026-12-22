@@ -5,7 +5,7 @@ import { Sync } from 'meteor/apartx:sync'
 import { SyncError } from '@apartx/sync/server'
 
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
-const rules = { access: { field: 'ownerId', values: () => ['u1'] }, scope: 'projectId' }
+const rules = { access: [{ field: 'ownerId', values: () => ['u1'] }], scope: 'projectId' }
 // matb33:collection-hooks (in the test app) reads through the instance's `find` too, with `reactive: false`;
 // the package never passes that option.
 const ownRead = (args: any[]) => args[1]?.reactive !== false
@@ -19,7 +19,9 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
   const removals = () => db().collection('sync-removals').find({ collection: n }).toArray()
   const raw = (id: string) => Notes.untracked().findOne({ _id: id } as any)
   const seed = (count: number, fields: Record<string, unknown> = {}) =>
-    Notes.untracked().insertMany(Array.from({ length: count }, (_, i) => ({ _id: 'd' + i, ownerId: 'u1', projectId: 'p1', n: 0, ...fields })) as any)
+    Notes.untracked().insertMany(
+      Array.from({ length: count }, (_, i) => ({ _id: 'd' + i, ownerId: 'u1', projectId: 'p1', n: 0, _tags: ['ownerId:u1'], _tv: 1, ...fields })) as any,
+    )
 
   beforeEach(() => {
     Sync._reset()
@@ -177,7 +179,7 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     const logged = await removals()
     assert.equal(logged.length, 3)
     assert.ok(logged.every((e) => e.fields.projectId === 'p1'))
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('multi update that cannot move docs reads once and logs nothing', async () => {
@@ -185,7 +187,33 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.equal(await Notes.updateAsync({}, { $set: { title: 't' } }, { multi: true }), 2)
     assert.equal(reads, 1)
     assert.deepEqual(await removals(), [])
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }])
+  })
+
+  it('multi update of a rule field re-tags every doc; one that cannot be tagged stays hidden, the others are signalled, then it throws', async () => {
+    // One modifier cannot give one doc an unreadable value: the bad value sits in a second field the rules read.
+    const t = 't_' + Random.id()
+    const Two = new Sync.Collection<any>(t, { scope: true })
+    Two.publish({ access: [{ field: 'ownerId', values: () => [] }, { field: 'teamId', values: () => [] }], scope: 'projectId' })
+    await Two.untracked().insertMany([
+      { _id: 'a', ownerId: 'u1', projectId: 'p1', _tags: ['ownerId:u1'], _tv: 1 },
+      { _id: 'b', ownerId: 'u2', teamId: { x: 1 }, projectId: 'p1', _tags: ['ownerId:u2'], _tv: 1 },
+      { _id: 'c', ownerId: 'u3', projectId: 'p1', _tags: ['ownerId:u3'], _tv: 1 },
+    ] as any)
+    await assert.rejects(() => Two.updateAsync({}, { $set: { ownerId: 'u9', title: 'y' } }, { multi: true }), /cannot make a tag/)
+    const docs = await Two.untracked().find({}, { sort: { _id: 1 } }).toArray()
+    assert.deepEqual(docs.map((d: any) => [d._id, d.ownerId, d._tags]), [
+      ['a', 'u9', ['ownerId:u9']],
+      ['b', 'u9', ['~retag']],
+      ['c', 'u9', ['ownerId:u9']],
+    ])
+    const keys = events.filter((e) => e.collection === t).flatMap((e) => e.keys)
+    // The hidden doc left ownerId:u2: its readers are woken too.
+    assert.deepEqual([...new Set(keys)].sort(), ['ownerId:u1', 'ownerId:u2', 'ownerId:u3', 'ownerId:u9'])
+    assert.deepEqual(
+      (await db().collection('sync-removals').find({ collection: t }).toArray()).map((e: any) => [e.id, e.tags]).sort(),
+      [['a', ['ownerId:u1']], ['b', ['ownerId:u2']], ['c', ['ownerId:u3']]],
+    )
   })
 
   it('multi update on no match returns 0 and leaves no trace', async () => {
@@ -252,7 +280,7 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     await seed(2)
     raceAfterFirstRead(async () => {
       await Notes.untracked().updateMany({}, { $set: { title: 'x' } })
-      await Notes.untracked().insertOne({ _id: 'late', ownerId: 'u1', projectId: 'p1' } as any)
+      await Notes.untracked().insertOne({ _id: 'late', ownerId: 'u1', projectId: 'p1', _tags: ['ownerId:u1'], _tv: 1 } as any)
     })
     assert.equal(await Notes.removeAsync({ title: { $exists: false } }), 1)
     assert.equal(await raw('late'), null)
@@ -296,7 +324,7 @@ describe('Sync.Collection multi updateAsync, removeAsync, dropCollectionAsync', 
     assert.equal(await Notes.removeAsync({ ownerId: 'u1' }), 1001)
     assert.equal(await Notes.untracked().countDocuments({}), 0)
     assert.equal((await removals()).length, 1001)
-    assert.deepEqual(events, [{ collection: n, keys: ['u1'] }, { collection: n, keys: ['u1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['ownerId:u1'] }, { collection: n, keys: ['ownerId:u1'] }])
   })
 
   it('removeAsync by id string removes and logs one', async () => {

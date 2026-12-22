@@ -1,7 +1,11 @@
 import type { ClientSession } from 'mongodb'
 import { SyncError, type Doc } from '../protocol'
 import type { Liveness } from './numbers'
+import { RETAG, TAGS, TAGS_VERSION, TagError, heldTags } from './tags'
 import type { TrackedTarget } from './tracked'
+
+/** Attempts at tagging a doc that still carries `RETAG` before `settleTags` gives up (the doc stays hidden). */
+const TAG_ATTEMPTS = 20
 
 /**
  * Rounds of stamping a late write again within its release (each stamp may land late itself, or find this process
@@ -64,15 +68,19 @@ type Stamp = Pick<WriteTicket, 'n'>
 
 /**
  * The rules of `tracked()` as steps an application's own write layer calls around its driver calls. A write of
- * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its access
- * value or scope (`moves`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive([doc._id])` →
- * the write filtered by `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers'
+ * one doc goes: `begin` → read the doc by `projection` → `ticket.ahead([doc])` → when it can leave its tags or
+ * scope (`moves(modifier, doc)`, a delete, a replace), `leaving([doc], ticket)` → `ticket.assertAlive([doc._id])` →
+ * the write (`update(modifier, ticket, doc)`; when `retags(modifier, doc)`, `settleTags` after it) filtered by
+ * `{ ...filter, _id, ...unchanged(doc) }`, with `maxTimeMS` at most the numbers'
  * `writeTimeoutMs` → nothing matched: read again and repeat from `ahead` → `ticket.release()` in `finally`. An insert
  * goes `begin` → `insert` → `ticket.assertAlive([stamped._id])` → the driver insert → `release`. Pass the `_id`s each write may change to
  * `assertAlive`: they are what `release` stamps again when the write landed too late.
  */
 export interface WriteHooks {
-  /** Fields a write must read before writing: `_id`, the number field, the access field, the membership fields. */
+  /**
+   * Fields a write must read before writing: `_id`, the number field, `_tags`, `_tv`, the fields of the tag rules,
+   * the membership fields.
+   */
   readonly projection: Record<string, 1>
   /**
    * Takes a change number for one write. Never in `session`: the number is taken outside it. When `release` (or
@@ -88,39 +96,89 @@ export interface WriteHooks {
    */
   begin(o?: { session?: ClientSession }): Promise<WriteTicket>
   /**
-   * The doc to insert, with `updatedAt` and the number field stamped (a caller's values are overwritten). Throws
-   * `bad_request` on a non-string `_id`.
+   * The doc to insert, with `updatedAt`, the number field, its tags (`_tags`) and the rules version (`_tv`) stamped
+   * (a caller's values are overwritten). Throws `bad_request` on a non-string `_id`, `TagError` on a value the tag
+   * rules cannot read.
    */
   insert(doc: Doc, t: Stamp): Doc
   /**
    * The modifier with `updatedAt` and the number field added to `$set` (and dropped from `$setOnInsert`, where
-   * they would conflict). Throws on a replacement or pipeline update.
+   * they would conflict). With tag rules, the doc is hidden until `settleTags` tags it: `_tags: ['~retag']` and
+   * `_tv` go to `$set` when `retags(modifier, before)`, else to `$setOnInsert` (a doc an upsert inserts). Pass
+   * `before`, the doc read for the write (by `projection`); without it a doc tagged under other rules is not
+   * caught. Throws on a replacement or pipeline update.
    */
-  update(modifier: Record<string, unknown>, t: Stamp): Record<string, unknown>
-  /** The replacement doc with `updatedAt` and the number field stamped. Throws on an operator key or an array. */
-  replace(doc: Record<string, unknown>, t: Stamp): Record<string, unknown>
-  /** The filter that makes the write conditional: the doc still carries the number it was read with. */
+  update(modifier: Record<string, unknown>, t: Stamp, before?: Doc): Record<string, unknown>
+  /**
+   * Whether the write hides the doc, and `settleTags` must follow it: the modifier can change a field of the tag
+   * rules (or `_tags`/`_tv` themselves) or holds an operator this library does not know, or `before` (the doc read
+   * for the write) was tagged under other rules than this process's (its `_tv` differs). Such a doc may carry tags
+   * by fields only the other rules read, which this process cannot see change: it is tagged again under these rules
+   * and carries their version, so readers under the other version refuse the collection (`stale_rules`) until
+   * `retag()` runs under theirs. Always `false` without tag rules.
+   */
+  retags(modifier: Record<string, unknown>, before?: Doc): boolean
+  /**
+   * The second half of a write that hid a doc (see `update`), before `t`'s number is released: reads the doc, tags
+   * it by the rules, and stamps `_tags` and `_tv` on the number read, without changing `updatedAt`. The number stays
+   * when it is `t`'s; a doc another write overtook (its number is not `t`'s) moves to `t`'s number (via `ahead`,
+   * under `assertAlive`), so readers that passed the other number while the doc was hidden still get it.
+   * A miss (a write landed between) reads again, up to 20 times, then throws `SyncError('retry')`, the doc left
+   * hidden. Answers the stamp and `n`, the final number the doc carries (`t`'s number at the stamp, a fresh one
+   * when the stamp had to move the doc past an overtaking write), or `null` when the doc is gone or no longer hidden.
+   */
+  settleTags(id: unknown, t: WriteTicket, o?: { session?: ClientSession }): Promise<{ _tags: string[]; _tv: number; n: number } | null>
+  /**
+   * The tags and rules version a doc as written carries (by the rules, over the fields they read): what `insert`,
+   * `replace` and `settleTags` stamp. Throws `TagError` on a value the rules cannot read. Without tag rules: no tags.
+   */
+  tagsOf(doc: Record<string, unknown>): { _tags: string[]; _tv: number }
+  /**
+   * The replacement doc stamped as `insert` stamps a doc. Throws on an operator key or an array. A replacement
+   * usually has no `_id` (MongoDB keeps the stored one, or an upsert takes the filter's): pass that `_id` as `id`
+   * (the doc read, or the one an upsert inserts under), so a rule on `_id` tags it. The doc's own `_id` wins; `id`
+   * only tags, it is not added to the replacement.
+   */
+  replace(doc: Record<string, unknown>, t: Stamp, o?: { id?: unknown }): Record<string, unknown>
+  /**
+   * The filter that makes the write conditional: the doc still carries the number it was read with, and with tag
+   * rules the rules version (`_tv`) too.
+   */
   unchanged(before: Doc): Record<string, unknown>
   /**
-   * Whether the modifier can change the access field or a membership field, or holds an operator this
-   * library does not know. `false` means the matched docs cannot leave their access value or scope, so
-   * no departure needs logging. Always `false` without an access field.
+   * Whether the modifier can change a field of the tag rules or a membership field, or holds an operator this
+   * library does not know, or `before` (the doc read for the write) was tagged under other rules (see `retags`).
+   * `false` means the doc cannot leave its tags or scope, so no departure needs logging. Always `false` without
+   * tag rules.
    */
-  moves(modifier: Record<string, unknown>): boolean
+  moves(modifier: Record<string, unknown>, before?: Doc): boolean
   /**
    * BEFORE the doc write: logs the departure of `before` (projections read for this write) under the ticket's
-   * number. Pass the write's `session` so the log entry joins its transaction. A departure logged for a doc that
-   * in the end did not leave is harmless: reads check the doc again.
+   * number, with every tag each doc had. Pass the write's `session` so the log entry joins its transaction. A
+   * departure logged for a doc that in the end did not leave is harmless: reads check the doc again.
    */
   leaving(before: Doc[], t: WriteTicket, o?: { session?: ClientSession }): Promise<void>
-  /** After an update that cannot move docs: signals the access values of `docs` (projections from before the write). */
+  /** After an update that cannot move docs: signals the tags of `docs` (projections from before the write). */
   touched(docs: Doc[]): void
-  /** After an insert: signals the doc's access key. */
+  /** After an insert: signals the doc's tags. */
   inserted(doc: Doc): void
-  /** After the write: signals the keys of before and after. Logs nothing. */
+  /** After the write: signals the tags of before and after. Logs nothing. */
   updated(before: Doc[], after: Doc[]): void
-  /** After a delete: signals the keys of the docs. Logs nothing. */
+  /** After a delete: signals the tags of the docs. Logs nothing. */
   removed(docs: Doc[]): void
+}
+
+/** `WriteHooks` with what only the package calls. */
+export interface WriteHooksInternal extends WriteHooks {
+  /**
+   * The step of `retag()` over one batch, under `t` (begun by the caller, released by it): `docs`, read by
+   * `projection` plus `_tv`, are tagged by the rules; each whose `_tags`/`_tv` differ moves past every number read (`ahead`),
+   * logs a departure under the tags it loses (old − new), and is stamped `_tags`, `_tv` and `t`'s number on the number
+   * it was read with (`updatedAt` stays). A doc the rules cannot tag (`TagError`) is hidden the same way (`RETAG`, the
+   * current version) and counted `failed`. Docs a stamp missed are read again, up to 20 times, then `SyncError('retry')`.
+   * Signals the old and the new tags of every doc it stamped. `fixed`: the docs found differing and stamped.
+   */
+  retagDocs(docs: Doc[], t: WriteTicket): Promise<{ fixed: number; failed: number }>
 }
 
 const KNOWN_OPERATORS = new Set([
@@ -129,36 +187,66 @@ const KNOWN_OPERATORS = new Set([
 ])
 
 export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooks {
-  const { collection, accessField, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
+  const { retagDocs: _, ...hooks } = writeHooksInternal(target, o)
+  return hooks
+}
+
+/** `writeHooks` with the internal steps; used inside the package only. */
+export function writeHooksInternal(target: TrackedTarget, o: { signal?(keys: string[]): void } = {}): WriteHooksInternal {
+  const { collection, rules, updatedAt, membershipFields, removals, numbers, numberField, now } = target.options
   const name = collection.collectionName
   const projection: Record<string, 1> = { _id: 1, [numberField]: 1 }
-  for (const f of [accessField, ...membershipFields]) if (f) projection[f] = 1
+  for (const f of [...(rules ? [TAGS, TAGS_VERSION, ...rules.fields] : []), ...membershipFields]) projection[f] = 1
 
-  const keyOf = (doc: Record<string, unknown> | null | undefined): string | undefined => {
-    const v = accessField ? doc?.[accessField] : undefined
-    return v === undefined || v === null ? undefined : String(v)
-  }
+  /** The doc's tags a user may hold (a reserved `~` tag is no one's). */
+  const visibleTags = (doc: Record<string, unknown> | null | undefined): string[] => heldTags(doc?.[TAGS])
 
   const emit = (docs: Record<string, unknown>[]) => {
     if (!o.signal) return
-    const keys = [...new Set(docs.map(keyOf).filter((k): k is string => k !== undefined))]
+    const keys = [...new Set(docs.flatMap(visibleTags))]
     if (keys.length > 0) o.signal(keys)
   }
 
+  /** The doc with its tags and the rules version stamped (a caller's values are overwritten). */
+  const tagsOf = (doc: Record<string, unknown>): { _tags: string[]; _tv: number } =>
+    rules ? { [TAGS]: rules.docTags(doc), [TAGS_VERSION]: rules.version } as { _tags: string[]; _tv: number } : { _tags: [], _tv: 1 }
+  const tagged = <D extends Record<string, unknown>>(doc: D): D => (rules ? { ...doc, ...tagsOf(doc) } : doc)
+
   /**
-   * The log entry of a doc leaving its access value or scope, from its projection before the write. `logged`
-   * names every field kept, absent on the doc or not: a field added to membershipFields later is not in it,
-   * so a reader matching on that field does not take its absence from `fields` for a null.
+   * The log entry of a doc leaving its tags or scope, from its projection before the write: every tag it had.
+   * `logged` names every membership field kept, absent on the doc or not: a field added to membershipFields later
+   * is not in it, so a reader matching on that field does not take its absence from `fields` for a null.
    */
-  const logged = accessField ? [accessField, ...membershipFields] : []
-  const entryOf = (doc: Doc, access: string) => {
+  const logged = rules ? [...membershipFields] : []
+  const entryOf = (doc: Doc) => {
     const fields: Record<string, unknown> = {}
     for (const f of logged) if (doc[f] !== undefined) fields[f] = doc[f]
-    return { id: String(doc._id), access, fields, logged }
+    return { id: String(doc._id), tags: visibleTags(doc), fields, logged }
   }
 
-  const watched = new Set(logged)
-  const reaches = (path: string) => watched.has(path.split('.', 1)[0])
+  // A modifier naming `_tags` or `_tv` itself is retagged too: the stamp overwrites what it set.
+  const ruled = new Set(rules ? [...rules.fields, TAGS, TAGS_VERSION] : [])
+  const watched = new Set([...ruled, ...logged])
+  /** Whether the modifier can change one of `fields` (a path reads its root; a `$rename` target counts), or holds an unknown operator. */
+  const touches = (modifier: Record<string, unknown>, fields: Set<string>) => {
+    const reaches = (path: string) => fields.has(path.split('.', 1)[0])
+    for (const [op, spec] of Object.entries(modifier)) {
+      if (!KNOWN_OPERATORS.has(op)) return true
+      if (spec === null || typeof spec !== 'object') return true
+      for (const [path, value] of Object.entries(spec)) {
+        if (reaches(path)) return true
+        if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
+      }
+    }
+    return false
+  }
+  /**
+   * A doc read for a write that was tagged under other rules than this process's (another `_tv`, or none): its tags
+   * may answer fields only the other rules read, which a write under these rules cannot see change. Such a write
+   * hides it and tags it under these rules, as a write that changes a rule field does.
+   */
+  const stale = (before: Doc | undefined) => !!rules && before !== undefined && before[TAGS_VERSION] !== rules.version
+  const retags = (modifier: Record<string, unknown>, before?: Doc) => !!rules && (touches(modifier, ruled) || stale(before))
 
   const numberOf = (doc: Doc) => {
     const v = doc[numberField]
@@ -362,6 +450,38 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
   /** The current number of each ticket, for `leaving`. */
   const current = new WeakMap<object, () => Held>()
 
+  /**
+   * Logs `entries` under the ticket's number; the ticket keeps them and the `_id`s of `docs` for a late landing's
+   * repair (a ticket of another `writeHooks` counts by its `n` alone).
+   */
+  const depart = async (entries: Entry[], docs: Doc[], t: WriteTicket, session?: ClientSession) => {
+    if (!removals || entries.length === 0) return
+    const h = current.get(t)?.()
+    const n = h?.n ?? t.n
+    await removals.record(name, entries, { n, ...(session ? { session } : {}) })
+    if (!h || h.n !== n) return
+    h.entries.push(...entries)
+    for (const d of docs) h.ids.set(idKey(d._id), d._id)
+  }
+
+  // With tag rules the rules version read is a condition too: a write decides by it whether to hide the doc.
+  const unchanged = (before: Doc): Record<string, unknown> => {
+    const v = before[numberField]
+    const at = { [numberField]: v === undefined ? null : v }
+    return rules ? { ...at, [TAGS_VERSION]: before[TAGS_VERSION] ?? null } : at
+  }
+
+  /** Whether the doc carries exactly these tags under this version. */
+  const carries = (doc: Doc, stamp: { _tags: string[]; _tv: number }) => {
+    const tags = doc[TAGS]
+    return (
+      doc[TAGS_VERSION] === stamp._tv &&
+      Array.isArray(tags) &&
+      tags.length === stamp._tags.length &&
+      tags.every((tag, i) => tag === stamp._tags[i])
+    )
+  }
+
   return {
     projection,
 
@@ -399,22 +519,43 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
       return ticket
     },
 
-    unchanged(before) {
-      const v = before[numberField]
-      return { [numberField]: v === undefined ? null : v }
+    unchanged,
+
+    moves(modifier, before) {
+      return !!rules && (touches(modifier, watched) || stale(before))
     },
 
-    moves(modifier) {
-      if (!accessField) return false
-      for (const [op, spec] of Object.entries(modifier)) {
-        if (!KNOWN_OPERATORS.has(op)) return true
-        if (spec === null || typeof spec !== 'object') return true
-        for (const [path, value] of Object.entries(spec)) {
-          if (reaches(path)) return true
-          if (op === '$rename' && typeof value === 'string' && reaches(value)) return true
+    retags,
+
+    tagsOf,
+
+    async settleTags(id, t, opts = {}) {
+      if (!rules) return null
+      const fields = { _id: 1, [numberField]: 1, [TAGS]: 1, ...Object.fromEntries(rules.fields.map((f) => [f, 1])) }
+      const session = opts.session ? { session: opts.session } : {}
+      for (let i = 0; i < TAG_ATTEMPTS; i++) {
+        const doc = await collection.findOne({ _id: id }, { projection: fields, ...session })
+        if (!doc || !Array.isArray(doc[TAGS]) || !doc[TAGS].includes(RETAG)) return null
+        // A value no rule can read throws `TagError` here: the doc stays hidden, the number goes with the caller's `finally`.
+        const stamp = tagsOf(doc)
+        // A write that overtook the hiding one left its own number on the doc, and readers may be past it while the
+        // doc was hidden. The doc then moves to this ticket's number (a higher one if the doc's is not below it),
+        // under the liveness check: readers get it once the number goes, and a late landing is repaired with the
+        // ticket's other docs. On the ticket's number already, the number and `updatedAt` stay.
+        const moved = doc[numberField] !== t.n
+        if (moved) {
+          await t.ahead([doc as Doc])
+          t.assertAlive([id])
         }
+        // On the number read: a write that landed since stamps its own number, and the doc is read again.
+        const r = await collection.updateOne(
+          { _id: id, [numberField]: doc[numberField] ?? null, [TAGS]: RETAG },
+          { $set: moved ? { ...stamp, [numberField]: t.n } : stamp },
+          { maxTimeMS: numbers.writeTimeoutMs, ...session },
+        )
+        if (r.matchedCount === 1) return { ...stamp, n: moved ? t.n : numberOf(doc as Doc) }
       }
-      return false
+      throw new SyncError('retry', `${name}: the doc ${String(id)} changed under ${TAG_ATTEMPTS} attempts to tag it (number ${t.n}); it stays hidden until retag()`)
     },
 
     touched(docs) {
@@ -423,46 +564,109 @@ export function writeHooks(target: TrackedTarget, o: { signal?(keys: string[]): 
 
     insert(doc, t) {
       if (typeof doc._id !== 'string') throw new SyncError('bad_request', '_id must be a string')
-      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      return tagged({ ...doc, [updatedAt]: new Date(now()), [numberField]: t.n })
     },
 
-    update(modifier, t) {
+    update(modifier, t, before) {
       if (Array.isArray(modifier)) throw new Error('operator update required')
       const keys = Object.keys(modifier)
       if (keys.length === 0 || keys.some((k) => !k.startsWith('$'))) throw new Error('operator update required')
       const set = modifier.$set as Record<string, unknown> | undefined
-      const stamped: Record<string, unknown> = { ...modifier, $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n } }
+      // A write that can change the doc's tags, or meets a doc tagged under other rules, hides it (`RETAG`) until
+      // `settleTags` tags it; an upsert hides the doc it inserts the same way. Any other update leaves the tags alone.
+      const hide = rules ? { [TAGS]: [RETAG], [TAGS_VERSION]: rules.version } : {}
+      const retag = retags(modifier, before)
+      const stamped: Record<string, unknown> = {
+        ...modifier,
+        $set: { ...set, [updatedAt]: new Date(now()), [numberField]: t.n, ...(retag ? hide : {}) },
+      }
       // The `$set` stamp wins: the same field in `$setOnInsert` is a conflict for the server.
       const onInsert = modifier.$setOnInsert
-      if (onInsert !== null && typeof onInsert === 'object' && (updatedAt in onInsert || numberField in onInsert)) {
-        const { [updatedAt]: _, [numberField]: __, ...rest } = onInsert as Record<string, unknown>
-        if (Object.keys(rest).length > 0) stamped.$setOnInsert = rest
-        else delete stamped.$setOnInsert
-      }
+      // Not an object: left as given, for the server to refuse.
+      if (onInsert !== undefined && (onInsert === null || typeof onInsert !== 'object')) return stamped
+      const { [updatedAt]: _, [numberField]: __, [TAGS]: ___, [TAGS_VERSION]: ____, ...rest } =
+        onInsert !== null && typeof onInsert === 'object' ? (onInsert as Record<string, unknown>) : {}
+      const inserted = { ...rest, ...(retag ? {} : hide) }
+      if (Object.keys(inserted).length > 0) stamped.$setOnInsert = inserted
+      else delete stamped.$setOnInsert
       return stamped
     },
 
-    replace(doc, t) {
+    replace(doc, t, opts = {}) {
       if (Array.isArray(doc) || doc === null || typeof doc !== 'object' || Object.keys(doc).some((k) => k.startsWith('$'))) {
         throw new Error('replacement document required')
       }
-      return { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      const stamped = { ...doc, [updatedAt]: new Date(now()), [numberField]: t.n }
+      if (!rules) return stamped
+      return { ...stamped, ...tagsOf(opts.id === undefined ? stamped : { _id: opts.id, ...stamped }) }
     },
 
     async leaving(before, t, opts = {}) {
-      if (!accessField || !removals) return
-      const entries = before.flatMap((d) => {
-        const access = keyOf(d)
-        return access === undefined ? [] : [entryOf(d, access)]
-      })
-      if (entries.length === 0) return
-      // The number the entries are logged under: a ticket of another `writeHooks` counts by its `n` alone.
-      const h = current.get(t)?.()
-      const n = h?.n ?? t.n
-      await removals.record(name, entries, { n, ...(opts.session ? { session: opts.session } : {}) })
-      if (!h || h.n !== n) return
-      h.entries.push(...entries)
-      for (const d of before) h.ids.set(idKey(d._id), d._id)
+      if (!rules || !removals) return
+      // A doc without tags was visible to no one: nothing to log.
+      await depart(before.map(entryOf).filter((e) => e.tags.length > 0), before, t, opts.session)
+    },
+
+    async retagDocs(docs, t) {
+      if (!rules) return { fixed: 0, failed: 0 }
+      const fixed = new Set<string>()
+      const failed = new Set<string>()
+      const stamped: Record<string, unknown>[] = []
+      try {
+        for (let i = 0; i < TAG_ATTEMPTS; i++) {
+          const plans: { doc: Doc; stamp: { _tags: string[]; _tv: number } }[] = []
+          for (const doc of docs) {
+            const key = idKey(doc._id)
+            let stamp: { _tags: string[]; _tv: number }
+            try {
+              stamp = tagsOf(doc)
+              failed.delete(key)
+            } catch (e) {
+              if (!(e instanceof TagError)) throw e
+              // Hidden from everyone until its fields can be tagged; a later 'stale' pass checks it again.
+              stamp = { [TAGS]: [RETAG], [TAGS_VERSION]: rules.version } as { _tags: string[]; _tv: number }
+              failed.add(key)
+              fixed.delete(key)
+            }
+            if (!carries(doc, stamp)) plans.push({ doc, stamp })
+          }
+          if (plans.length === 0) return { fixed: fixed.size, failed: failed.size }
+          const before = plans.map((p) => p.doc)
+          // Past every number read: a device that passed the doc's number gets it again under its new tags.
+          await t.ahead(before)
+          // Departures under the tags each doc loses, before any stamp: a reader of those tags learns it left them.
+          const entries = plans.flatMap(({ doc, stamp }) => {
+            const lost = visibleTags(doc).filter((tag) => !stamp._tags.includes(tag))
+            return lost.length > 0 ? [{ ...entryOf(doc), tags: lost }] : []
+          })
+          await depart(entries, before, t)
+          t.assertAlive(before.map((d) => d._id))
+          for (const { doc, stamp } of plans) {
+            stamped.push(doc, stamp)
+            if (!failed.has(idKey(doc._id))) fixed.add(idKey(doc._id))
+          }
+          // On the number read: a write that landed since stamps its own number, and the doc is read again.
+          const r = await collection.bulkWrite(
+            plans.map(({ doc, stamp }) => ({
+              updateOne: { filter: { _id: doc._id, ...unchanged(doc) }, update: { $set: { ...stamp, [numberField]: t.n } } },
+            })),
+            { ordered: false, maxTimeMS: numbers.writeTimeoutMs },
+          )
+          if (r.matchedCount === plans.length) return { fixed: fixed.size, failed: failed.size }
+          const ids = before.map((d) => d._id)
+          docs = (await collection.find({ _id: { $in: ids } }, { projection: { ...projection, [TAGS_VERSION]: 1 } }).toArray()) as Doc[]
+          // Gone meanwhile: neither fixed nor failing.
+          const found = new Set(docs.map((d) => idKey(d._id)))
+          for (const id of ids) {
+            if (found.has(idKey(id))) continue
+            fixed.delete(idKey(id))
+            failed.delete(idKey(id))
+          }
+        }
+        throw new SyncError('retry', `${name}: docs changed under ${TAG_ATTEMPTS} attempts to retag them (number ${t.n}); run retag() again`)
+      } finally {
+        emit(stamped)
+      }
     },
 
     inserted(doc) {

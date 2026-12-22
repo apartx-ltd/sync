@@ -38,8 +38,7 @@ async function setup(db: Db, over: Partial<MongoSourceOptions<Ctx, Note>> = {}) 
   await numbers.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (ctx) => [ctx.user],
+    access: [{ field: 'owner', values: (ctx) => [ctx.user] }],
     removals,
     numbers,
     ...over,
@@ -100,8 +99,9 @@ describe('mongoSource reads in a causally consistent majority session', () => {
     expect(second.map((cmd) => cmd.find ?? cmd.aggregate)).toEqual(
       expect.arrayContaining(['sync-numbers', 'notes', 'sync-removals']),
     )
-    // The departure re-check reads the collection a second time.
-    expect(second.filter((cmd) => cmd.find === 'notes').length).toBe(2)
+    // The rules version check, the page, and the departure re-check, which reads the collection a second time.
+    expect(second.filter((cmd) => cmd.find === 'notes').length).toBe(3)
+    expect(second.filter((cmd) => cmd.find === 'notes' && '_tv' in cmd.filter).length).toBe(1)
     const mark = new Timestamp(tokenOf(r1.checkpoint))
     for (const cmd of second) {
       expect(cmd.lsid).toBeDefined()
@@ -204,9 +204,10 @@ describe('mongoSource reads in a causally consistent majority session', () => {
     const res = await server.digest({ user: 'u' }, { v: PROTOCOL, collection: 'notes', scope: null, want: { ids: [bucketOf('a')] }, token: r1.checkpoint })
     expect(res.ids).toEqual({ [bucketOf('a')]: [{ id: 'a', n: expect.any(Number) }] })
     const mark = new Timestamp(tokenOf(r1.checkpoint))
+    // The rules version check and the id list, both after the token.
     const finds = reads(commands).filter((cmd) => cmd.find === 'notes')
-    expect(finds.length).toBe(1)
-    expect((finds[0].readConcern?.afterClusterTime as Timestamp).lessThan(mark)).toBe(false)
+    expect(finds.length).toBe(2)
+    for (const cmd of finds) expect((cmd.readConcern?.afterClusterTime as Timestamp).lessThan(mark)).toBe(false)
   })
 
   it('ids() without a token still reads by majority in a session; a token ahead of the node becomes retry', async () => {
@@ -251,8 +252,7 @@ describe('mongoSource on a standalone server', () => {
     const db = standalone()
     const source = mongoSource<Ctx, Note>({
       collection: db.collection('notes'),
-      accessField: 'owner',
-      access: (ctx) => [ctx.user],
+      access: [{ field: 'owner', values: (ctx) => [ctx.user] }],
       numbers: steppableNumbers(db),
     })
     await expect(source.ensureIndexes()).rejects.toThrow('mongoSource needs a replica set (majority reads and writes)')

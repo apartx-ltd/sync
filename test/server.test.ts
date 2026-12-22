@@ -292,6 +292,15 @@ describe('createSyncServer', () => {
     })
   })
 
+  it('accessChanged() signals the distinct users, nothing for an empty list or without a signal', () => {
+    const signal = vi.fn()
+    const server = createSyncServer<Ctx>({ identify, sources: {}, signal })
+    server.accessChanged(['u1', 'u2', 'u1'])
+    server.accessChanged([])
+    expect(signal.mock.calls).toEqual([[{ users: ['u1', 'u2'] }]])
+    expect(() => createSyncServer<Ctx>({ identify, sources: {} }).accessChanged(['u1'])).not.toThrow()
+  })
+
   it('changed() forwards to options.signal and is a no-op without it', () => {
     const signal = vi.fn()
     createSyncServer<Ctx>({ identify, sources: {}, signal }).changed('notes', ['k1'])

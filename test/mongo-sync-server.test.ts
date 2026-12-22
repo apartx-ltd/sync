@@ -41,7 +41,7 @@ function setup(over: Partial<MongoSyncServerOptions<Ctx>> = {}) {
   return { db, clock, signals, sync }
 }
 
-const accessRules = { access: { field: 'projectId', values: (c: Ctx) => c.projects }, scope: 'projectId' } as const
+const accessRules = { access: [{ field: 'projectId', values: (c: Ctx) => c.projects }], scope: 'projectId' }
 
 describe('mongoSyncServer', () => {
   it('minApp false is answered upgrade_required through the facade', async () => {
@@ -88,11 +88,28 @@ describe('mongoSyncServer', () => {
     expect(second.streams[0].changes).toEqual([{ id: 'n1', deleted: true }])
   })
 
-  it('writes signal the collection with the access keys', async () => {
+  it('writes signal the collection with the tags of the doc', async () => {
     const { sync, signals } = setup()
     const Notes = sync.publish<Note>(notesDef, accessRules)
     await Notes.insertOne({ _id: 'n1', projectId: 'p1', title: 't' })
-    expect(signals).toEqual([{ collection: 'notes', keys: ['p1'] }])
+    expect(signals).toEqual([{ collection: 'notes', keys: ['projectId:p1'] }])
+  })
+
+  it('the 0.9 form of access fails at publish', () => {
+    const { sync } = setup()
+    const old = { field: 'projectId', values: (c: Ctx) => c.projects } as unknown as typeof accessRules.access
+    expect(() => sync.publish<Note>(notesDef, { access: old, scope: 'projectId' })).toThrow('access is a list of rules since 0.10')
+  })
+
+  it('tags and rulesVersion pass through to the source', async () => {
+    const { sync } = setup()
+    const tags = { of: () => ['public'], fields: [], values: () => ['public'] }
+    const Notes = sync.publish<Note>(notesDef, { ...accessRules, tags, rulesVersion: 3 })
+    await sync.ensureIndexes()
+    await Notes.insertOne({ _id: 'n1', projectId: 'px', title: 't' })
+    expect(await Notes.collection.findOne({ _id: 'n1' as never })).toMatchObject({ _tags: ['projectId:px', 'public'], _tv: 3 })
+    const res = await sync.pull(ctx, pullOf('px'))
+    expect(res.streams[0].changes.map((c) => c.id)).toEqual(['n1'])
   })
 
   it('methods run through push and write through the published object', async () => {
@@ -116,7 +133,7 @@ describe('mongoSyncServer', () => {
     signals.length = 0
     expect(await sync.push(ctx, push('notes/update', { id: 'n1', modifier: { $set: { title: 'u' } } }))).toEqual({ ok: true })
     expect(await db.collection('notes').findOne({ _id: 'n1' as never })).toMatchObject({ title: 'u' })
-    expect(signals).toEqual([{ collection: 'notes', keys: ['p1'] }])
+    expect(signals).toEqual([{ collection: 'notes', keys: ['projectId:p1'] }])
 
     const other = setup()
     other.sync.publish<Note>(notesDef, accessRules)
@@ -132,7 +149,7 @@ describe('mongoSyncServer', () => {
     const keys = async (name: string) => (await db.collection(name).indexes()).map((i) => i.key)
     expect(await keys('notes')).toEqual(expect.arrayContaining(Notes.source.requiredIndexes()))
     expect(await keys('sync-removals')).toEqual(
-      expect.arrayContaining([{ collection: 1, access: 1, n: 1, _id: 1 }, { at: 1 }]),
+      expect.arrayContaining([{ collection: 1, tags: 1, n: 1, _id: 1 }, { at: 1 }]),
     )
     expect(await keys('sync-journal')).toEqual(expect.arrayContaining([{ seenAt: 1 }]))
     expect(await keys('sync-numbers')).toEqual(expect.arrayContaining([{ 'pending.by': 1 }]))
@@ -273,12 +290,12 @@ describe('mongoSyncServer', () => {
     const Notes = sync.publish<Note>(notesDef, { ...accessRules, collection: 'my-notes' })
     expect(Notes.collection.collectionName).toBe('my-notes')
     expect(Notes.source.options.collection.collectionName).toBe('my-notes')
-    expect(Notes.source.options.accessField).toBe('projectId')
-    // The scope is the access field: tracked as such, not also as a membership field.
-    expect(Notes.source.options.membershipFields).toEqual([])
-    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, projectId: 1 })
-    Notes.hooks.inserted({ _id: 'n1', projectId: 'p9' })
-    expect(signals).toEqual([{ collection: 'notes', keys: ['p9'] }])
+    expect(Notes.source.rules?.fields).toEqual(['projectId'])
+    // The scope field is a membership field, the field of a rule too: the removal log matches scopes on them.
+    expect(Notes.source.options.membershipFields).toEqual(['projectId'])
+    expect(Notes.hooks.projection).toEqual({ _id: 1, _n: 1, _tags: 1, _tv: 1, projectId: 1 })
+    Notes.hooks.inserted({ _id: 'n1', projectId: 'p9', _tags: ['projectId:p9'] })
+    expect(signals).toEqual([{ collection: 'notes', keys: ['projectId:p9'] }])
     for (const m of ['insertMany', 'replaceOne', 'findOneAndUpdate', 'findOneAndDelete', 'bulkWrite', 'deleteMany', 'updateMany']) {
       expect(typeof (Notes as unknown as Record<string, unknown>)[m]).toBe('function')
     }
@@ -296,16 +313,33 @@ describe('mongoSyncServer', () => {
     expect(signals).toEqual([{ collection: 'notes', keys: ['p1'] }, { collection: 'notes' }])
   })
 
+  it('accessChanged signals the users before and after the core is built', async () => {
+    const { sync, signals } = setup()
+    sync.publish<Note>(notesDef, accessRules)
+    sync.accessChanged(['u1', 'u1'])
+    sync.accessChanged([])
+    await sync.ensureIndexes()
+    await sync.pull(ctx, pullOf('p1'))
+    sync.accessChanged(['u2'])
+    expect(signals).toEqual([{ users: ['u1'] }, { users: ['u2'] }])
+  })
+
+  it('userTags gives the caller tags by the rules', async () => {
+    const { sync } = setup()
+    const Notes = sync.publish<Note>(notesDef, accessRules)
+    expect(await Notes.userTags(ctx)).toEqual(['projectId:p1', 'projectId:p2'])
+  })
+
   it('a string scope is added to membershipFields once', () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, { ...accessRules, membershipFields: ['projectId', 'kind'] })
     expect(Notes.source.options.membershipFields).toEqual(['projectId', 'kind'])
   })
 
-  it('a string scope equal to the access field does not join membershipFields; another one does', () => {
+  it('a string scope joins membershipFields, the field of a rule as well', () => {
     const { sync } = setup()
     const Notes = sync.publish<Note>(notesDef, { ...accessRules, membershipFields: ['kind'] })
-    expect(Notes.source.options.membershipFields).toEqual(['kind'])
+    expect(Notes.source.options.membershipFields).toEqual(['kind', 'projectId'])
     const Lists = sync.publish<Note>({ name: 'lists', scope: true }, { access: accessRules.access, scope: 'list' })
     expect(Lists.source.options.membershipFields).toEqual(['list'])
   })
@@ -327,9 +361,10 @@ describe('mongoSyncServer', () => {
     expect(Object.keys(Notes).sort()).toEqual(
       [
         'backfill', 'bulkWrite', 'collection', 'deleteMany', 'deleteOne', 'findOneAndDelete', 'findOneAndUpdate', 'hooks',
-        'insertMany', 'insertOne', 'replaceOne', 'source', 'updateMany', 'updateOne',
+        'insertMany', 'insertOne', 'replaceOne', 'retag', 'source', 'updateMany', 'updateOne', 'userTags',
       ].sort(),
     )
+    expect('retagDocs' in (Notes.hooks as object)).toBe(false)
   })
 
   it('a method named like a built-in CRUD mutation overrides it', async () => {

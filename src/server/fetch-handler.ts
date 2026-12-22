@@ -14,6 +14,8 @@ const STATUS = new Map<string, number>([
   ['rejected', 409],
   ['retry', 503],
   ['busy', 503],
+  // A server-side condition (docs tagged under other rules): the client retries later, after retag().
+  ['stale_rules', 503],
   ['upgrade_required', 426],
   ['internal', 500],
 ])

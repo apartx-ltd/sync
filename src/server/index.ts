@@ -65,7 +65,7 @@ export interface Source<Ctx> {
  * - `update` / `remove`: a doc that is missing or that the caller cannot see → success without effect, the
  *   same answer for both, so a foreign id is never disclosed (and a repeat after execution is harmless).
  * - a write the source's rules forbid → `SyncRejected({ code: 'forbidden' })`.
- * `signal` reports the access keys a write touched (none: the whole collection).
+ * `signal` reports the tags a write touched (none: the whole collection).
  */
 export interface SourceWrite<Ctx> {
   /** Top-level fields an update may not name besides `_id`, e.g. the access field and bookkeeping fields. */
@@ -85,13 +85,19 @@ export type PushInfo = { clientId: string; seq: number }
 /** A client mutation's handler. Its resolved value is returned to the caller of an online mutation. */
 export type MutationHandler<Ctx> = (ctx: Ctx, args: unknown, info: PushInfo) => Promise<unknown>
 
+/**
+ * What `signal` reports: docs of a collection changed (`keys`: the tags they touched, none: any), or
+ * the access of these users changed (`accessChanged`).
+ */
+export type SignalEvent = { collection: string; keys?: string[] } | { users: string[] }
+
 export interface SyncServerOptions<Ctx> {
   /** The caller's identity, or null when unauthenticated (undefined is treated as null). */
   identify(ctx: Ctx): string | null | Promise<string | null>
   sources: Record<string, Source<Ctx>>
   /** Defaults: 500 streams per request, 500 changes per stream, 5000 changes per request, 16384 characters of an encoded online result. */
   limits?: { streams?: number; perStream?: number; perRequest?: number; result?: number }
-  signal?(event: { collection: string; keys?: string[] }): void
+  signal?(event: SignalEvent): void
   /** Receives errors that are hidden from the client as `internal`. Default: `console.error`. */
   onError?(error: unknown, info: { collection?: string }): void
   /** Handlers of client mutations by name. A handler that writes through `tracked()` signals by itself. */
@@ -113,6 +119,8 @@ export interface SyncServer<Ctx> {
   /** Runs one client mutation at most once per recorded outcome. Throws `SyncRejected` when it is rejected for good. */
   push(ctx: Ctx, req: PushRequest): Promise<PushResponse>
   changed(collection: string, keys?: string[]): void
+  /** The access of these users changed (their tags): signals `{ users }`; an empty list signals nothing, repeats count once. */
+  accessChanged(users: string[]): void
 }
 
 const BATCH = 8
@@ -381,5 +389,10 @@ export function createSyncServer<Ctx>(options: SyncServerOptions<Ctx>): SyncServ
     },
 
     changed,
+
+    accessChanged(users) {
+      const unique = [...new Set(users)]
+      if (unique.length > 0) options.signal?.({ users: unique })
+    },
   }
 }

@@ -5,7 +5,11 @@ import { mongoSyncServer } from '@apartx/sync/server-mongo'
 import type { MongoSyncServer, MongoSyncServerOptions, Published } from '@apartx/sync/server-mongo'
 
 export type Ctx = object
-export type SignalEvent = { collection: string; keys?: string[] }
+/**
+ * Docs of a collection changed (`keys`: the tags they had or have, none: any), or the access of these users changed
+ * (`Sync.accessChanged`). A bus across processes carries both.
+ */
+export type SignalEvent = { collection: string; keys?: string[] } | { users: string[] }
 export interface SignalBus {
   publish(event: SignalEvent): void
   subscribe(listener: (event: SignalEvent) => void): () => void
@@ -30,7 +34,6 @@ export interface SyncConfig {
 let config: SyncConfig = {}
 let instance: MongoSyncServer<Ctx> | undefined
 const registry = new Map<string, Published<Ctx, any>>()
-const accessValues = new Map<string, (ctx: Ctx) => string[] | Promise<string[]>>()
 const listeners = new Set<(event: SignalEvent) => void>()
 const users = new WeakMap<object, string>()
 
@@ -85,12 +88,17 @@ export function server(): MongoSyncServer<Ctx> {
 /** The published collections by name, for the transport and the signal. */
 export const published = (): ReadonlyMap<string, Published<Ctx, any>> => registry
 
-/** The access values of a user per published collection; absent for a source in filter mode. */
-export const accessOf = (name: string): ((ctx: Ctx) => string[] | Promise<string[]>) | undefined => accessValues.get(name)
-
-export const register = (name: string, p: Published<Ctx, any>, access?: (ctx: Ctx) => string[] | Promise<string[]>): void => {
+export const register = (name: string, p: Published<Ctx, any>): void => {
   registry.set(name, p)
-  if (access) accessValues.set(name, access)
+}
+
+/**
+ * The access of these users changed: each live signal subscription of one of them reads its tags again (from a
+ * context built anew) and wakes on every collection. Goes through the signal bus, so subscriptions of other
+ * processes hear it too; a user without a subscription is a no-op.
+ */
+export function accessChanged(userIds: string[]): void {
+  server().accessChanged(userIds)
 }
 
 /**
@@ -112,6 +120,5 @@ export function reset(): void {
   config = {}
   instance = undefined
   registry.clear()
-  accessValues.clear()
   listeners.clear()
 }

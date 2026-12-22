@@ -17,9 +17,41 @@ export function canon(value: unknown): string {
 // ---------------------------------------------------------------------------------------------------------
 // The domain: notes owned by a user, each in one scope
 
-/** `title`: on MongoDB a snapshot index field, a number on half the server-written docs (see `serverTitle`). */
-export type Note = Doc & { owner: string; scope: string; title: string | number; n: number }
-export type Ctx = { owner: string; god?: true }
+/**
+ * `title`: on MongoDB a snapshot index field, a number on half the server-written docs (see `serverTitle`).
+ * `owner`: on MongoDB also a list of owners (a doc shared by `$push`/`$pull`), or a value no rule can read (a
+ * write the rules refuse, see `Simulation.badWrite`); `pub`: set (`true`) on a public doc, absent otherwise.
+ */
+export type Note = Doc & { owner: string; scope: string; title: string | number; n: number; pub?: true }
+/**
+ * `owner`: who the caller is (the journal's owner, the owner of what its mutations write). `owners` and `reader`:
+ * what it may see (the access rule's values, and the `public` tag), changed between rounds on MongoDB.
+ */
+export type Ctx = { owner: string; owners: string[]; reader?: boolean; god?: true }
+/** What a caller may see: the part of `Ctx` the access rules read. */
+export type Access = { owners: readonly string[]; reader?: boolean }
+
+/**
+ * The tags the sim's rules give a doc, as the model reads its fields: `owner:<v>` for each string owner and
+ * `public` for a public doc. A doc whose owner no rule can read gets none from it.
+ */
+export function noteTags(doc: { owner?: unknown; pub?: unknown }): string[] {
+  const owners = Array.isArray(doc.owner) ? doc.owner : [doc.owner]
+  const tags = owners.filter((o): o is string => typeof o === 'string').map((o) => `owner:${o}`)
+  if (doc.pub) tags.push('public')
+  return tags
+}
+
+/** The tags a caller holds. */
+export function accessTags(access: Access): string[] {
+  return [...access.owners.map((o) => `owner:${o}`), ...(access.reader ? ['public'] : [])]
+}
+
+/** Whether the rules show `doc` to a caller with `access`: one of its tags is the caller's. */
+export function sees(access: Access, doc: { owner?: unknown; pub?: unknown }): boolean {
+  const held = new Set(accessTags(access))
+  return noteTags(doc).some((t) => held.has(t))
+}
 
 export const SCOPES = ['a', 'b', 'c']
 export const LEASE = 400_000
@@ -56,7 +88,7 @@ export const ONLINE = new Set(['claim'])
  * What a server mutation does to the docs, as a pure function over a map. Both the server handlers and the
  * Q5 model use it; the CRUD handlers are the library's own, and `serverCrud` mirrors memorySource's rules.
  */
-export function serverEffect(docs: Map<string, Note>, owner: string, name: string, a: Args): void {
+export function serverEffect(docs: Map<string, Note>, owner: string, name: string, a: Args, access: Access = { owners: [owner] }): void {
   const mine = (id: string) => {
     const doc = docs.get(id)
     return doc && doc.owner === owner ? doc : undefined
@@ -106,7 +138,7 @@ export function serverEffect(docs: Map<string, Note>, owner: string, name: strin
       return
     }
     default:
-      serverCrud(docs, owner, name, a)
+      serverCrud(docs, access, name, a)
   }
 }
 
@@ -120,30 +152,34 @@ export function serverResult(docs: Map<string, Note>, owner: string, name: strin
   return { seq: at.seq, owner, n: d && d.owner === owner ? d.n : null, at: new Date(at.now) }
 }
 
-/** memorySource's CRUD rules, as a model: what an `ok` CRUD outcome must have done. */
-export function serverCrud(docs: Map<string, Note>, owner: string, name: string, a: Args): void {
+/**
+ * The CRUD rules of the sources, as a model: what an `ok` CRUD outcome must have done. A write reaches the docs
+ * the caller sees (`access`; memorySource's `owns` is the same with one owner and no reader), and an update
+ * never changes what decides access.
+ */
+export function serverCrud(docs: Map<string, Note>, access: Access, name: string, a: Args): void {
   const forbidden = () => new SyncRejected({ code: 'forbidden', message: 'forbidden' })
   if (name === 'notes/insert') {
     const existing = docs.get(a.doc._id)
     if (existing) {
-      if (existing.owner === owner) return
+      if (sees(access, existing)) return
       throw new SyncRejected({ code: 'conflict', message: 'conflict' })
     }
-    if (a.doc.owner !== owner) throw forbidden()
+    if (!sees(access, a.doc)) throw forbidden()
     docs.set(a.doc._id, structuredClone(a.doc))
     return
   }
   if (name === 'notes/update') {
     const existing = docs.get(a.id)
-    if (!existing || existing.owner !== owner) return
+    if (!existing || !sees(access, existing)) return
     const next = engine.modify(existing, a.modifier) as Note
-    if (next._id !== a.id || next.owner !== owner) throw forbidden()
+    if (next._id !== a.id || canon(next.owner) !== canon(existing.owner) || next.pub !== existing.pub) throw forbidden()
     docs.set(a.id, next)
     return
   }
   if (name === 'notes/remove') {
     const existing = docs.get(a.id)
-    if (existing && existing.owner === owner) docs.delete(a.id)
+    if (existing && sees(access, existing)) docs.delete(a.id)
     return
   }
   throw new Error(`model: unknown mutation ${name}`)

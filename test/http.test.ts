@@ -233,6 +233,15 @@ describe('http', () => {
       await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'retry' })
     })
 
+    it('stale_rules is 503 (the server must retag first) and maps back to SyncError stale_rules', async () => {
+      const { server, handler, transport } = setup()
+      vi.spyOn(server, 'push').mockRejectedValue(new SyncError('stale_rules', 'notes: run retag()'))
+      const res = await handler(new Request('http://x', { method: 'POST', body: JSON.stringify({ op: 'push', req: pushReq }) }))
+      expect(res.status).toBe(503)
+      expect(await res.json()).toEqual({ error: { code: 'stale_rules', message: 'notes: run retag()' } })
+      await expect(transport.push!(pushReq)).rejects.toMatchObject({ name: 'SyncError', code: 'stale_rules' })
+    })
+
     it('busy is 503 and maps back to SyncError busy', async () => {
       const { server, handler, transport } = setup()
       vi.spyOn(server, 'push').mockRejectedValue(new SyncError('busy', 'still running'))

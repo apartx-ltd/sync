@@ -85,6 +85,8 @@ export type SyncErrorCode =
   | 'result_too_large'
   | 'internal'
   | 'upgrade_required'
+  /** Docs of the collection carry tags of another rules version: nothing is read until `retag()` ran. */
+  | 'stale_rules'
 
 export class SyncError extends Error {
   constructor(

@@ -15,7 +15,7 @@ import { inProcessTransport } from './support/in-process-transport'
 import { useMongo } from './support/mongo'
 import { explained } from './support/explained'
 
-type Ctx = { user: string; groups?: string[] }
+type Ctx = { user: string; groups?: string[]; also?: string[] }
 type Note = { _id: string; owner: string; scope: string; n: number } & Record<string, unknown>
 
 const freshDb = useMongo()
@@ -35,8 +35,7 @@ async function setup(over: Partial<MongoSourceOptions<Ctx, Note>> = {}) {
   await removals.ensureIndexes()
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (ctx) => ctx.groups ?? [ctx.user],
+    access: [{ field: 'owner', values: (ctx) => ctx.groups ?? [ctx.user] }],
     scope: scopeFilter,
     membershipFields: ['scope'],
     removals,
@@ -116,8 +115,7 @@ describe('mongoSource', () => {
     const collection = db.collection('notes')
     const source = mongoSource<Ctx, Note>({
       collection,
-      accessField: 'owner',
-      access: (c) => [c.user],
+      access: [{ field: 'owner', values: (c) => [c.user] }],
       scope: scopeFilter,
       membershipFields: ['scope'],
       removals: mongoRemovals(db, { ttlDays: 10, now: () => clock.now }),
@@ -234,7 +232,7 @@ describe('mongoSource', () => {
 
   it('calls access() once per request across several streams, again on the next request with the same ctx', async () => {
     const access = vi.fn((c: Ctx) => [c.user])
-    const { source, put, settle } = await setup({ access })
+    const { source, put, settle } = await setup({ access: [{ field: 'owner', values: access }] })
     await put(note('a', 0, 's1'))
     await put(note('b', 0, 's2'))
     settle()
@@ -304,7 +302,6 @@ describe('mongoSource', () => {
   it('filter-function mode with accessVersion works and emits no removal events', async () => {
     const filter = vi.fn((c: Ctx, scope: string | null) => ({ owner: c.user, scope }))
     const { source, put, settle, w, db } = await setup({
-      accessField: undefined,
       access: undefined,
       scope: undefined,
       filter,
@@ -329,20 +326,30 @@ describe('mongoSource', () => {
   it('validates the access options at creation', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
+    const access = [{ field: 'owner', values: () => [] }]
     expect(() => mongoSource<Ctx, Note>({ collection, numbers })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner' })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, access: [] })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: { a: 1 }, accessVersion: () => 'v' })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}) })).toThrow(Error)
-    expect(() => mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [], filter: () => ({}), accessVersion: () => 'v', removals: undefined })).not.toThrow()
-    expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', access: () => [] })).toThrow(Error)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, access, filter: { kind: 'a' } })).not.toThrow()
+    // tag rules and a filter function together
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, access, filter: () => ({}), accessVersion: () => 'v' })).toThrow(/filter function/)
+    const tags = { of: () => ['public'], fields: [], values: () => ['public'] }
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, tags, filter: () => ({}), accessVersion: () => 'v' })).toThrow(/filter function/)
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, tags })).not.toThrow()
+    // the 0.9 form of access
+    const old = { field: 'owner', values: () => [] } as unknown as typeof access
+    expect(() => mongoSource<Ctx, Note>({ collection, numbers, access: old })).toThrow('access is a list of rules since 0.10')
   })
 
-  it('requiredIndexes() reflects accessField and the number field, never updatedAt', () => {
+  it('requiredIndexes() reflects the tags and the number field, never updatedAt', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    expect(mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [] }).requiredIndexes()).toEqual([
-      { owner: 1, _n: 1, _id: 1 },
-      { owner: 1, _id: 1 },
+    const access = [{ field: 'owner', values: () => [] }]
+    expect(mongoSource<Ctx, Note>({ collection, numbers, access }).requiredIndexes()).toEqual([
+      { _tags: 1, _n: 1, _id: 1 },
+      { _tags: 1, _id: 1 },
+      { _tv: 1, _id: 1 },
     ])
     expect(
       mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', updatedAt: 'mtime' }).requiredIndexes(),
@@ -352,25 +359,28 @@ describe('mongoSource', () => {
     ).toEqual([{ ver: 1, _id: 1 }])
     const keyed = mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', indexKeys: { team: 1, kind: 1 } })
     expect(Object.entries(keyed.requiredIndexes()[0])).toEqual([['team', 1], ['kind', 1], ['_n', 1], ['_id', 1]])
-    const both = mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: () => [], indexKeys: { team: 1 } })
-    expect(Object.entries(both.requiredIndexes()[0])).toEqual([['team', 1], ['owner', 1], ['_n', 1], ['_id', 1]])
+    const both = mongoSource<Ctx, Note>({ collection, numbers, access, indexKeys: { team: 1 } })
+    expect(Object.entries(both.requiredIndexes()[0])).toEqual([['team', 1], ['_tags', 1], ['_n', 1], ['_id', 1]])
   })
 
-  it('requiredIndexes() lists the snapshot index next to the incremental one', () => {
+  it('requiredIndexes() lists the snapshot index and the rules version index next to the incremental one', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    const base = { collection, numbers, accessField: 'owner', access: () => [] }
+    const base = { collection, numbers, access: [{ field: 'owner', values: () => [] }] }
     const dayed = mongoSource<Ctx, Note>({ ...base, snapshotIndex: { day: 1, kind: 1 } }).requiredIndexes()
     expect(dayed.map((ix) => Object.entries(ix))).toEqual([
-      [['owner', 1], ['_n', 1], ['_id', 1]],
-      [['owner', 1], ['day', 1], ['kind', 1], ['_id', 1]],
+      [['_tags', 1], ['_n', 1], ['_id', 1]],
+      [['_tags', 1], ['day', 1], ['kind', 1], ['_id', 1]],
+      [['_tv', 1], ['_id', 1]],
     ])
   })
 
-  it('rejects a snapshotIndex naming the updatedAt, number or removedAt field', () => {
+  it('rejects a snapshotIndex naming the updatedAt, number or removedAt field, _tags or _tv', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    const base = { collection, numbers, accessField: 'owner', access: () => [] }
+    const base = { collection, numbers, access: [{ field: 'owner', values: () => [] }] }
+    expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { _tags: 1 } })).toThrow(/snapshotIndex/)
+    expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { _tv: 1 } })).toThrow(/snapshotIndex/)
     expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { updatedAt: 1 } })).toThrow(/snapshotIndex/)
     expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: { _n: 1 } })).toThrow(/snapshotIndex/)
     expect(() => mongoSource<Ctx, Note>({ ...base, numberField: 'ver', snapshotIndex: { ver: 1 } })).toThrow(/snapshotIndex/)
@@ -382,8 +392,8 @@ describe('mongoSource', () => {
   it('validates snapshotIndex at creation', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    const base = { collection, numbers, accessField: 'owner', access: () => [] }
-    for (const snapshotIndex of [{ day: -1 }, { day: '1' }, { day: true }, { _id: 1 }, { owner: 1 }, { 'a.b': 1 }, { $x: 1 }, [1]]) {
+    const base = { collection, numbers, access: [{ field: 'owner', values: () => [] }] }
+    for (const snapshotIndex of [{ day: -1 }, { day: '1' }, { day: true }, { _id: 1 }, { _tags: 1 }, { 'a.b': 1 }, { $x: 1 }, [1]]) {
       expect(() => mongoSource<Ctx, Note>({ ...base, snapshotIndex: snapshotIndex as Document })).toThrow(/snapshotIndex/)
     }
     expect(() => mongoSource<Ctx, Note>({ collection, numbers, filter: () => ({}), accessVersion: () => 'v', snapshotIndex: { day: 1 } })).toThrow(
@@ -429,7 +439,7 @@ describe('mongoSource', () => {
     const { source, collection } = await setup()
     for (const ix of source.requiredIndexes()) await collection.createIndex(ix)
     const docs = ['u1', 'u2', 'u3'].flatMap((owner) =>
-      Array.from({ length: 50 }, (_, i) => ({ ...note(`${owner}-${i}`, i, i % 2 ? 's1' : 's2', owner), _n: i + 1 })),
+      Array.from({ length: 50 }, (_, i) => ({ ...note(`${owner}-${i}`, i, i % 2 ? 's1' : 's2', owner), _n: i + 1, _tags: [`owner:${owner}`], _tv: 1 })),
     )
     await collection.insertMany(docs as Document[])
     const cursors: any[] = []
@@ -443,7 +453,13 @@ describe('mongoSource', () => {
         }
       },
     })
-    const s2 = mongoSource<Ctx, Note>({ collection: spy, numbers: steppableNumbers(spy.db), accessField: 'owner', access: (c) => c.groups!, scope: scopeFilter, now: () => START })
+    const s2 = mongoSource<Ctx, Note>({
+      collection: spy,
+      numbers: steppableNumbers(spy.db),
+      access: [{ field: 'owner', values: (c) => c.groups! }],
+      scope: scopeFilter,
+      now: () => START,
+    })
     const c3 = { user: 'u1', groups: ['u1', 'u2', 'u3'] }
     // Drain the snapshot phase, then pull incrementally from a position inside the data.
     let cp: unknown = null
@@ -519,7 +535,7 @@ describe('mongoSource', () => {
 
   it('updatedAt orders nothing: a doc whose updatedAt is not a Date is delivered by the load and by its next write', async () => {
     const { source, collection, w } = await setup()
-    await collection.insertOne({ ...note('old'), updatedAt: '2020-01-01', _n: 0 } as Document)
+    await collection.insertOne({ ...note('old'), updatedAt: '2020-01-01', _n: 0, _tags: ['owner:u1'], _tv: 1 } as Document)
     const first = await pull(source, null)
     expect(live(first.changes)).toEqual(['old'])
     await w.updateOne({ _id: 'old' as any }, { $set: { n: 2 } })
@@ -530,7 +546,7 @@ describe('mongoSource', () => {
 
   it('throws a plain Error for a non-string _id', async () => {
     const { source, collection } = await setup()
-    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START), _n: 0 })
+    await collection.insertOne({ owner: 'u1', scope: 's1', n: 0, updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], _tv: 1 })
     const err = await pull(source, null).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(Error)
     expect(err).not.toBeInstanceOf(SyncError)
@@ -548,7 +564,7 @@ describe('mongoSource', () => {
   it('rejects fields with operators or non-number values at creation', () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    const base = { collection, numbers, accessField: 'owner', access: () => [] }
+    const base = { collection, numbers, access: [{ field: 'owner', values: () => [] }] }
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { tags: { $slice: 2 } } })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { list: { $elemMatch: { a: 1 } } } })).toThrow(Error)
     expect(() => mongoSource<Ctx, Note>({ ...base, fields: { n: true } })).toThrow(Error)
@@ -569,7 +585,6 @@ describe('mongoSource', () => {
 
   it('filter mode advances the removal position, so an active client is never reset by age', async () => {
     const { source, put, settle, clock } = await setup({
-      accessField: undefined,
       access: undefined,
       scope: undefined,
       filter: (c: Ctx, scope: string | null) => ({ owner: c.user, scope }),
@@ -654,14 +669,15 @@ describe('mongoSource snapshot phase', () => {
     const source = mongoSource<Ctx, Note>({
       collection: m.proxy,
       numbers: steppableNumbers(db),
-      accessField: 'owner',
-      access: (c) => c.groups ?? [c.user],
+      access: [{ field: 'owner', values: (c) => c.groups ?? [c.user] }],
       scope: (s) => (s === 'jan' ? JAN : throwInvalidScope()),
       now: () => START + DAY,
       ...over,
     })
     for (const key of source.requiredIndexes()) await collection.createIndex(key)
-    if (docs.length > 0) await collection.insertMany(docs.map((d) => ({ updatedAt: new Date(START), _n: 0, ...d })))
+    // Tagged as a tracked write tags them; numbered 0, as by `backfill()`.
+    const stamp = (d: Document) => ({ updatedAt: new Date(START), _n: 0, ...d, _tags: source.rules!.docTags(d), _tv: source.rules!.version })
+    if (docs.length > 0) await collection.insertMany(docs.map(stamp))
     return { source, m, collection }
   }
 
@@ -778,7 +794,7 @@ describe('mongoSource snapshot phase', () => {
     for (const d of [3, 4, 5]) for (let i = 0; i < 5; i++) docs.push({ _id: `d${d}-${i}`, owner: 'u1', day: D(d) })
     const s = await seeded(docs, { snapshotIndex: { day: 1 } })
     const first = await s.source.pull({ user: 'u1' }, { scope: 'jan', checkpoint: null, limit: 2 })
-    expect((first.checkpoint as { s: unknown[] }).s).toEqual(['u1', { $date: D(3).getTime() }, 'd3-1'])
+    expect((first.checkpoint as { s: unknown[] }).s).toEqual(['owner:u1', { $date: D(3).getTime() }, 'd3-1'])
     const { seen } = await load(s, { user: 'u1' }, 'jan', 2, { json: true })
     expect(seen).toEqual(docs.map((d) => d._id))
   })
@@ -844,7 +860,9 @@ describe('mongoSource snapshot phase', () => {
 
   it('a snapshot field that is missing, null or of an unsupported type fails the pull; mixed scalar types do not', async () => {
     const good = [{ _id: 'a', owner: 'u1', n: 1 }, { _id: 'b', owner: 'u1', n: 2 }]
-    const bad: unknown[] = [undefined, null, new ObjectId(), [1, 2], true, { x: 1 }]
+    const bad: unknown[] = [undefined, null, new ObjectId(), true, { x: 1 }]
+    // an array never gets in: `_tags` is the index's array already (MongoDB: cannot index parallel arrays)
+    await expect(seeded([{ _id: 'c', owner: 'u1', n: [1, 2] }], { snapshotIndex: { n: 1 } })).rejects.toThrow(/parallel arrays/)
     for (const v of bad) {
       const s = await seeded([...good, { _id: 'c', owner: 'u1', ...(v === undefined ? {} : { n: v }) }], { snapshotIndex: { n: 1 } })
       const err = await s.source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
@@ -885,8 +903,16 @@ describe('mongoSource snapshot phase', () => {
   it('fails clearly when the snapshot index does not exist', async () => {
     const collection = freshDb().collection('notes')
     const numbers = steppableNumbers(collection.db)
-    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START), _n: 0 } as Document)
-    const source = mongoSource<Ctx, Note>({ collection, numbers, accessField: 'owner', access: (c) => [c.user], snapshotIndex: { n: 1 } })
+    await collection.insertOne({ _id: 'a', owner: 'u1', n: 1, updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], _tv: 1 } as Document)
+    const source = mongoSource<Ctx, Note>({ collection, numbers, access: [{ field: 'owner', values: (c) => [c.user] }], snapshotIndex: { n: 1 } })
+    // Each index missing alone: the version index, then the snapshot index.
+    const [inc, snap, version] = source.requiredIndexes()
+    await collection.createIndex(inc)
+    const snapName = await collection.createIndex(snap)
+    await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/\{"_tv":1,"_id":1\}.*requiredIndexes/)
+    await expect(source.ids({ user: 'u1' }, { scope: null })[Symbol.asyncIterator]().next()).rejects.toThrow(/\{"_tv":1,"_id":1\}.*requiredIndexes/)
+    await collection.dropIndex(snapName)
+    await collection.createIndex(version)
     await expect(source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 10 })).rejects.toThrow(/requiredIndexes/)
   })
 
@@ -895,7 +921,7 @@ describe('mongoSource snapshot phase', () => {
     const s = await seeded(docs, { snapshotIndex: { n: 1, day: 1 } })
     const first = await s.source.pull({ user: 'u1' }, { scope: null, checkpoint: null, limit: 1 })
     const cp = first.checkpoint as { s: unknown[]; t: number; r: { at: number; id: string }; a: string }
-    expect(cp.s).toEqual(['u1', 1, { $date: D(1).getTime() }, 'd1'])
+    expect(cp.s).toEqual(['owner:u1', 1, { $date: D(1).getTime() }, 'd1'])
     const withS = (i: number, v: unknown) => ({ ...cp, s: cp.s.map((x, j) => (j === i ? v : x)) })
     const bad: unknown[] = [
       { ...cp, s: 'x' },
@@ -1055,7 +1081,7 @@ describe('mongoSource snapshot phase', () => {
       expect(res.changes).toHaveLength(50)
       const page = s.m.pages.at(-1)!
       expect(page.stages.filter((st) => st === 'SORT')).toEqual([]) // SORT_MERGE is fine
-      expect(page.finds).toBe(5) // 450 / ACCESS_CHUNK
+      expect(page.finds).toBe(6) // 450 / ACCESS_CHUNK, and the rules version check
       expect(page.docs).toBeLessThanOrEqual(5 * 51)
     })
 
@@ -1075,7 +1101,8 @@ describe('mongoSource snapshot phase', () => {
       const list = owners.filter((_, i) => i % 3 === 0).concat(owners.filter((_, i) => i % 3 !== 0)).slice(0, n)
       // the repeat goes last, past the chunk boundary at 100: chunked as is, it would read its docs twice
       const twice = n > 0 ? [...list, list[0]] : []
-      const { cp } = await load(s, { user: 'x', groups: list }, null, 500)
+      // no tags, no first load: the first pull ends the stream
+      const cp = n === 0 ? (await s.source.pull({ user: 'x', groups: list }, { scope: null, checkpoint: null, limit: 500 })).checkpoint : (await load(s, { user: 'x', groups: list }, null, 500)).cp
       const plain = await drain(s, list, cp, 7)
       const doubled = await drain(s, twice, cp, 7)
       expect(doubled).toEqual(plain)
@@ -1092,8 +1119,8 @@ describe('mongoSource snapshot phase', () => {
       const numbers = s.source.options.numbers
       const number = await numbers.take('notes')
       await s.collection.insertMany([
-        { _id: '\u{1F600}', owner: groups[0], n: 0, _n: number },
-        { _id: '', owner: groups[100], n: 0, _n: number },
+        { _id: '\u{1F600}', owner: groups[0], n: 0, _n: number, _tags: [`owner:${groups[0]}`], _tv: 1 },
+        { _id: '', owner: groups[100], n: 0, _n: number, _tags: [`owner:${groups[100]}`], _tv: 1 },
       ] as any[])
       await numbers.release('notes', number)
       const mongoOrder = (await s.collection.find({}).sort({ _n: 1, _id: 1 }).toArray()).map((d) => String(d._id))
@@ -1108,6 +1135,260 @@ describe('mongoSource snapshot phase', () => {
       }
       expect(seen).toEqual(mongoOrder)
     })
+  })
+})
+
+describe('mongoSource by tags', () => {
+  const reset = { changes: [], checkpoint: null, hasMore: true, reset: true }
+  const idOf = (item: string | { id: string }) => (typeof item === 'string' ? item : item.id)
+  // `kind: 'public'` tags a doc `public`; `ctx.also` are tags of the caller besides the owner rule's.
+  const publicTags = { of: (d: Record<string, unknown>) => (d.kind === 'public' ? ['public'] : []), fields: ['kind'], values: (c: Ctx) => c.also ?? [] }
+
+  /** Pulls a stream to its end; the ids of every page. */
+  async function drain(source: Awaited<ReturnType<typeof setup>>['source'], c: Ctx, cp: unknown, limit: number, scope: string | null = 's1') {
+    const pages: string[][] = []
+    for (let i = 0; i < 10_000; i++) {
+      const res = await source.pull(c, { scope, checkpoint: cp, limit })
+      expect(res.reset).toBeUndefined()
+      pages.push(ids(res.changes))
+      cp = res.checkpoint
+      if (!res.hasMore) return { pages, cp }
+    }
+    throw new Error('did not drain')
+  }
+
+  it('a doc is visible by any of its tags, and goes out without _tags and _tv whatever fields says', async () => {
+    for (const fields of [undefined, { secret: 0 }, { n: 1, _tags: 1, _tv: 1 }]) {
+      const { source, put, settle, collection } = await setup({ tags: publicTags, ...(fields ? { fields } : {}) })
+      await put({ ...note('a'), kind: 'public', secret: 's' })
+      await put(note('b'))
+      settle()
+      expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ _tags: ['owner:u1', 'public'], _tv: 1 })
+      const own = await drain(source, { user: 'u1' }, null, 10)
+      expect(own.pages.flat().sort()).toEqual(['a', 'b'])
+      const res = await pull(source, null, 's1', { user: 'u2', also: ['public'] })
+      expect(ids(res.changes)).toEqual(['a'])
+      for (const c of res.changes) expect('doc' in c && Object.keys(c.doc).filter((k) => k === '_tags' || k === '_tv')).toEqual([])
+      expect((await drain(source, { user: 'u2' }, null, 10)).pages.flat()).toEqual([])
+      const listed: string[] = []
+      for await (const item of source.ids({ user: 'u2', also: ['public'] }, { scope: 's1' })) listed.push(idOf(item))
+      expect(listed).toEqual(['a'])
+    }
+  })
+
+  it('a doc an upsert inserted, and one an update moved to another owner, are tagged: the version check passes and each reaches its owner', async () => {
+    const { source, collection, settle } = await setup()
+    const w = tracked(source)
+    await w.updateOne({ _id: 'a' as any }, { $set: { owner: 'u1', scope: 's1', title: 'A' } }, { upsert: true })
+    await w.insertOne(note('b'))
+    await w.updateOne({ _id: 'b' as any }, { $set: { owner: 'u2' } })
+    settle()
+    expect(await collection.countDocuments({ _tags: '~retag' })).toBe(0)
+    expect((await drain(source, { user: 'u1' }, null, 10)).pages.flat()).toEqual(['a'])
+    expect((await drain(source, { user: 'u2' }, null, 10)).pages.flat()).toEqual(['b'])
+  })
+
+  it('an update moving a doc to another owner: the old owner gets a delete from its checkpoint, the new one the doc', async () => {
+    const { source, collection, put, settle, db } = await setup()
+    await put(note('a'))
+    settle()
+    const u1 = await drain(source, { user: 'u1' }, null, 10)
+    const u2 = await drain(source, { user: 'u2' }, null, 10)
+    expect([u1.pages.flat(), u2.pages.flat()]).toEqual([['a'], []])
+    await tracked(source).updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })
+    settle()
+    expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ owner: 'u2', _tags: ['owner:u2'] })
+    expect((await db.collection('sync-removals').find({}).toArray()).map((e) => [e.id, e.tags])).toEqual([['a', ['owner:u1']]])
+    const old = await pull(source, u1.cp, 's1', { user: 'u1' })
+    expect([deleted(old.changes), live(old.changes)]).toEqual([['a'], []])
+    const now = await pull(source, u2.cp, 's1', { user: 'u2' })
+    expect([deleted(now.changes), live(now.changes)]).toEqual([[], ['a']])
+  })
+
+  it('death in the middle: a tagging that never lands leaves the doc hidden; the old owner gets a delete, no one the doc', async () => {
+    const { source, collection, put, settle } = await setup()
+    await put(note('a'))
+    settle()
+    const u1 = await drain(source, { user: 'u1' }, null, 10)
+    const u2 = await drain(source, { user: 'u2' }, null, 10)
+    // Every stamp of the tagging misses.
+    const failing = new Proxy(collection, {
+      get(c, key) {
+        if (key === 'updateOne') return async () => ({ acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null })
+        const v = Reflect.get(c, key)
+        return typeof v === 'function' ? v.bind(c) : v
+      },
+    })
+    const w = tracked({ options: { ...source.options, collection: failing } })
+    await expect(w.updateOne({ _id: 'a' as any }, { $set: { owner: 'u2' } })).rejects.toMatchObject({ code: 'retry' })
+    settle()
+    expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ owner: 'u2', _tags: ['~retag'] })
+    const old = await pull(source, u1.cp, 's1', { user: 'u1' })
+    expect([deleted(old.changes), live(old.changes)]).toEqual([['a'], []])
+    expect((await pull(source, u2.cp, 's1', { user: 'u2' })).changes).toEqual([])
+    for (const user of ['u1', 'u2']) expect((await drain(source, { user }, null, 10)).pages.flat()).toEqual([])
+  })
+
+  it('a caller without tags gets an empty page that ends the stream, no error', async () => {
+    const { source, put, settle } = await setup({ snapshotIndex: { n: 1 } })
+    await put(note('a'))
+    settle()
+    const none = { user: 'x', groups: [] }
+    const first = await pull(source, null, 's1', none)
+    expect(first).toMatchObject({ changes: [], hasMore: false })
+    expect(first.error).toBeUndefined()
+    expect(first.checkpoint).not.toBeNull()
+    expect(await pull(source, first.checkpoint, 's1', none)).toMatchObject({ changes: [], hasMore: false })
+    const listed: unknown[] = []
+    for await (const item of source.ids(none, { scope: 's1' })) listed.push(item)
+    expect(listed).toEqual([])
+  })
+
+  it('the first load reads one tag at a time in sorted tag order; s[0] is the tag; a doc under two of them comes twice', async () => {
+    const { source, w } = await setup({ snapshotIndex: { n: 1 } })
+    await w.insertMany([
+      { ...note('x1', 1), owner: 'b' },
+      { ...note('y1', 2), owner: 'a' },
+      { ...note('y2', 3), owner: 'a' },
+      { ...note('z1', 0), owner: ['a', 'b'] },
+    ] as Note[])
+    const c = { user: 'x', groups: ['b', 'a'] }
+    const first = await pull(source, null, 's1', c, 1)
+    expect(ids(first.changes)).toEqual(['z1'])
+    expect((first.checkpoint as { s: unknown[] }).s).toEqual(['owner:a', 0, 'z1'])
+    const { pages } = await drain(source, c, first.checkpoint, 1)
+    // owner:a in snapshot order (n, _id), then owner:b; the incremental phase sends nothing more
+    expect([...ids(first.changes), ...pages.flat()]).toEqual(['z1', 'y1', 'y2', 'z1', 'x1'])
+    // a position under a tag the caller no longer holds (the fingerprint unchanged) is reset
+    const forged = { ...(first.checkpoint as object), s: ['owner:c', 0, 'z1'] }
+    expect(await pull(source, forged, 's1', c, 1)).toEqual(reset)
+  })
+
+  it('250 tags: the first load sends every doc, at most once per tag; the incremental phase once per page and in all', async () => {
+    const owners = Array.from({ length: 250 }, (_, i) => `o${String(i).padStart(3, '0')}`)
+    const { source, w } = await setup()
+    // Each doc under two owners: one in the first chunk of 100, the other 125 further (another chunk).
+    const docs = Array.from({ length: 300 }, (_, i) => ({ ...note(`d${String(i).padStart(3, '0')}`), owner: [owners[i % 125], owners[(i % 125) + 125]] }))
+    await w.insertMany(docs as unknown as Note[])
+    const c = { user: 'x', groups: owners }
+    const load = await drain(source, c, null, 40)
+    const loaded = load.pages.flat()
+    expect([...new Set(loaded)].sort()).toEqual(docs.map((d) => d._id))
+    for (const id of new Set(loaded)) expect(loaded.filter((x) => x === id).length).toBeLessThanOrEqual(2)
+    await w.updateMany({}, { $set: { n: 7 } })
+    const inc = await drain(source, c, load.cp, 7)
+    for (const page of inc.pages) expect(new Set(page).size).toBe(page.length)
+    expect(inc.pages.flat()).toEqual(docs.map((d) => d._id))
+  }, 30_000)
+
+  it('resets when the caller tags change, and when rulesVersion changes', async () => {
+    const s = await setup({ tags: publicTags })
+    await s.put(note('a'))
+    s.settle()
+    const one = await drain(s.source, { user: 'u1' }, null, 10)
+    expect((await pull(s.source, one.cp, 's1', { user: 'u1' })).reset).toBeUndefined()
+    expect(await pull(s.source, one.cp, 's1', { user: 'u1', also: ['public'] })).toEqual(reset)
+    // the same docs tagged under version 2 and read by a source of version 2
+    await s.collection.updateMany({}, { $set: { _tv: 2 } })
+    const v2 = mongoSource<Ctx, Note>({
+      collection: s.collection,
+      access: [{ field: 'owner', values: (c) => [c.user] }],
+      tags: publicTags,
+      rulesVersion: 2,
+      scope: scopeFilter,
+      membershipFields: ['scope'],
+      removals: s.removals,
+      numbers: s.source.options.numbers,
+      now: () => s.clock.now,
+    })
+    expect(await v2.pull({ user: 'u1' }, { scope: 's1', checkpoint: one.cp, limit: 10 })).toEqual(reset)
+    expect(ids((await v2.pull({ user: 'u1' }, { scope: 's1', checkpoint: null, limit: 10 })).changes)).toEqual(['a'])
+  })
+
+  it.each([
+    ['_tv: 1', { _tv: 1 }],
+    ['_tv: 3', { _tv: 3 }],
+    ['no _tv', {}],
+  ])('a doc tagged under other rules (%s) stops the collection with stale_rules, pull and ids() alike', async (_name, tv) => {
+    const { source, collection, put, settle } = await setup({ rulesVersion: 2 })
+    await put(note('a'))
+    settle()
+    expect(await collection.findOne({ _id: 'a' as any })).toMatchObject({ _tv: 2 })
+    await collection.insertOne({ ...note('old'), updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], ...tv } as Document)
+    const server = createSyncServer<Ctx>({ identify: (c) => c.user, sources: { notes: source } })
+    const res = await server.pull(ctx, { clientId: 'c', limit: 10, streams: [{ collection: 'notes', scope: 's1', checkpoint: null }] })
+    expect(res.streams[0].error).toEqual({ code: 'stale_rules', message: expect.stringMatching(/notes.*retag\(\)/) })
+    const err = await (async () => {
+      for await (const _ of source.ids(ctx, { scope: 's1' })) void _
+    })().catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SyncError)
+    expect(err).toMatchObject({ code: 'stale_rules', message: expect.stringMatching(/notes.*retag\(\)/) })
+    await expect(server.digest(ctx, { collection: 'notes', scope: 's1', want: 'total' })).rejects.toMatchObject({ code: 'stale_rules' })
+  })
+
+  it('a doc written under other rules after the request checked the version is refused by the read that meets it', async () => {
+    const { source, collection, put, settle } = await setup()
+    await put(note('a', 0, 's1'))
+    await put(note('b', 0, 's2'))
+    settle()
+    // One server request: its first stream read checks the version (the collection is clean) and the check holds
+    // for the request.
+    const memo = {}
+    expect(ids((await source.pull(ctx, { scope: 's1', checkpoint: null, limit: 10, memo })).changes)).toEqual(['a'])
+    // A process of another release writes meanwhile, tagged by its rules: the caller's tag on a doc it may not see.
+    await collection.insertOne({ ...note('old', 0, 's2', 'u2'), updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], _tv: 7 } as Document)
+    await expect(source.pull(ctx, { scope: 's2', checkpoint: null, limit: 10, memo })).rejects.toMatchObject({ code: 'stale_rules' })
+    const listed = (async () => {
+      for await (const _ of source.ids(ctx, { scope: 's2', memo })) void _
+    })()
+    await expect(listed).rejects.toMatchObject({ code: 'stale_rules' })
+  })
+
+  it('checks the rules version once per server request', async () => {
+    const { source, collection, put, settle } = await setup()
+    await put(note('a', 0, 's1'))
+    await put(note('b', 0, 's2'))
+    settle()
+    const finds: Document[] = []
+    const spy = new Proxy(collection, {
+      get(c, key) {
+        if (key !== 'find') return Reflect.get(c, key)
+        return (filter: Document, opts?: Document) => {
+          finds.push(filter)
+          return c.find(filter, opts)
+        }
+      },
+    })
+    const spied = mongoSource<Ctx, Note>({
+      collection: spy,
+      access: [{ field: 'owner', values: (c) => [c.user] }],
+      scope: scopeFilter,
+      membershipFields: ['scope'],
+      removals: source.options.removals,
+      numbers: source.options.numbers,
+      now: source.options.now,
+    })
+    const server = createSyncServer<Ctx>({ identify: (c) => c.user, sources: { notes: spied } })
+    const streams = ['s1', 's2'].map((scope) => ({ collection: 'notes', scope, checkpoint: null }))
+    await server.pull(ctx, { clientId: 'c', limit: 10, streams })
+    const checks = () => finds.filter((f) => '_tv' in f).length
+    expect(checks()).toBe(1)
+    await server.pull(ctx, { clientId: 'c', limit: 10, streams })
+    expect(checks()).toBe(2)
+  })
+
+  it('a doc carrying ~retag reaches no one and fails nothing', async () => {
+    const { source, collection, put, settle } = await setup({ tags: { ...publicTags, values: () => ['~retag', 'public'] } })
+    await put(note('a'))
+    await collection.insertOne({ ...note('hidden'), updatedAt: new Date(START), _n: 0, _tags: ['~retag'], _tv: 1 } as Document)
+    settle()
+    for (const c of [{ user: 'u1' }, { user: 'u2' }]) {
+      const { pages } = await drain(source, c, null, 10)
+      expect(pages.flat()).toEqual(c.user === 'u1' ? ['a'] : [])
+      const listed: string[] = []
+      for await (const item of source.ids(c, { scope: 's1' })) listed.push(idOf(item))
+      expect(listed).toEqual(c.user === 'u1' ? ['a'] : [])
+    }
   })
 })
 
@@ -1174,7 +1455,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
   it('a static filter reading a field outside membershipFields fails at creation, naming the field', () => {
     const db = freshDb()
     const removals = mongoRemovals(db)
-    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'], membershipFields: ['day'] }
+    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), access: [{ field: 'owner', values: () => ['u1'] }], membershipFields: ['day'] }
     expect(() => mongoSource<Ctx, Note>({ ...base, removals, filter: { kind: 'public' } })).toThrow(
       'notes: scope or filter reads kind, add it to membershipFields',
     )
@@ -1184,9 +1465,9 @@ describe('mongoSource removal log narrowed to the scope', () => {
 
   it('a pull without the required indexes fails, pointing at requiredIndexes() and keeping the server error', async () => {
     const db = freshDb()
-    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'] })
+    const source = mongoSource<Ctx, Note>({ collection: db.collection('notes'), numbers: steppableNumbers(db), access: [{ field: 'owner', values: () => ['u1'] }] })
     // on a collection that does not exist yet any hint passes
-    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START), _n: 0 } as any)
+    await db.collection('notes').insertOne({ ...note('a'), updatedAt: new Date(START), _n: 0, _tags: ['owner:u1'], _tv: 1 } as any)
     const err = await source.pull(ctx, { scope: null, checkpoint: null, limit: 10 }).catch((e: unknown) => e)
     expect((err as Error).message).toMatch(/^notes: index .* is missing, create requiredIndexes\(\)$/)
     expect((err as Error).cause).toMatchObject({ name: 'MongoServerError', code: 2 })
@@ -1194,7 +1475,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
 
   it('a dotted membershipFields entry fails at creation, naming it', () => {
     const db = freshDb()
-    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), accessField: 'owner', access: () => ['u1'] }
+    const base = { collection: db.collection('notes'), numbers: steppableNumbers(db), access: [{ field: 'owner', values: () => ['u1'] }] }
     expect(() => mongoSource<Ctx, Note>({ ...base, membershipFields: ['day', 'place.city'] })).toThrow(
       'mongoSource: membershipFields entry place.city must be a top-level field',
     )
@@ -1212,7 +1493,7 @@ describe('mongoSource removal log narrowed to the scope', () => {
   it('an event of the old format, without fields, reaches every scope', async () => {
     const got = await twoMonths(async ({ db, clock, source }) => {
       const n = await source.options.numbers.take('notes')
-      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', access: 'u1', n, at: new Date(clock.now) })
+      await db.collection('sync-removals').insertOne({ collection: 'notes', id: 'm', tags: ['owner:u1'], n, at: new Date(clock.now) })
       await db.collection('notes').deleteOne({ _id: 'm' as any })
       await source.options.numbers.release('notes', n)
     })
@@ -1273,10 +1554,14 @@ describe('mongoSource removal log narrowed to the scope', () => {
     // `a` is removed by a writer configured before `kind` was added to membershipFields
     await tracked({ options: { ...s.source.options, membershipFields: [] } }).deleteOne({ _id: 'a' as any })
     await s.w.deleteOne({ _id: 'b' as any })
-    const events = await s.db.collection('sync-removals').find({}, { projection: { _id: 0, id: 1, fields: 1, logged: 1 } }).sort({ id: 1 }).toArray()
+    const events = await s.db
+      .collection('sync-removals')
+      .find({}, { projection: { _id: 0, id: 1, tags: 1, fields: 1, logged: 1 } })
+      .sort({ id: 1 })
+      .toArray()
     expect(events).toEqual([
-      { id: 'a', fields: { owner: 'u1' }, logged: ['owner'] },
-      { id: 'b', fields: { owner: 'u1', kind: 'public' }, logged: ['owner', 'kind'] },
+      { id: 'a', tags: ['owner:u1'], fields: {}, logged: [] },
+      { id: 'b', tags: ['owner:u1'], fields: { kind: 'public' }, logged: ['kind'] },
     ])
     s.settle()
     const got: Record<string, string[]> = {}

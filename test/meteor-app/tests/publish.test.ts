@@ -5,7 +5,7 @@ import { Sync } from 'meteor/apartx:sync'
 
 const name = () => 't_' + Random.id()
 const db = () => MongoInternals.defaultRemoteCollectionDriver().mongo.db
-const rules = { access: { field: 'projectId', values: () => ['p1'] }, scope: 'projectId' }
+const rules = { access: [{ field: 'projectId', values: () => ['p1'] }], scope: 'projectId' }
 
 describe('Sync.server, publish, rawCollection', () => {
   beforeEach(() => Sync._reset())
@@ -14,7 +14,7 @@ describe('Sync.server, publish, rawCollection', () => {
   it('publish registers the source and returns the collection', async () => {
     const Notes = new Sync.Collection<any>(name(), { scope: true })
     assert.equal(Notes.publish(rules), Notes)
-    assert.equal(Notes.published!.source.options.accessField, 'projectId')
+    assert.deepEqual(Notes.published!.source.rules!.fields, ['projectId'])
     assert.equal(Notes.published!.collection.collectionName, (Notes as any)._name)
   })
 
@@ -61,7 +61,7 @@ describe('Sync.server, publish, rawCollection', () => {
     const events: any[] = []
     Sync._bus().subscribe((e) => events.push(e))
     await Notes.rawCollection().insertOne({ _id: 'b', projectId: 'p1' })
-    assert.deepEqual(events, [{ collection: n, keys: ['p1'] }])
+    assert.deepEqual(events, [{ collection: n, keys: ['projectId:p1'] }])
   })
 
   it('untracked() is the driver collection and leaves no trace', async () => {
@@ -110,8 +110,21 @@ describe('Sync.server, publish, rawCollection', () => {
     assert.throws(() => new Sync.Collection<any>(n).publish(rules), /publish\(\) needs defineMutationMethods: false/)
   })
 
-  it('publish refuses a dotted access.field', () => {
+  it('publish refuses a dotted field in any rule of the list', () => {
+    const first = new Sync.Collection<any>(name())
+    assert.throws(() => first.publish({ access: [{ field: 'owner.id', values: () => ['u1'] }] }), /access rule field "owner\.id" is not allowed/)
+    const second = new Sync.Collection<any>(name())
+    assert.throws(
+      () => second.publish({ access: [{ field: 'ownerId', values: () => ['u1'] }, { field: 'team.id', values: () => ['t1'] }] }),
+      /access rule field "team\.id" is not allowed/,
+    )
+    // The refused collection is not published: a valid publish of it still goes through.
+    assert.equal(second.published, undefined)
+    assert.equal(second.publish({ access: [{ field: 'ownerId', values: () => ['u1'] }] }), second)
+  })
+
+  it('publish refuses the object form of access of 0.9', () => {
     const c = new Sync.Collection<any>(name())
-    assert.throws(() => c.publish({ access: { field: 'owner.id', values: () => ['u1'] } }), /top-level access.field/)
+    assert.throws(() => c.publish({ access: { field: 'ownerId', values: () => ['u1'] } } as any), /access is a list of rules since 0.10/)
   })
 })

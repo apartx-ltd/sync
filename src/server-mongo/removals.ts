@@ -9,13 +9,14 @@ export interface RemovalCursor {
 }
 
 /** The index `read` goes through; `ensureIndexes()` creates it. */
-const LOOKUP = { collection: 1, access: 1, n: 1, _id: 1 }
+const LOOKUP = { collection: 1, tags: 1, n: 1, _id: 1 }
 
 export interface Removals {
   /** How many days events are kept; a checkpoint older than that is reset. */
   readonly ttlDays: number
   /**
-   * Failures reject; see `tracked` for what that means for the write. `fields` are the doc's access and
+   * Failures reject; see `tracked` for what that means for the write. `tags` are the tags the doc had and is
+   * leaving (an entry with none is skipped: no reader could see it). `fields` are the doc's
    * membership values before the write (only those it had), which `read` matches a scope against; `logged`
    * names the fields the writer kept, present on the doc or not. With `session`, the events are written in it, so
    * they commit or abort with the write they describe. Every entry of the call carries the change number `n`
@@ -23,7 +24,7 @@ export interface Removals {
    */
   record(
     collection: string,
-    entries: { id: string; access: string; fields?: Record<string, unknown>; logged?: string[] }[],
+    entries: { id: string; tags: string[]; fields?: Record<string, unknown>; logged?: string[] }[],
     o: { n: number; session?: ClientSession },
   ): Promise<void>
   /**
@@ -36,12 +37,14 @@ export interface Removals {
    * events it matches. An event is matched only when its `logged` names hold every one of `roots`: one written
    * without `fields` (by 0.3) or before a field of `roots` was logged always passes, since a missing value
    * there says nothing. `more` and `next` count the events returned.
-   * Reads through the index `ensureIndexes()` creates: without it (and an access list) `read` fails. Reads by
+   * Returns the events whose `tags` intersect `tags`, the reader's list; an event counts once, ids are unique
+   * per page.
+   * Reads through the index `ensureIndexes()` creates: without it (and a tag list) `read` fails. Reads by
    * majority; with `session` (a causally consistent one, not in a transaction) in it.
    */
   read(
     collection: string,
-    access: string[],
+    tags: string[],
     o: { after: RemovalCursor | null; limit: number; match?: Filter<Document>; roots?: string[]; session?: ClientSession },
   ): Promise<{ ids: string[]; next: RemovalCursor | null; more: boolean }>
   /** Creates the lookup index `read` requires and the TTL index; call it before the first `read`. */
@@ -51,7 +54,7 @@ export interface Removals {
 interface RemovalDoc {
   collection: string
   id: string
-  access: string
+  tags: string[]
   n: number
   /** Wall time of the write; only the TTL index reads it. */
   at: Date
@@ -75,13 +78,14 @@ export function mongoRemovals(
 
     async record(collection, entries, o) {
       if (!Number.isInteger(o.n) || o.n < 0) throw new SyncError('bad_request', 'n must be a non-negative integer')
-      if (entries.length === 0) return
+      const kept = entries.filter((e) => e.tags.length > 0)
+      if (kept.length === 0) return
       const at = new Date(now())
       await coll.insertMany(
-        entries.map((e) => ({
+        kept.map((e) => ({
           collection,
           id: e.id,
-          access: e.access,
+          tags: e.tags,
           n: o.n,
           at,
           ...(e.fields ? { fields: e.fields } : {}),
@@ -91,14 +95,14 @@ export function mongoRemovals(
       )
     },
 
-    async read(collection, access, { after, limit, match, roots, session }) {
+    async read(collection, tags, { after, limit, match, roots, session }) {
       if (!Number.isInteger(limit) || limit < 1) throw new SyncError('bad_request', 'limit must be an integer >= 1')
       if (match && !Array.isArray(roots)) throw new SyncError('bad_request', 'match needs roots')
       if (after && !(Number.isInteger(after.n) && after.n >= 0 && typeof after.id === 'string' && /^[0-9a-f]{24}$/.test(after.id))) {
         throw new SyncError('bad_request', 'invalid removal cursor')
       }
-      if (access.length === 0) return { ids: [], next: after, more: false }
-      // Strictly after the cursor without `$or`, which would force a sort; each chunk of the access list is read
+      if (tags.length === 0) return { ids: [], next: after, more: false }
+      // Strictly after the cursor without `$or`, which would force a sort; each chunk of the tag list is read
       // in index order and the chunks are merged here, as one `$in` of more than ~200 values sorts in memory.
       const position: Filter<RemovalDoc> = after
         ? { n: { $gte: after.n }, $nor: [{ n: after.n, _id: { $lte: new ObjectId(after.id) } }] }
@@ -110,10 +114,10 @@ export function mongoRemovals(
         : {}
       // Hinted: near the end of the log the planner may otherwise pick the TTL index and sort.
       const pages = await Promise.all(
-        chunks([...new Set(access)], ACCESS_CHUNK).map((part) =>
+        chunks([...new Set(tags)], ACCESS_CHUNK).map((part) =>
           coll
             .find(
-              { collection, access: { $in: part }, ...position, ...scoped },
+              { collection, tags: { $in: part }, ...position, ...scoped },
               { readConcern: { level: 'majority' }, ...(session ? { session } : {}) },
             )
             .hint(LOOKUP)
@@ -128,11 +132,14 @@ export function mongoRemovals(
         throw e
       })
       const hex = (d: { _id: ObjectId }) => d._id.toHexString()
-      const docs = mergeSorted(
+      // An event with tags in two chunks is in both pages, at the same place: merge them whole, drop the repeats
+      // (equal events are adjacent), then cut.
+      const merged = mergeSorted(
         pages,
         (p, q) => p.n - q.n || (hex(p) < hex(q) ? -1 : hex(p) > hex(q) ? 1 : 0),
-        limit + 1,
+        pages.reduce((sum, p) => sum + p.length, 0),
       )
+      const docs = merged.filter((d, i) => i === 0 || hex(d) !== hex(merged[i - 1])).slice(0, limit + 1)
       const more = docs.length > limit
       const page = more ? docs.slice(0, limit) : docs
       const last = page[page.length - 1]

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { Change } from '../src/protocol'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals } from '../src/server-mongo/removals'
+import { tagRules } from '../src/server-mongo/tags'
 import { mongoSource } from '../src/server-mongo/mongo-source'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { trackedCollection } from '../src/server-mongo/tracked-collection'
@@ -17,7 +18,7 @@ function setup() {
   const target: TrackedTarget = {
     options: {
       collection: real,
-      accessField: 'owner',
+      rules: tagRules({ access: [{ field: 'owner', values: () => [] }] }),
       updatedAt: 'updatedAt',
       membershipFields: ['scope'],
       removals,
@@ -34,14 +35,16 @@ function setup() {
   return { db, t, c, real, signals, events }
 }
 
+/** The tags a tracked write gives a doc of `u1`. */
+const U1 = { _tags: ['owner:u1'], _tv: 1 }
 const zero = { insertedCount: 0, matchedCount: 0, modifiedCount: 0, deletedCount: 0, upsertedCount: 0 }
 
 describe('Tracked.bulkWrite', () => {
   it('bulkWrite runs the operations in order with the tracked rules', async () => {
     const { t, real, events, signals } = setup()
     await real.insertMany([
-      { _id: 'a' as any, owner: 'u1', scope: 's1' },
-      { _id: 'b' as any, owner: 'u1', scope: 's1' },
+      { _id: 'a' as any, owner: 'u1', scope: 's1', ...U1 },
+      { _id: 'b' as any, owner: 'u1', scope: 's1', ...U1 },
     ])
     const res = await t.bulkWrite([
       { insertOne: { document: { _id: 'c', owner: 'u2', scope: 's1' } } },
@@ -50,14 +53,14 @@ describe('Tracked.bulkWrite', () => {
     ])
     expect(res).toEqual({ ...zero, insertedCount: 1, matchedCount: 1, modifiedCount: 1, deletedCount: 1 })
     expect(await real.find({}, { sort: { _id: 1 } }).toArray()).toEqual([
-      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000), _n: expect.any(Number) },
-      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000), _n: expect.any(Number) },
+      { _id: 'a', owner: 'u1', scope: 's2', updatedAt: new Date(5_000), _n: expect.any(Number), ...U1 },
+      { _id: 'c', owner: 'u2', scope: 's1', updatedAt: new Date(5_000), _n: expect.any(Number), _tags: ['owner:u2'], _tv: 1 },
     ])
     const ev = await events()
     expect(ev).toHaveLength(2)
-    // One event for the scope move of `a`, one for the removal of `b`, both under the old access key.
-    expect(ev.map((e) => [e.id, e.access]).sort()).toEqual([['a', 'u1'], ['b', 'u1']])
-    expect(signals.flat()).toContain('u2')
+    // One event for the scope move of `a`, one for the removal of `b`, both under the tags the docs had.
+    expect(ev.map((e) => [e.id, e.tags]).sort()).toEqual([['a', ['owner:u1']], ['b', ['owner:u1']]])
+    expect(signals.flat()).toContain('owner:u2')
   })
 
   it('bulkWrite refuses an unknown operation before running any', async () => {
@@ -151,7 +154,7 @@ describe('trackedCollection', () => {
       n: 5,
     })
     expect(await c.findOneAndUpdate({ _id: 'nope' }, { $set: { n: 5 } })).toBeNull()
-    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(await c.findOneAndDelete({ _id: 'c' })).toEqual({ _id: 'c', owner: 'u1', n: 4, updatedAt: new Date(5_000), _n: expect.any(Number), ...U1 })
     expect(await c.findOneAndDelete({ _id: 'c' })).toBeNull()
     expect(await c.deleteOne({ _id: 'b' })).toEqual({ acknowledged: true, deletedCount: 1 })
     expect(await c.deleteMany({ owner: 'u1' })).toEqual({ acknowledged: true, deletedCount: 1 })
@@ -161,7 +164,7 @@ describe('trackedCollection', () => {
       insertedIds: { 0: 'd' },
       upsertedIds: {},
     })
-    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000), _n: expect.any(Number) })
+    expect(await real.findOne({ _id: 'd' as any })).toEqual({ _id: 'd', owner: 'u1', updatedAt: new Date(5_000), _n: expect.any(Number), ...U1 })
   })
 
   it('updateMany and deleteMany count the docs they wrote when another writer got to some first', async () => {
@@ -187,7 +190,7 @@ describe('trackedCollection', () => {
       },
     })
     const c = trackedCollection({
-      options: { collection: racing, accessField: 'owner', updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: steppableNumbers(db), numberField: '_n', now: () => 5_000 },
+      options: { collection: racing, rules: tagRules({ access: [{ field: 'owner', values: () => [] }] }), updatedAt: 'updatedAt', membershipFields: ['scope'], numbers: steppableNumbers(db), numberField: '_n', now: () => 5_000 },
     })
     await real.insertMany(['a', 'b', 'c'].map((id) => ({ _id: id as any, owner: 'u1', n: 0 })))
     // b leaves the filter, c is changed but still matches: b is dropped, c written once on a second pass.
@@ -211,7 +214,7 @@ describe('trackedCollection', () => {
     })
     expect(await c.replaceOne({ _id: 'n2' }, { owner: 'u2' }, { upsert: true })).toMatchObject({ upsertedCount: 1, upsertedId: 'n2' })
     expect(await real.countDocuments()).toBe(2)
-    expect(signals.flat().sort()).toEqual(['u1', 'u2'])
+    expect(signals.flat().sort()).toEqual(['owner:u1', 'owner:u2'])
   })
 
   it('reads pass straight through', async () => {
@@ -274,8 +277,7 @@ describe('trackedCollection', () => {
     const removals = mongoRemovals(db, { now: () => clock.now })
     const source = mongoSource<{ user: string }, any>({
       collection,
-      accessField: 'owner',
-      access: (ctx) => [ctx.user],
+      access: [{ field: 'owner', values: (ctx: { user: string }) => [ctx.user] }],
       membershipFields: [],
       removals,
       numbers: steppableNumbers(db),

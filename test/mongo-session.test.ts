@@ -2,10 +2,13 @@ import type { ClientSession, Collection, Document } from 'mongodb'
 import { describe, expect, it, vi } from 'vitest'
 import { steppableNumbers } from '../src/server-mongo/numbers'
 import { mongoRemovals, type Removals } from '../src/server-mongo/removals'
+import { tagRules } from '../src/server-mongo/tags'
 import { tracked, type TrackedTarget } from '../src/server-mongo/tracked'
 import { useMongoReplSet } from './support/mongo'
 
 const freshDb = useMongoReplSet()
+/** The tags a tracked write gives a doc of `u1`. */
+const U1 = { _tags: ['owner:u1'], _tv: 1 }
 
 // Where each driver method takes its options.
 const OPTIONS_AT: Record<string, number> = {
@@ -54,7 +57,7 @@ async function setup() {
   const target: TrackedTarget = {
     options: {
       collection,
-      accessField: 'owner',
+      rules: tagRules({ access: [{ field: 'owner', values: () => [] }] }),
       updatedAt: 'updatedAt',
       membershipFields: ['scope'],
       removals,
@@ -73,7 +76,7 @@ async function setup() {
 describe('tracked writes in a session', () => {
   it('an aborted transaction leaves neither the delete nor its removal event', async () => {
     const { t, real, events, session } = await setup()
-    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a' })
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a', ...U1 })
     try {
       await expect(
         session.withTransaction(async () => {
@@ -90,7 +93,7 @@ describe('tracked writes in a session', () => {
 
   it('a committed transaction keeps both', async () => {
     const { t, real, events, session } = await setup()
-    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a' })
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a', ...U1 })
     try {
       await session.withTransaction(async () => {
         expect(await t.deleteOne({ _id: 'n1' as any }, { session })).toBe(1)
@@ -104,7 +107,7 @@ describe('tracked writes in a session', () => {
 
   it('an aborted transaction leaves no scope-move event', async () => {
     const { t, real, events, session } = await setup()
-    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a' })
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a', ...U1 })
     try {
       await expect(
         session.withTransaction(async () => {
@@ -121,7 +124,7 @@ describe('tracked writes in a session', () => {
 
   it('every driver call of deleteMany carries the session', async () => {
     const { t, real, calls, records, session } = await setup()
-    await real.insertMany([1, 2, 3, 4, 5].map((i) => ({ _id: `n${i}` as any, owner: 'u1', scope: 'a' })))
+    await real.insertMany([1, 2, 3, 4, 5].map((i) => ({ _id: `n${i}` as any, owner: 'u1', scope: 'a', ...U1 })))
     try {
       expect(await t.deleteMany({ owner: 'u1' }, { session, batch: 2 })).toBe(5)
     } finally {
@@ -138,7 +141,7 @@ describe('tracked writes in a session', () => {
 
   it('every driver call of every tracked op carries the session', async () => {
     const { t, real, calls, records, session } = await setup()
-    await real.insertMany([1, 2, 3].map((i) => ({ _id: `n${i}` as any, owner: 'u1', scope: 'a' })))
+    await real.insertMany([1, 2, 3].map((i) => ({ _id: `n${i}` as any, owner: 'u1', scope: 'a', ...U1 })))
     try {
       await t.insertOne({ _id: 'i1', owner: 'u1' }, { session })
       await t.insertMany([{ _id: 'i2', owner: 'u1' }], { session })
@@ -157,7 +160,8 @@ describe('tracked writes in a session', () => {
       await session.endSession()
     }
     expect(new Set(calls.map((c) => c.method))).toEqual(
-      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete']),
+      // `updateOne`: the tags stamped on a doc the write hid.
+      new Set(['insertOne', 'insertMany', 'find', 'findOne', 'findOneAndUpdate', 'findOneAndReplace', 'findOneAndDelete', 'updateOne']),
     )
     for (const c of calls) expect(c.options?.session, c.method).toBe(session)
     expect(records.length).toBeGreaterThan(0)
@@ -191,7 +195,7 @@ describe('tracked writes in a session', () => {
     ).rejects.toThrow()
     // Unordered: the doc after the duplicate is inserted too, and both inserted docs are signalled.
     expect((await real.find({}).toArray()).map((d) => d._id).sort()).toEqual(['a', 'b', 'dup'])
-    expect(signals.flat().sort()).toEqual(['u1', 'u3'])
+    expect(signals.flat().sort()).toEqual(['owner:u1', 'owner:u3'])
   })
 
   it('an ordered insertMany signals only the docs before the duplicate', async () => {
@@ -205,15 +209,15 @@ describe('tracked writes in a session', () => {
       ]),
     ).rejects.toThrow()
     expect((await real.find({}).toArray()).map((d) => d._id).sort()).toEqual(['a', 'dup'])
-    expect(signals.flat()).toEqual(['u1'])
+    expect(signals.flat()).toEqual(['owner:u1'])
   })
 
   it('deleteMany applies the caller collation to the docs it selects', async () => {
     const { t, real, events } = await setup()
     await real.insertMany([
-      { _id: 'n1' as any, owner: 'u1', tag: 'Red' },
-      { _id: 'n2' as any, owner: 'u1', tag: 'red' },
-      { _id: 'n3' as any, owner: 'u1', tag: 'blue' },
+      { _id: 'n1' as any, owner: 'u1', tag: 'Red', ...U1 },
+      { _id: 'n2' as any, owner: 'u1', tag: 'red', ...U1 },
+      { _id: 'n3' as any, owner: 'u1', tag: 'blue', ...U1 },
     ])
     expect(await t.deleteMany({ tag: 'red' }, { collation: { locale: 'en', strength: 2 } })).toBe(2)
     expect((await real.find({}).toArray()).map((d) => d._id)).toEqual(['n3'])
@@ -234,7 +238,7 @@ describe('tracked writes in a session', () => {
 
   it('an aborted transaction leaves no doc, no trace, and releases its number', async () => {
     const { t, real, numbers, events, session } = await setup()
-    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a' })
+    await real.insertOne({ _id: 'n1' as any, owner: 'u1', scope: 'a', ...U1 })
     session.startTransaction()
     await t.deleteOne({ _id: 'n1' as any }, { session })
     await t.insertOne({ _id: 'a', owner: 'u1' }, { session })

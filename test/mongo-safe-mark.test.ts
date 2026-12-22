@@ -37,8 +37,7 @@ async function setup(wrap: (real: Numbers, db: Db) => Numbers = (real) => real) 
   const real = steppableNumbers(db)
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (c) => [c.user],
+    access: [{ field: 'owner', values: (c) => [c.user] }],
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
     removals,
@@ -49,7 +48,8 @@ async function setup(wrap: (real: Numbers, db: Db) => Numbers = (real) => real) 
   const w = tracked(source)
   const hold = () => real.take('notes')
   const finish = async (n: number, doc: Note) => {
-    await collection.updateOne({ _id: doc._id as any }, { $set: { ...doc, _n: n, updatedAt: new Date(START) } }, { upsert: true })
+    const tags = { _tags: source.rules!.docTags(doc), _tv: source.rules!.version }
+    await collection.updateOne({ _id: doc._id as any }, { $set: { ...doc, _n: n, updatedAt: new Date(START), ...tags } }, { upsert: true })
     await real.release('notes', n)
   }
   const pull = (checkpoint: unknown, limit = 100) => source.pull(ctx, { scope: 's1', checkpoint, limit })
@@ -122,7 +122,7 @@ describe('mongoSource reads by change number behind the safe mark', () => {
     const s = await loaded()
     // The writer logged the departure of d2 and died before changing the doc.
     const n = await s.hold()
-    await s.removals.record('notes', [{ id: 'd2', access: 'u1', fields: { owner: 'u1', scope: 's1' }, logged: ['owner', 'scope'] }], { n })
+    await s.removals.record('notes', [{ id: 'd2', tags: ['u1'], fields: { owner: 'u1', scope: 's1' }, logged: ['owner', 'scope'] }], { n })
     await s.real.release('notes', n)
     const next = await s.drain(s.checkpoint)
     expect(next.changes).toEqual([])
@@ -161,8 +161,7 @@ describe('mongoSource reads by change number behind the safe mark', () => {
     })
     const source = mongoSource<Ctx, Note>({
       collection: spy,
-      accessField: 'owner',
-      access: (c) => [c.user],
+      access: [{ field: 'owner', values: (c) => [c.user] }],
       scope: (x) => ({ scope: x }),
       membershipFields: ['scope'],
       removals: s.removals,
@@ -204,7 +203,8 @@ describe('mongoSource safe mark: broken variants skip a write in flight', () => 
         if (key !== 'find') return Reflect.get(c, key)
         return (filter: Document, opts?: Document) => {
           const cursor = c.find(filter, opts)
-          if (!armed) return cursor
+          // the rules version check is no data read
+          if (!armed || '_tv' in filter) return cursor
           armed = false
           const toArray = cursor.toArray.bind(cursor)
           cursor.toArray = async () => {
@@ -218,8 +218,7 @@ describe('mongoSource safe mark: broken variants skip a write in flight', () => 
     })
     const source = mongoSource<Ctx, Note>({
       collection: spy,
-      accessField: 'owner',
-      access: (c) => [c.user],
+      access: [{ field: 'owner', values: (c) => [c.user] }],
       scope: (x) => ({ scope: x }),
       membershipFields: ['scope'],
       removals: s.removals,
@@ -252,8 +251,7 @@ async function served(name: string) {
   const numbers: Numbers = { ...real, take: async (c, o) => reuse.shift() ?? real.take(c, o) }
   const source = mongoSource<Ctx, Note>({
     collection,
-    accessField: 'owner',
-    access: (c) => [c.user],
+    access: [{ field: 'owner', values: (c) => [c.user] }],
     scope: (s) => ({ scope: s }),
     membershipFields: ['scope'],
     removals,
